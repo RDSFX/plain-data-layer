@@ -282,6 +282,7 @@ def create_server(
                     base_override = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
                     probe_only = task_kind == "probe"
                     enable_js_reverse = bool(body.get("enable_js_reverse", False))
+                    proxy_node_id = str(body.get("proxy_node_id") or "").strip() or None
                     sess, tgt = orchestrator.prepare_intake_session(
                         url=in_url,
                         goal_text=str(body.get("goal_text") or ""),
@@ -305,6 +306,7 @@ def create_server(
                             activate=bool(body.get("activate", True)),
                             probe_only=probe_only,
                             enable_js_reverse=enable_js_reverse,
+                            proxy_node_id=proxy_node_id,
                             existing_session=sess,
                             existing_target=tgt,
                         )
@@ -318,6 +320,7 @@ def create_server(
                             "target": tgt,
                             "task_kind": task_kind,
                             "enable_js_reverse": enable_js_reverse,
+                            "proxy_node_id": proxy_node_id,
                         },
                     )
                     return
@@ -330,6 +333,7 @@ def create_server(
                     async_mode = bool(body.get("async", False))
                     probe_only = bool(body.get("probe_only", False))
                     enable_js_reverse = bool(body.get("enable_js_reverse", False))
+                    proxy_node_id = str(body.get("proxy_node_id") or "").strip() or None
                     sid_reuse = str(body.get("session_id") or "").strip() or None
                     if async_mode:
                         sess, tgt = orchestrator.prepare_intake_session(
@@ -354,6 +358,7 @@ def create_server(
                                 activate=bool(body.get("activate", True)),
                                 probe_only=probe_only,
                                 enable_js_reverse=enable_js_reverse,
+                                proxy_node_id=proxy_node_id,
                                 existing_session=sess,
                                 existing_target=tgt,
                             )
@@ -373,6 +378,7 @@ def create_server(
                         activate=bool(body.get("activate", True)),
                         probe_only=probe_only,
                         enable_js_reverse=enable_js_reverse,
+                        proxy_node_id=proxy_node_id,
                         session_id=sid_reuse,
                         source_id_override=str(body.get("source_id") or "").strip() or None,
                     )

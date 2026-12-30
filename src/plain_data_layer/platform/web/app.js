@@ -388,12 +388,22 @@ function renderTaskFields() {
 
   const box = document.getElementById("taskFields");
   if (activeTaskKind === "onboard" || activeTaskKind === "probe") {
+    const proxyNodes = (stateCache?.nodes || []).filter((n) => n.enabled && (n.mode === "singbox" || n.mode === "chain" || n.proxy_url));
+    const proxyOpts = proxyNodes
+      .map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)} (${esc(n.mode || "proxy")} · ${esc(n.proxy_url || n.endpoint || "")})</option>`)
+      .join("");
     box.innerHTML = `
       <label class="task-field">入口 URL
         <input id="inUrl" type="text" value="https://apply.careers.dji.com/social-recruitment/dji/170070#/" placeholder="https://..." required />
       </label>
       <label class="task-field">数据源 ID（可选，自动识别）
         <input id="inSourceId" type="text" placeholder="例如 dji_jobs（留空自动推导）" />
+      </label>
+      <label class="task-field wide">探测出口节点（可选，用于地域/IP 限制站点走 sing-box 代理）
+        <select id="inProxyNode">
+          <option value="">云主机直连（默认）</option>
+          ${proxyOpts}
+        </select>
       </label>
       <label class="task-field wide">数据目标（自然语言描述）
         <textarea id="inGoal" rows="2">采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。</textarea>
@@ -624,6 +634,7 @@ document.getElementById("taskForm").addEventListener("submit", async (e) => {
       payload.goal_text = (document.getElementById("inGoal")?.value || "").trim();
       payload.structured_sample = sample;
       payload.enable_js_reverse = Boolean(document.getElementById("inEnableJsReverse")?.checked);
+      payload.proxy_node_id = (document.getElementById("inProxyNode")?.value || "").trim() || null;
     } else if (activeTaskKind === "warn") {
       payload.source_id = document.getElementById("inWarnSource")?.value || "";
       const f = (document.getElementById("inWarnField")?.value || "").trim();

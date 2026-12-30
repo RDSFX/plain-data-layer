@@ -46,3 +46,11 @@
 6. 入库。可复用且通过验证时，补齐用途、输入输出、限制、示例和测试，将代码与依赖作为新版本存入 templates/basic/ 或 templates/composite/。已有模板可用就直接引用。单站特例随站点交付，不覆盖旧版本。
 
 7. 交付。保存实际使用的代码、版本、参数与证据，按业务流程交付结果。如需修改业务流程，只向主控说明原因，不编辑提示词或把新规则写入模板。
+
+## 实战知识库与新增能力引用
+
+- 探测复杂 SPA 时，优先查阅本角色实战知识库 `agents/probe/knowledge/spa_probe_playbook.md`。
+- 列表接口筛选必须按业务相关性打分，排除城市/部门/字典等元数据噪声接口。
+- 常规猜参失败时，执行交互式第 2 页点击差分（`probe/basic/interactive_page_detail_diff/v1`）与首条职位详情点击（兼容当前 Tab 与新弹窗 Tab）。
+- L0 裸 HTTP 复放失败时，自动实测 L1 CSRF 会话降级（`probe/composite/csrf_auto_downgrade/v1`，覆盖 Token 接口→Header、Cookie→Query 与 Cookie→Header）。
+- 遇地域/云主机 IP 受限时，支持沿用用户指定的 `sing-box` 探测出口节点，或按规范请求接入用户本地无痕模式 Google Chrome。

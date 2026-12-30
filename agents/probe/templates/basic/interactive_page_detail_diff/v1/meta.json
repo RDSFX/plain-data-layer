@@ -1,0 +1,12 @@
+{
+  "role": "probe",
+  "kind": "basic",
+  "name": "interactive_page_detail_diff",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T12:51:28.318Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T12:51:28.318Z"
+  }
+}

@@ -431,6 +431,160 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_interactive_diff_detail_and_l1_csrf_query_downgrade(self) -> None:
+        import json, threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import parse_qs, urlsplit
+        from plain_data_layer.runner.cdp_runtime import (
+            build_detail_config_from_capture,
+            diff_page_requests,
+            verify_http_api_downgrade,
+        )
+        from plain_data_layer.runner.clean import run_clean
+        from plain_data_layer.runner.collect import run_collection
+        from plain_data_layer.runner.packager import build_package
+
+        token_val = "tok_xsrf_9981"
+        pages_data = {
+            "1": [
+                {"id": "A101", "title": "高级算法工程师", "workLocation": "杭州"},
+                {"id": "A102", "title": "后端开发专家", "workLocation": "上海"},
+            ],
+            "2": [
+                {"id": "A201", "title": "数据平台架构师", "workLocation": "北京"},
+                {"id": "A202", "title": "前端工程师", "workLocation": "深圳"},
+            ],
+        }
+        details_data = {
+            "A101": {"data": {"requirement": "<p>精通 Python/C++ 及机器学习算法</p>"}},
+            "A102": {"data": {"requirement": "<p>熟悉分布式系统与 Go/Java</p>"}},
+            "A201": {"data": {"requirement": "<p>熟悉大数据数仓与 SQL 调优</p>"}},
+            "A202": {"data": {"requirement": "<p>熟悉 TypeScript 与 React</p>"}},
+        }
+
+        class CsrfMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _send_json(self, code: int, obj: dict):
+                b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                u = urlsplit(self.path)
+                qs = parse_qs(u.query)
+                if u.path == "/jobs":
+                    body = b"<html><body>Alibaba-style XSRF Entry</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Set-Cookie", f"XSRF-TOKEN={token_val}; Path=/")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if u.path == "/api/detail":
+                    if (qs.get("_csrf") or [""])[0] != token_val:
+                        self._send_json(403, {"error": "csrf required"})
+                        return
+                    jid = (qs.get("positionId") or [""])[0]
+                    self._send_json(200, details_data.get(jid, {"data": {}}))
+                    return
+                self._send_json(404, {"error": "not found"})
+
+            def do_POST(self):
+                u = urlsplit(self.path)
+                qs = parse_qs(u.query)
+                if u.path == "/api/search":
+                    # Strictly require XSRF-TOKEN cookie AND _csrf query parameter (L0 fails, L1 succeeds!)
+                    ck = self.headers.get("Cookie", "")
+                    if f"XSRF-TOKEN={token_val}" not in ck or (qs.get("_csrf") or [""])[0] != token_val:
+                        self._send_json(403, {"error": "missing csrf"})
+                        return
+                    n = int(self.headers.get("Content-Length", "0") or 0)
+                    req_b = json.loads(self.rfile.read(n).decode("utf-8"))
+                    # Non-standard pagination key `pgIdx` (only discoverable via interactive Page-2 diff!)
+                    pno = str(req_b.get("pgIdx", 1))
+                    self._send_json(200, {"content": {"totalCount": 4, "datas": pages_data.get(pno, [])}})
+                    return
+                self._send_json(404, {"error": "not found"})
+
+        srv = HTTPServer(("127.0.0.1", 0), CsrfMockHandler)
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 1. Interactive Page-2 diff discovers custom `pgIdx`
+            req1 = {"url": f"{base}/api/search?_csrf=old", "method": "POST", "post_data": json.dumps({"pgIdx": 1, "size": 2})}
+            req2 = {"url": f"{base}/api/search?_csrf=old", "method": "POST", "post_data": json.dumps({"pgIdx": 2, "size": 2})}
+            pag_meta = diff_page_requests(req1, req2)
+            self.assertIsNotNone(pag_meta)
+            self.assertEqual(pag_meta["param"], "pgIdx")
+
+            # 2. Detail capture parameterization
+            det_cap = {"url": f"{base}/api/detail?positionId=A101&_csrf=old", "method": "GET", "req_headers": {}}
+            dc = build_detail_config_from_capture(det_cap, "A101")
+            self.assertIsNotNone(dc)
+            self.assertIn("positionId={id}", dc["detail_endpoint"])
+
+            # 3. Auto L1 CSRF downgrade verifies list (2 pages) + detail over pure HTTP!
+            res = verify_http_api_downgrade(
+                req1,
+                entry_url=f"{base}/jobs",
+                interactive_pag_meta=pag_meta,
+                detail_capture=det_cap,
+                csrf_hints={"endpoints": [], "cookies": ["XSRF-TOKEN"]},
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["used_level"], "L1")
+            self.assertTrue(res["detail_verified"])
+            self.assertEqual(res["site_config"]["csrf_handshake"]["query_param"], "_csrf")
+            self.assertEqual(res["mapping_hint"]["require"]["source"], "detail")
+
+            # 4. Execute generated site_config end-to-end via collect.py + clean.py!
+            with tempfile.TemporaryDirectory(prefix="pdl_csrf_l1_") as tmp:
+                pkg = Path(tmp) / "pkg"
+                target = {
+                    "source_id": "mock_csrf_l1",
+                    "domain": "recruitment",
+                    "target_version": 1,
+                    "url": f"{base}/jobs",
+                    "key": ["source_id", "job_id"],
+                    "scope": {"mode": "window", "pages": 2},
+                    "fields": {"job_id": "string", "title": "string", "cities": "string[]", "require": "string"},
+                }
+                build_package(
+                    pkg,
+                    target=target,
+                    site_cfg=res["site_config"],
+                    dispatch_cfg={"list_mode": "parallel", "details_parallelism": 2, "local_fallback": 1},
+                    mapping_cfg={"rule_version": "v1", "fields": res["mapping_hint"]},
+                    required_capabilities=["http", "http_session"],
+                )
+                bdir = Path(tmp) / "batch"
+                bdir.mkdir()
+                col = run_collection(
+                    pkg,
+                    target,
+                    res["site_config"],
+                    {"details_parallelism": 2},
+                    {"capabilities": ["http", "http_session"]},
+                    bdir,
+                )
+                self.assertTrue(col["completed"], col)
+                self.assertEqual(col["completed_pages"], 2)
+                cln = run_clean(pkg, target, bdir)
+                self.assertEqual(cln["clean_count"], 4)
+                rows = [json.loads(ln) for ln in (bdir / "clean.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertTrue(all(r.get("require") for r in rows))
+                self.assertEqual(rows[0]["require"], "精通 Python/C++ 及机器学习算法")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

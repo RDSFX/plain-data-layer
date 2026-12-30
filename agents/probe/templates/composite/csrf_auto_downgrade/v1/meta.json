@@ -1,0 +1,15 @@
+{
+  "role": "probe",
+  "kind": "composite",
+  "name": "csrf_auto_downgrade",
+  "version": "v1",
+  "depends_on": [
+    "probe/basic/csrf_session/v1",
+    "probe/basic/interactive_page_detail_diff/v1"
+  ],
+  "admitted_at": "2026-12-30T12:51:28.391Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T12:51:28.391Z"
+  }
+}

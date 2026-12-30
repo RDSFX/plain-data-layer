@@ -374,14 +374,19 @@ def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dic
             ep = site_cfg.get("page_endpoint", "/api/list")
             if str(site_cfg.get("http_method", "GET")).upper() == "POST":
                 return f"{base_url}{ep}"
-            param = site_cfg.get("page_param", "page")
-            page_val = int(site_cfg.get("page_base", 1)) + int(t_in["page"]) - 1
             sep = "&" if "?" in ep else "?"
-            return f"{base_url}{ep}{sep}{urlencode({param: page_val})}"
+            if site_cfg.get("offset_param"):
+                offset_val = (int(t_in["page"]) - 1) * int(site_cfg.get("offset_step", 20))
+                return f"{base_url}{ep}{sep}{urlencode({site_cfg['offset_param']: offset_val})}"
+            if site_cfg.get("page_param"):
+                param = site_cfg["page_param"]
+                page_val = int(site_cfg.get("page_base", 1)) + int(t_in["page"]) - 1
+                return f"{base_url}{ep}{sep}{urlencode({param: page_val})}"
+            return f"{base_url}{ep}"
     elif t_type == "detail":
         ep_tpl = site_cfg.get("detail_endpoint", "/api/detail/{id}")
         ep = ep_tpl.format(id=t_in["id"]) if "{id}" in ep_tpl else ep_tpl
-        return f"{base_url}{ep}"
+        return ep if ep.startswith("http") else f"{base_url}{ep}"
     raise CollectorError("config_error", f"Cannot build URL for task {task['task_id']}")
 
 
@@ -647,6 +652,7 @@ def run_collection(
     # Optional L1 CSRF session handshake (e.g. Feishu Hire, Bilibili, Alibaba)
     session_cookie_jar: http.cookiejar.CookieJar | None = None
     csrf_headers: dict[str, str] = {}
+    csrf_query_params: dict[str, str] = {}
     csrf_cfg = site_cfg.get("csrf_handshake")
     if isinstance(csrf_cfg, dict) and csrf_cfg.get("endpoint"):
         session_cookie_jar = http.cookiejar.CookieJar()
@@ -656,10 +662,11 @@ def run_collection(
         csrf_method = str(csrf_cfg.get("method") or "POST").upper()
         csrf_hdrs = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": "application/json, text/html, */*",
             **(csrf_cfg.get("headers") or {}),
         }
+        if csrf_method == "POST" and "content-type" not in {k.lower() for k in csrf_hdrs}:
+            csrf_hdrs["Content-Type"] = "application/json"
         csrf_body = json.dumps(csrf_cfg.get("body") or {}).encode("utf-8") if csrf_method == "POST" else None
         try:
             st_c, _, text_c = _http_fetch(
@@ -687,6 +694,8 @@ def run_collection(
                         break
             if tok and csrf_cfg.get("header_name"):
                 csrf_headers[str(csrf_cfg["header_name"])] = tok
+            if tok and csrf_cfg.get("query_param"):
+                csrf_query_params[str(csrf_cfg["query_param"])] = tok
         except Exception as exc:
             err_msg = f"CSRF handshake failed ({csrf_url}): {exc}"
             write_jsonl(batch_dir / "tasks.jsonl", [])
@@ -715,6 +724,9 @@ def run_collection(
         t_id = task["task_id"]
         t_type = task["task_type"]
         url = _build_task_url(task, site_cfg, run_cfg)
+        if csrf_query_params:
+            sep = "&" if "?" in url else "?"
+            url = f"{url}{sep}{urlencode(csrf_query_params)}"
         max_timeout_tries = timeout_retries + 1
         max_invalid_tries = invalid_retries + 1
         timeout_seen = 0

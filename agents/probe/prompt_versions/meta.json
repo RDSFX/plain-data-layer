@@ -1,6 +1,6 @@
 {
   "role": "probe",
-  "active_version": "v1",
+  "active_version": "v2",
   "versions": [
     {
       "version": "v1",
@@ -9,6 +9,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-30T09:30:18.933Z",
       "note": "Initial v0.5 design handoff prompt"
+    },
+    {
+      "version": "v2",
+      "file": "v2.md",
+      "sha256": "b66f953026414db6e22dedca659a7a28a7bdf6222dabb93ba17613b822f4f50d",
+      "updated_by": "designer",
+      "updated_at": "2026-12-30T12:51:28.398Z",
+      "note": "Add SPA probe playbook & interactive/CSRF/proxy capabilities"
     }
   ]
 }

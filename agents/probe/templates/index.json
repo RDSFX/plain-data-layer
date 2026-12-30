@@ -1,6 +1,6 @@
 {
   "role": "probe",
-  "updated_at": "2026-12-30T10:46:40.150Z",
+  "updated_at": "2026-12-30T12:51:28.395Z",
   "basic": [
     {
       "name": "cdp_observe",
@@ -88,6 +88,23 @@
       ]
     },
     {
+      "name": "interactive_page_detail_diff",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/interactive_page_detail_diff/v1",
+          "summary": "Diff two captured XHR list requests (`req1`, `req2`) triggered by an interactive Page-2 click to discover arbitrary pagination parameters (query/body, 0-based or 1-based page, or offset step), and parameterize a captured detail XHR (`detail_req`) with `{id}` placeholder.",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T12:51:28.318Z"
+          }
+        }
+      ]
+    },
+    {
       "name": "local_incognito_cdp",
       "kind": "basic",
       "latest_version": "v1",
@@ -155,6 +172,26 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:59:56.096Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "csrf_auto_downgrade",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/csrf_auto_downgrade/v1",
+          "summary": "Build an ordered list of L1 CSRF handshake candidates (`csrf_handshake` configs) from observed CDP CSRF endpoints, cookies, and list request headers — supporting TokenEndpoint->Header (Feishu/Bilibili), Cookie->Query (Alibaba `_csrf`), and Cookie->Header (Spring/Axios `X-XSRF-TOKEN`).",
+          "depends_on": [
+            "probe/basic/csrf_session/v1",
+            "probe/basic/interactive_page_detail_diff/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T12:51:28.391Z"
           }
         }
       ]

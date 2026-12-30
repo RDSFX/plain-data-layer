@@ -30,15 +30,24 @@ if TYPE_CHECKING:
     from ..platform.service import PlatformService
 
 
-def _safe_http_get(url: str, headers: dict[str, str] | None = None, timeout_sec: float = 12.0) -> tuple[int, str, str]:
+def _safe_http_get(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout_sec: float = 12.0,
+    proxy_url: str | None = None,
+) -> tuple[int, str, str]:
     hdrs = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
         "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
         **(headers or {}),
     }
     req = urllib.request.Request(url, headers=hdrs, method="GET")
+    handlers: list[Any] = []
+    if proxy_url:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             return (
                 getattr(resp, "status", 200),
                 resp.headers.get("Content-Type", ""),
@@ -73,6 +82,14 @@ class CollaborativeOrchestrator:
         self.service = service
         self.wb = service.workbench
         self.root = service.root
+
+    def _resolve_proxy_url(self, proxy_node_id: str | None) -> str | None:
+        if not proxy_node_id:
+            return None
+        for n in self.service.list_nodes():
+            if n.get("node_id") == proxy_node_id and n.get("enabled"):
+                return n.get("proxy_url") or n.get("endpoint") or None
+        return None
 
     def _call_llm_for_decision(
         self,
@@ -129,6 +146,7 @@ class CollaborativeOrchestrator:
         *,
         entry_url: str,
         use_llm: bool = False,
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
         """Actually probe an external URL over L0 HTTP and detect ATS / SPA / browser capability requirements."""
         out_dir = Path(ticket["out_dir"])
@@ -136,7 +154,7 @@ class CollaborativeOrchestrator:
         parsed_u = urlparse(entry_url)
         host = (parsed_u.hostname or "").lower()
 
-        status, ctype, body = _safe_http_get(entry_url)
+        status, ctype, body = _safe_http_get(entry_url, proxy_url=proxy_url)
         title_m = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.I | re.S)
         page_title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else ""
         diag = classify_http_response(status, body, ctype)
@@ -338,11 +356,12 @@ class CollaborativeOrchestrator:
             def _probe_progress(msg: str) -> None:
                 self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
 
-            _probe_progress(f"L0 静态响应无法直接提取（HTTP {status}），启动高配有头 Chrome CDP 并执行 L0/L2 降级实测...")
+            _probe_progress(f"L0 静态响应无法直接提取（HTTP {status}），启动高配有头 Chrome CDP 并执行 L0/L1/L2 降级实测...")
             cdp_res = run_full_downgrade_probe(
                 entry_url,
                 is_mokahr=is_mokahr,
                 wait_sec=12.0,
+                proxy_url=proxy_url,
                 progress_cb=_probe_progress,
             )
 
@@ -355,18 +374,25 @@ class CollaborativeOrchestrator:
                 l2_ok = bool(cdp_res.get("l2_headless_ok"))
                 chosen = cdp_res.get("chosen_level") or "L3_headed_chrome_cdp"
 
-                # Subcase 2A: Successfully downgraded captured GET/POST XHR API all the way to pure L0 HTTP!
+                # Subcase 2A: Successfully downgraded captured GET/POST XHR API all the way to pure L0/L1 HTTP!
                 if l0_win and l0_win.get("ok") and l0_win.get("site_config"):
+                    lvl = str(l0_win.get("used_level") or "L0")
+                    det_verified = bool(l0_win.get("detail_verified"))
+                    req_caps = ["http", "http_session"] if lvl == "L1" else ["http"]
+                    tpls = ["probe/basic/cdp_observe/v1", "probe/basic/interactive_page_detail_diff/v1"]
+                    tpls.append("probe/composite/csrf_auto_downgrade/v1" if lvl == "L1" else "probe/composite/page_json_api/v1")
                     plan = {
                         "ok": True,
                         "ready_for_build": True,
                         "probe_verified_via_cdp": True,
                         "downgraded_to_l0": True,
+                        "used_level": lvl,
+                        "detail_verified": det_verified,
                         "entry_url": entry_url,
-                        "ats_detected": "xhr_downgraded_l0",
-                        "templates_used": ["probe/basic/cdp_observe/v1", "probe/composite/page_json_api/v1"],
-                        "runtime_levels": {"list": "L0", "detail": "L0"},
-                        "required_capabilities": ["http"],
+                        "ats_detected": "xhr_downgraded_l1_csrf" if lvl == "L1" else "xhr_downgraded_l0",
+                        "templates_used": tpls,
+                        "runtime_levels": {"list": lvl, "detail": lvl if det_verified else "inline_in_list"},
+                        "required_capabilities": req_caps,
                         "browser": cdp_res.get("browser"),
                         "page_title": cdp_res.get("page_title"),
                         "captured_item_count": l0_win.get("page1_count"),
@@ -382,7 +408,7 @@ class CollaborativeOrchestrator:
                         "unresolved_limitations": [],
                     }
                     write_json(out_dir / "plan.json", plan)
-                    fb_dec = f"高配抓包后成功降级至 L0 纯 HTTP（{l0_win.get('method')}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
+                    fb_dec = f"高配抓包后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
                     fb_bas = attempts_summary
                     dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                     rec = self.wb.record_decision(
@@ -579,6 +605,7 @@ class CollaborativeOrchestrator:
         entry_url: str,
         probe_plan: dict[str, Any],
         use_llm: bool = False,
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
         """Run optional js_reverse specialist to locate decryptor stack/bundle and evaluate offline decryption."""
         out_dir = Path(ticket["out_dir"])
@@ -598,6 +625,7 @@ class CollaborativeOrchestrator:
             encrypted_api=target_api,
             is_mokahr=is_mokahr,
             wait_sec=12.0,
+            proxy_url=proxy_url,
         )
         report["templates_used"] = [
             "js_reverse/basic/cipher_fingerprint/v1",
@@ -992,6 +1020,7 @@ class CollaborativeOrchestrator:
         use_mock: bool,
         base_url_override: str | None = None,
         cdp_url_override: str | None = None,
+        proxy_url: str | None = None,
         constraints: dict[str, Any] | None = None,
         expected_jsonl_path: str | Path | None = None,
         fixtures_dir: str | Path | None = None,
@@ -1096,9 +1125,10 @@ class CollaborativeOrchestrator:
             target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
             target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
 
-            if plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0"):
-                target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
-                target["coverage"] = {"basis": "pages", "required": 2}
+            if plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0", "xhr_downgraded_l1_csrf"):
+                pages_len = len((site_cfg.get("pagination") or {}).get("pages") or [1, 2])
+                target["scope"] = {"mode": "window", "channel": "social", "pages": pages_len}
+                target["coverage"] = {"basis": "pages", "required": pages_len}
             elif plan.get("ats_detected") == "feishu_hire":
                 dec_total = plan.get("declared_total")
                 if dec_total is not None and int(dec_total) > 400:
@@ -1158,6 +1188,8 @@ class CollaborativeOrchestrator:
             verify_cfg["reset_mock_server"] = True
         if cdp_url_override:
             verify_cfg["cdp_url"] = cdp_url_override
+        if proxy_url:
+            verify_cfg["proxy_url"] = proxy_url
 
         verify_report = self.service.dual_entry_verify(cand_pkg_dir, verify_cfg, repeat=2 if use_mock else 1)
         self.wb.record_decision(
@@ -1235,6 +1267,8 @@ class CollaborativeOrchestrator:
         activate: bool = True,
         probe_only: bool = False,
         enable_js_reverse: bool = False,
+        proxy_node_id: str | None = None,
+        proxy_url: str | None = None,
         session_id: str | None = None,
         source_id_override: str | None = None,
         user_message: str | None = None,
@@ -1242,6 +1276,7 @@ class CollaborativeOrchestrator:
         existing_target: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Full B5 collaborative flow with strict real-URL vs mock isolation, headed Chrome CDP & local fallback."""
+        effective_proxy = proxy_url or self._resolve_proxy_url(proxy_node_id)
         if existing_session and existing_target:
             session, target = existing_session, existing_target
         else:
@@ -1268,7 +1303,7 @@ class CollaborativeOrchestrator:
             if use_mock and base_url_override:
                 probe_res = self.run_probe_ticket(sid, t_probe, base_url=base_url_override, use_llm=use_llm)
             else:
-                probe_res = self.run_real_site_probe(sid, t_probe, entry_url=url, use_llm=use_llm)
+                probe_res = self.run_real_site_probe(sid, t_probe, entry_url=url, use_llm=use_llm, proxy_url=effective_proxy)
 
             plan = probe_res["plan"]
 
@@ -1315,6 +1350,7 @@ class CollaborativeOrchestrator:
                     entry_url=url,
                     probe_plan=plan,
                     use_llm=use_llm,
+                    proxy_url=effective_proxy,
                 )
                 jsr_rep = jsr_res["report"]
                 plan["js_reverse_report"] = jsr_rep
@@ -1381,6 +1417,7 @@ class CollaborativeOrchestrator:
                 probe_out_dir=Path(t_probe["out_dir"]),
                 use_mock=use_mock,
                 base_url_override=base_url_override,
+                proxy_url=effective_proxy,
                 constraints=constraints,
                 expected_jsonl_path=expected_jsonl_path,
                 fixtures_dir=fixtures_dir,
