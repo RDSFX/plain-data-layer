@@ -523,7 +523,10 @@ class CollaborativeOrchestrator:
             prompt_text,
             {
                 "encrypted_api_url": report.get("encrypted_api_url"),
+                "response_top_keys": report.get("response_top_keys", []),
                 "cipher_analysis": ca,
+                "offline_proof": report.get("offline_proof"),
+                "offline_site_config": report.get("offline_site_config"),
                 "caller": caller,
                 "caller_snippet": (report.get("caller_snippet") or "")[:600],
                 "webcrypto_calls": report.get("webcrypto_calls", []),
