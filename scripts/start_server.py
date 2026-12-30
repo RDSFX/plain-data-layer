@@ -31,11 +31,12 @@ def main() -> None:
 
     # Ensure demo packages exist and are registered if store is empty
     if not service.store.read().get("sources"):
+        from plain_data_layer.runner.packager import verify_package_manifest
         jobs_pkg = ROOT / "packages" / "samples" / "demo_jobs_v1"
         news_pkg = ROOT / "packages" / "samples" / "demo_news_v1"
-        if not (jobs_pkg / "manifest.json").exists():
+        if not (jobs_pkg / "manifest.json").exists() or not verify_package_manifest(jobs_pkg)["valid"]:
             build_demo_jobs_package(jobs_pkg, base_url=mock_url or "http://127.0.0.1:18765")
-        if not (news_pkg / "manifest.json").exists():
+        if not (news_pkg / "manifest.json").exists() or not verify_package_manifest(news_pkg)["valid"]:
             build_demo_news_package(news_pkg, base_url=mock_url or "http://127.0.0.1:18765")
         service.register_package_version(jobs_pkg, activate=True, note="Initial B1 jobs sample")
         service.register_package_version(news_pkg, activate=True, note="Initial B4 news sample")

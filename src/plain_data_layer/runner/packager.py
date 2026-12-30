@@ -40,6 +40,7 @@ def _copy_runner_runtime(dest_src_dir: Path) -> None:
     (dest_runner / "__init__.py").write_text(
         'from .engine import run, replay\n__all__ = ["run", "replay"]\n',
         encoding="utf-8",
+        newline="\n",
     )
 
 
@@ -99,17 +100,17 @@ def build_package(
     _copy_runner_runtime(pkg / "src")
     (pkg / "src" / "collect" / "README.md").parent.mkdir(parents=True, exist_ok=True)
     (pkg / "src" / "collect" / "README.md").write_text(
-        f"# Collect snapshot for {target['source_id']} ({flow_version})\n", encoding="utf-8"
+        f"# Collect snapshot for {target['source_id']} ({flow_version})\n", encoding="utf-8", newline="\n"
     )
     (pkg / "src" / "clean" / "README.md").parent.mkdir(parents=True, exist_ok=True)
     (pkg / "src" / "clean" / "README.md").write_text(
-        f"# Clean snapshot for {target['source_id']} ({flow_version})\n", encoding="utf-8"
+        f"# Clean snapshot for {target['source_id']} ({flow_version})\n", encoding="utf-8", newline="\n"
     )
     if extra_src_files:
         for rel, content in extra_src_files.items():
             f = pkg / "src" / rel
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(content, encoding="utf-8")
+            f.write_text(content, encoding="utf-8", newline="\n")
 
     # 4. fixtures/
     (pkg / "fixtures").mkdir(parents=True, exist_ok=True)
@@ -138,6 +139,7 @@ def build_package(
         "# Pure Python standard library runtime (>=3.10). No external packages required for L0/L1 HTTP flows.\n"
         "python>=3.10\n",
         encoding="utf-8",
+        newline="\n",
     )
     (pkg / "README.md").write_text(
         f"# Flow Package: {target['source_id']} ({flow_version})\n\n"
@@ -152,6 +154,7 @@ def build_package(
         "Exit codes: `0` allow, `2` quality/assertion failed, `3` execution failed.\n"
         + (f"\n## Notes\n\n{readme_notes}\n" if readme_notes else ""),
         encoding="utf-8",
+        newline="\n",
     )
 
     # 6. Compute SHA-256 checksums for all package files (excluding manifest.json itself)
