@@ -20,6 +20,7 @@ from .cdp_helper import (
     probe_via_existing_cdp,
     probe_with_cloud_headed_chrome,
     run_full_downgrade_probe,
+    trace_js_decrypt_via_cdp,
 )
 from .config import get_resolved_role_config
 from .llm_client import chat_completion
@@ -453,6 +454,84 @@ class CollaborativeOrchestrator:
             session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
         )
         return {"plan": plan, "decision": rec}
+
+    # ---------------- Optional JS Reverse Engineering Ticket (Opt-In Only!) ----------------
+    def run_js_reverse_ticket(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        *,
+        entry_url: str,
+        probe_plan: dict[str, Any],
+        use_llm: bool = False,
+    ) -> dict[str, Any]:
+        """Run optional js_reverse specialist to locate decryptor stack/bundle and evaluate offline decryption."""
+        out_dir = Path(ticket["out_dir"])
+        _pver, prompt_text = self.wb.get_ticket_prompt("js_reverse", ticket["ticket_id"])
+        enc_apis = probe_plan.get("encrypted_apis") or []
+        target_api = max(enc_apis, key=lambda x: x.get("body_length", 0)) if enc_apis else None
+        is_mokahr = probe_plan.get("ats_detected") == "mokahr_spa" or "mokahr" in entry_url.lower() or "dji.com" in entry_url.lower()
+
+        self.wb.update_session_status(
+            session_id,
+            status="running",
+            active_role="js_reverse",
+            progress_message="JS 逆向 Agent 正在挂载只读调试钩子追踪解密调用栈与脚本片段...",
+        )
+        report = trace_js_decrypt_via_cdp(
+            entry_url,
+            encrypted_api=target_api,
+            is_mokahr=is_mokahr,
+            wait_sec=12.0,
+        )
+        report["templates_used"] = [
+            "js_reverse/basic/cipher_fingerprint/v1",
+            "js_reverse/composite/cdp_decrypt_trace/v1",
+        ]
+        write_json(out_dir / "decrypt_report.json", report)
+
+        ca = report.get("cipher_analysis") or {}
+        caller = report.get("caller") or {}
+        fb_dec = (
+            f"JS 逆向追踪完成：已定位解密调用栈 {caller.get('script_url', '')}:{caller.get('line', '')}:{caller.get('column', '')}，但未提取出可独立离线复现的静态密钥，建议保留当前已验证浏览器方案。"
+            if caller
+            else "JS 逆向追踪完成：已完成密文指纹分析但未定位到可独立离线解密的静态算法，建议保留当前已验证浏览器方案。"
+        )
+        fb_bas = report.get("recommendation") or f"密文分析={ca}"
+
+        # Use dedicated js_reverse LLM only if configured; otherwise fall back cleanly to real trace evidence
+        js_llm_ready = False
+        if use_llm:
+            try:
+                get_resolved_role_config(self.service.llm_config_path, "js_reverse")
+                js_llm_ready = True
+            except ValueError:
+                fb_bas = f"{fb_bas}（注：config/agents/llm.yaml 尚未配置 js_reverse 独立模型渠道，已按实测追踪证据生成结论）"
+
+        dec, bas = self._call_llm_for_decision(
+            "js_reverse",
+            prompt_text,
+            {
+                "encrypted_api_url": report.get("encrypted_api_url"),
+                "cipher_analysis": ca,
+                "caller": caller,
+                "caller_snippet": (report.get("caller_snippet") or "")[:600],
+                "webcrypto_calls": report.get("webcrypto_calls", []),
+                "reproducible_offline": report.get("reproducible_offline", False),
+            },
+            fb_dec,
+            fb_bas,
+            use_llm=js_llm_ready,
+        )
+        rec = self.wb.record_decision(
+            session_id,
+            role="js_reverse",
+            ticket_id=ticket["ticket_id"],
+            decision=dec,
+            basis=bas,
+            artifact_refs=[str(out_dir / "decrypt_report.json")],
+        )
+        return {"report": report, "decision": rec}
 
     # ---------------- A14 Probe Degradation Analysis (Fixture/Mock Station) ----------------
     def run_probe_ticket(
@@ -1013,6 +1092,7 @@ class CollaborativeOrchestrator:
         use_llm: bool = False,
         activate: bool = True,
         probe_only: bool = False,
+        enable_js_reverse: bool = False,
         session_id: str | None = None,
         source_id_override: str | None = None,
         user_message: str | None = None,
@@ -1078,7 +1158,25 @@ class CollaborativeOrchestrator:
                     "registered": None,
                 }
 
-            # Probe-only mode completes right after probe without generating or registering a package
+            # OPTIONAL OPT-IN STAGE: Dispatch js_reverse ONLY when user explicitly opted in AND encrypted response was detected!
+            if enable_js_reverse and plan.get("encrypted_apis") and not plan.get("downgraded_to_l0"):
+                t_jsr = self.wb.dispatch_ticket(
+                    sid,
+                    actor_role="controller",
+                    target_role="js_reverse",
+                    purpose=f"用户已勾选尝试 JS 逆向解密：追踪 {url} 加密接口的解密调用栈、算法特征并评估离线复现可行性",
+                    authorized_inputs=[str(Path(t_probe["out_dir"]) / "plan.json")],
+                )
+                jsr_res = self.run_js_reverse_ticket(
+                    sid,
+                    t_jsr,
+                    entry_url=url,
+                    probe_plan=plan,
+                    use_llm=use_llm,
+                )
+                plan["js_reverse_report"] = jsr_res["report"]
+
+            # Probe-only mode completes right after probe (and optional js_reverse) without generating or registering a package
             if probe_only:
                 self.wb.record_decision(
                     sid,

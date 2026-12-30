@@ -20,6 +20,7 @@ const VIEW_META = {
 const ROLE_NAMES = {
   controller: "主控 controller",
   probe: "站点探测 probe",
+  js_reverse: "JS 逆向 js_reverse",
   build: "采集开发 build",
   schedule: "串并决策 schedule",
   execute: "采集实施 execute",
@@ -30,6 +31,7 @@ const ROLE_NAMES = {
 const ROLE_SHORT = {
   controller: "主控",
   probe: "探测",
+  js_reverse: "逆向",
   build: "开发",
   schedule: "调度",
   execute: "实施",
@@ -40,6 +42,7 @@ const ROLE_SHORT = {
 const STAGE_ROLES = [
   ["controller", "主控"],
   ["probe", "站点探测"],
+  ["js_reverse", "JS 逆向"],
   ["build", "采集开发"],
   ["schedule", "串并决策"],
   ["clean", "清洗规范"],
@@ -398,6 +401,10 @@ function renderTaskFields() {
       <label class="task-field wide">结构化样例 JSON（可选）
         <textarea id="inSample" rows="1" placeholder='{"job_id":"J01","title":"数据工程师","cities":["深圳"],"require":"掌握 Python"}'></textarea>
       </label>
+      <label class="opt-in-box">
+        <input id="inEnableJsReverse" type="checkbox" onchange="renderExpectedFlow()" />
+        <span><strong>检测到加密密文时，派发 JS 逆向 Agent（js_reverse）</strong> 追踪解密函数与算法特征（成本较高，按需开启）</span>
+      </label>
     `;
   } else if (activeTaskKind === "warn") {
     const sources = (stateCache?.domains || []).flatMap((d) => d.sources || []);
@@ -518,8 +525,10 @@ function renderStageStrip(detail) {
       else doneRoles.add(ev.data.role);
     }
   }
+  const hasJsRev = events.some((ev) => (ev.type === "dispatch" && ev.data?.target_role === "js_reverse") || (ev.type === "decision" && ev.data?.role === "js_reverse")) || s.active_role === "js_reverse";
   const isProbeOnly = s.kind === "probe";
-  const stages = isProbeOnly ? STAGE_ROLES.slice(0, 2) : STAGE_ROLES;
+  const stages = (isProbeOnly ? STAGE_ROLES.filter(([r]) => ["controller", "probe", "js_reverse"].includes(r)) : STAGE_ROLES)
+    .filter(([r]) => r !== "js_reverse" || hasJsRev);
   strip.innerHTML = stages.map(([role, label], idx) => {
     let cls = "";
     let icon = String(idx + 1);
@@ -549,11 +558,12 @@ function renderExpectedFlow() {
     feed.innerHTML = '<div class="empty-state">当前为补充 / 追问模式，由主控直接答复，按需再派发专职工单。</div>';
     return;
   }
+  const optJsRev = Boolean(document.getElementById("inEnableJsReverse")?.checked);
   const roles = activeTaskKind === "probe"
-    ? ["probe"]
+    ? (optJsRev ? ["probe", "js_reverse"] : ["probe"])
     : activeTaskKind === "warn"
     ? ["clean", "probe", "inspect"]
-    : ["probe", "build", "schedule", "clean", "execute", "inspect"];
+    : (optJsRev ? ["probe", "js_reverse", "build", "schedule", "clean", "execute", "inspect"] : ["probe", "build", "schedule", "clean", "execute", "inspect"]);
   const desc = activeTaskKind === "probe"
     ? "仅验证入口、分页与最小运行依赖（必要时自动切换云端有头 Chrome CDP 或请求本地无痕 Chrome），不发布流程包。"
     : "主控按阶段派发独立工单（每个工单锁定提示词版本与工单号 tkt_*），最终通过双端（平台 + 独立 CLI）零模型复验后交付。";
@@ -613,6 +623,7 @@ document.getElementById("taskForm").addEventListener("submit", async (e) => {
       payload.source_id = (document.getElementById("inSourceId")?.value || "").trim();
       payload.goal_text = (document.getElementById("inGoal")?.value || "").trim();
       payload.structured_sample = sample;
+      payload.enable_js_reverse = Boolean(document.getElementById("inEnableJsReverse")?.checked);
     } else if (activeTaskKind === "warn") {
       payload.source_id = document.getElementById("inWarnSource")?.value || "";
       const f = (document.getElementById("inWarnField")?.value || "").trim();
@@ -1027,7 +1038,7 @@ function renderLlmConfig(llm) {
     <div class="llm-card" data-role="${esc(role)}">
       <div class="row-gap" style="justify-content:space-between;">
         <strong>${esc(r.name)} (${esc(role)})</strong>
-        <span class="pill ${r.configured ? "pill-ok" : "pill-fail"}">${r.configured ? "就绪" : "缺项"}</span>
+        <span class="pill ${r.configured ? "pill-ok" : (r.optional ? "pill-warn" : "pill-fail")}">${r.configured ? "就绪" : (r.optional ? "可选·未配" : "缺项")}</span>
       </div>
       <input type="text" data-field="base_url" value="${esc(r.base_url)}" placeholder="base_url" />
       <input type="password" data-field="api_key" value="" placeholder="api_key（当前：${esc(r.api_key_masked || "未填写")}）" />
@@ -1083,7 +1094,7 @@ async function savePrompt() {
 
 async function renderTemplates() {
   const sel = document.getElementById("templateRoleSelect");
-  const roles = ["probe", "build", "schedule", "execute", "clean", "inspect"];
+  const roles = ["probe", "js_reverse", "build", "schedule", "execute", "clean", "inspect"];
   if (!sel.options.length) {
     roles.forEach((r) => {
       const opt = document.createElement("option");

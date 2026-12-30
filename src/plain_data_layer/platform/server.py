@@ -281,6 +281,7 @@ def create_server(
                     is_demo_url = "example.org" in in_url.lower()
                     base_override = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
                     probe_only = task_kind == "probe"
+                    enable_js_reverse = bool(body.get("enable_js_reverse", False))
                     sess, tgt = orchestrator.prepare_intake_session(
                         url=in_url,
                         goal_text=str(body.get("goal_text") or ""),
@@ -303,12 +304,22 @@ def create_server(
                             use_llm=use_llm,
                             activate=bool(body.get("activate", True)),
                             probe_only=probe_only,
+                            enable_js_reverse=enable_js_reverse,
                             existing_session=sess,
                             existing_target=tgt,
                         )
 
                     threading.Thread(target=_bg_msg, daemon=True, name=f"intake-{sid}").start()
-                    self._send_json(202, {"session_id": sid, "status": "running", "target": tgt, "task_kind": task_kind})
+                    self._send_json(
+                        202,
+                        {
+                            "session_id": sid,
+                            "status": "running",
+                            "target": tgt,
+                            "task_kind": task_kind,
+                            "enable_js_reverse": enable_js_reverse,
+                        },
+                    )
                     return
 
                 if path == "/api/agent/intake":
@@ -318,6 +329,7 @@ def create_server(
                     base_override = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
                     async_mode = bool(body.get("async", False))
                     probe_only = bool(body.get("probe_only", False))
+                    enable_js_reverse = bool(body.get("enable_js_reverse", False))
                     sid_reuse = str(body.get("session_id") or "").strip() or None
                     if async_mode:
                         sess, tgt = orchestrator.prepare_intake_session(
@@ -341,6 +353,7 @@ def create_server(
                                 use_llm=bool(body.get("use_llm", False)),
                                 activate=bool(body.get("activate", True)),
                                 probe_only=probe_only,
+                                enable_js_reverse=enable_js_reverse,
                                 existing_session=sess,
                                 existing_target=tgt,
                             )
@@ -359,6 +372,7 @@ def create_server(
                         use_llm=bool(body.get("use_llm", False)),
                         activate=bool(body.get("activate", True)),
                         probe_only=probe_only,
+                        enable_js_reverse=enable_js_reverse,
                         session_id=sid_reuse,
                         source_id_override=str(body.get("source_id") or "").strip() or None,
                     )

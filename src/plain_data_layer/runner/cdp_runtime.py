@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import json
@@ -956,4 +957,245 @@ def collect_mokahr_pages(
         "headless": headless,
         "declared_total": declared_total,
         "pages": page_results,
+    }
+
+
+JS_REVERSE_TRACE_JS = """
+(() => {
+  window.__JS_REVERSE_TRACES__ = [];
+  window.__WEBCRYPTO_CALLS__ = [];
+  const _origParse = JSON.parse;
+  JSON.parse = function(text, reviver) {
+    const res = _origParse.call(this, text, reviver);
+    try {
+      if (res && typeof res === 'object' && !Array.isArray(res) && window.__JS_REVERSE_TRACES__.length < 6) {
+        const d = res.data || res.Data || res;
+        const looksLikeJobs = (
+          (d && typeof d === 'object' && Array.isArray(d.jobs) && d.jobs.length > 0) ||
+          (d && typeof d === 'object' && Array.isArray(d.items) && d.items.length >= 2) ||
+          (d && typeof d === 'object' && Array.isArray(d.list) && d.list.length >= 2)
+        );
+        if (looksLikeJobs) {
+          window.__JS_REVERSE_TRACES__.push({
+            stack: (new Error('pdl_decrypt_trace')).stack || '',
+            plaintext_length: typeof text === 'string' ? text.length : 0,
+            top_keys: Object.keys(d).slice(0, 10),
+          });
+        }
+      }
+    } catch (e) {}
+    return res;
+  };
+  try {
+    if (window.crypto && window.crypto.subtle && window.crypto.subtle.decrypt) {
+      const _origSubtle = window.crypto.subtle.decrypt.bind(window.crypto.subtle);
+      window.crypto.subtle.decrypt = function(alg, key, data) {
+        try {
+          window.__WEBCRYPTO_CALLS__.push({
+            algorithm: typeof alg === 'string' ? alg : (alg && alg.name) || 'unknown',
+            iv_len: alg && alg.iv ? alg.iv.byteLength : null,
+            data_len: data ? data.byteLength : null,
+            stack: (new Error('webcrypto_decrypt')).stack || '',
+          });
+        } catch (e) {}
+        return _origSubtle(alg, key, data);
+      };
+    }
+  } catch (e) {}
+})();
+"""
+
+_CRYPTO_SIGNAL_PATTERNS = [
+    ("CryptoJS", r"CryptoJS\b"),
+    ("AES", r"\bAES\b|AES-(?:CBC|GCM|ECB|CTR)|aes-"),
+    ("WebCrypto", r"crypto\.subtle\.decrypt"),
+    ("SM4", r"\bsm4\b|SM4"),
+    ("RSA", r"JSEncrypt|RSA_PKCS1|RSA-OAEP"),
+    ("CBC", r"\bmode\.CBC\b|AES-CBC|\bCBC\b"),
+    ("ECB", r"\bmode\.ECB\b|AES-ECB|\bECB\b"),
+    ("Pkcs7", r"Pkcs7|PKCS7|pkcs7"),
+    ("atob", r"\batob\("),
+    ("decrypt_fn", r"\bdecrypt(?:Data|Response|Body|Text|AES|Payload)?\b"),
+]
+
+
+def analyze_ciphertext_payload(cipher_text: str, js_snippet: str = "") -> dict[str, Any]:
+    """Fingerprint an encrypted string payload (encoding, byte length, AES 16B alignment) & JS crypto signals."""
+    raw = (cipher_text or "").strip()
+    encoding = "unknown"
+    decoded_len: int | None = None
+    aes_aligned = False
+    salted = False
+    if raw and re.fullmatch(r"[0-9a-fA-F]+", raw) and len(raw) % 2 == 0:
+        encoding = "hex"
+        dec = bytes.fromhex(raw)
+        decoded_len = len(dec)
+        aes_aligned = decoded_len > 0 and decoded_len % 16 == 0
+        salted = dec.startswith(b"Salted__")
+    elif raw:
+        try:
+            # Pad base64 if truncated preview
+            padded = raw + "=" * (-len(raw) % 4)
+            dec = base64.b64decode(padded, validate=False)
+            if dec:
+                encoding = "base64"
+                decoded_len = len(dec)
+                aes_aligned = decoded_len > 0 and decoded_len % 16 == 0
+                salted = dec.startswith(b"Salted__")
+        except Exception:
+            pass
+    signals = [name for name, pat in _CRYPTO_SIGNAL_PATTERNS if js_snippet and re.search(pat, js_snippet)]
+    return {
+        "encoding": encoding,
+        "raw_length": len(raw),
+        "decoded_bytes": decoded_len,
+        "aes_block_aligned": aes_aligned,
+        "openssl_salted": salted,
+        "js_crypto_signals": signals,
+    }
+
+
+def _extract_caller_from_stack(stack_text: str) -> dict[str, Any] | None:
+    for ln in (stack_text or "").splitlines():
+        m = re.search(r"(https?://[^\s\)]+):(\d+):(\d+)", ln)
+        if m:
+            return {
+                "script_url": m.group(1),
+                "line": int(m.group(2)),
+                "column": int(m.group(3)),
+                "raw_frame": ln.strip(),
+            }
+    return None
+
+
+def _fetch_script_snippet(script_url: str, line: int, col: int, radius: int = 450) -> tuple[str, list[str]]:
+    """Fetch caller JS bundle over HTTP and return a bounded snippet around (line, col) + global bundle signals."""
+    st, _, code = _http_request_raw(script_url, method="GET", timeout_sec=15.0)
+    if st != 200 or not code:
+        return "", []
+    lines = code.splitlines()
+    snippet = ""
+    if 1 <= line <= len(lines):
+        target_ln = lines[line - 1]
+        start = max(0, col - 1 - radius)
+        end = min(len(target_ln), col - 1 + radius)
+        snippet = target_ln[start:end]
+    bundle_signals = [name for name, pat in _CRYPTO_SIGNAL_PATTERNS if re.search(pat, code[:800_000])]
+    return snippet, bundle_signals
+
+
+def trace_js_decrypt_via_cdp(
+    entry_url: str,
+    *,
+    encrypted_api: dict[str, Any] | None = None,
+    is_mokahr: bool = False,
+    wait_sec: float = 12.0,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Read-only JS reverse tracer: captures JSON.parse & WebCrypto decrypt stacks + caller JS bundle snippet."""
+    from playwright.sync_api import sync_playwright
+
+    page_url_tpl, _ = build_mokahr_templates(entry_url)
+    target_url = page_url_tpl.format(page=1, page_size=30) if is_mokahr else entry_url
+    traces: list[dict[str, Any]] = []
+    webcrypto_calls: list[dict[str, Any]] = []
+    script_urls: list[str] = []
+    live_cipher = ""
+    enc_key = (encrypted_api or {}).get("encrypted_key") or "data"
+
+    # Re-fetch full live ciphertext sample if we have the encrypted API info
+    if encrypted_api and encrypted_api.get("url"):
+        st_c, _, body_c = _http_request_raw(
+            encrypted_api["url"],
+            method=str(encrypted_api.get("method") or "POST"),
+            headers=encrypted_api.get("req_headers") or {"Content-Type": "application/json"},
+            body_bytes=(encrypted_api["post_data"].encode("utf-8") if isinstance(encrypted_api.get("post_data"), str) else None),
+        )
+        if st_c == 200:
+            try:
+                jc = json.loads(body_c)
+                if isinstance(jc, dict) and isinstance(jc.get(enc_key), str):
+                    live_cipher = jc[enc_key]
+            except Exception:
+                pass
+
+    browser_ver = ""
+    error_msg: str | None = None
+    try:
+        with launch_chrome(proxy_url=proxy_url, headless=False) as cdp_url:
+            ver = verify_cdp_endpoint(cdp_url)
+            browser_ver = ver["browser"]
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(cdp_url.strip().rstrip("/"), timeout=15000)
+                try:
+                    ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                    page = ctx.new_page()
+                    try:
+                        page.add_init_script(JS_REVERSE_TRACE_JS)
+                        page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+                        deadline = time.monotonic() + wait_sec
+                        while time.monotonic() < deadline:
+                            try:
+                                traces = page.evaluate("() => window.__JS_REVERSE_TRACES__ || []")
+                                if traces:
+                                    break
+                            except Exception:
+                                pass
+                            time.sleep(0.35)
+                        try:
+                            webcrypto_calls = page.evaluate("() => window.__WEBCRYPTO_CALLS__ || []")
+                            script_urls = page.evaluate(
+                                "() => Array.from(document.querySelectorAll('script[src]')).map(s => s.src).slice(0, 20)"
+                            )
+                        except Exception:
+                            pass
+                    finally:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+                finally:
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+    except Exception as exc:
+        error_msg = str(exc)
+
+    caller = None
+    for tr in traces:
+        caller = _extract_caller_from_stack(tr.get("stack", ""))
+        if caller:
+            break
+
+    caller_snippet = ""
+    bundle_signals: list[str] = []
+    if caller:
+        caller_snippet, bundle_signals = _fetch_script_snippet(caller["script_url"], caller["line"], caller["column"])
+
+    cipher_analysis = analyze_ciphertext_payload(live_cipher, caller_snippet)
+    all_signals = sorted(set(cipher_analysis.get("js_crypto_signals", [])) | set(bundle_signals))
+    cipher_analysis["bundle_crypto_signals"] = all_signals
+
+    return {
+        "ok": error_msg is None and (bool(traces) or bool(live_cipher)),
+        "error": error_msg,
+        "browser": browser_ver,
+        "entry_url": entry_url,
+        "encrypted_api_url": (encrypted_api or {}).get("url", ""),
+        "cipher_analysis": cipher_analysis,
+        "stack_traces": traces[:3],
+        "webcrypto_calls": webcrypto_calls[:5],
+        "caller": caller,
+        "caller_snippet": caller_snippet[:900],
+        "script_urls": script_urls[:10],
+        # Never claim offline decryption without an actual verified offline decryptor round-trip!
+        "reproducible_offline": False,
+        "recommendation": (
+            f"已定位解密调用栈 {caller['script_url']}:{caller['line']}:{caller['column']}，"
+            f"密文为 {cipher_analysis['encoding']}（解码 {cipher_analysis['decoded_bytes']}B，AES 16字节对齐={cipher_analysis['aes_block_aligned']}），"
+            f"脚本检测到加密特征 {all_signals or ['自定义打包混淆']}；尚未提取独立离线密钥，建议保留当前已验证浏览器 JS 注入方案或由人工进一步审计上述脚本位置。"
+            if caller
+            else f"已完成密文指纹分析（{cipher_analysis['encoding']}，解码 {cipher_analysis['decoded_bytes']}B，AES 16字节对齐={cipher_analysis['aes_block_aligned']}），但未捕获到外部脚本调用栈，建议保留已验证浏览器方案。"
+        ),
     }

@@ -269,6 +269,38 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_js_reverse_optional_config_and_fingerprint(self) -> None:
+        import base64
+        from plain_data_layer.agents.config import CORE_AGENT_ROLES, validate_llm_config
+        from plain_data_layer.runner.cdp_runtime import _extract_caller_from_stack, analyze_ciphertext_payload
+
+        # 7 core roles configured, optional js_reverse omitted -> overall valid=True, js_reverse marked optional
+        cfg = {
+            "agents": {
+                r: {"base_url": "https://api.example.com/v1", "api_key": "sk-test-12345678", "model": "gpt-4.1"}
+                for r in CORE_AGENT_ROLES
+            }
+        }
+        v = validate_llm_config(cfg)
+        self.assertTrue(v["valid"])
+        self.assertTrue(v["roles"]["js_reverse"]["optional"])
+        self.assertFalse(v["roles"]["js_reverse"]["configured"])
+
+        # Explicit check on js_reverse fails until configured
+        v_explicit = validate_llm_config(cfg, roles=["js_reverse"])
+        self.assertFalse(v_explicit["valid"])
+
+        c = base64.b64encode(b"B" * 48).decode("ascii")
+        ca = analyze_ciphertext_payload(c, "const out = CryptoJS.AES.decrypt(payload, key, {mode: CryptoJS.mode.CBC});")
+        self.assertEqual(ca["encoding"], "base64")
+        self.assertEqual(ca["decoded_bytes"], 48)
+        self.assertTrue(ca["aes_block_aligned"])
+        self.assertIn("CryptoJS", ca["js_crypto_signals"])
+
+        caller = _extract_caller_from_stack("Error\n    at JSON.parse (<anonymous>:1:1)\n    at dec (https://static.dji.com/app.js:2:1024)")
+        self.assertEqual(caller["script_url"], "https://static.dji.com/app.js")
+        self.assertEqual((caller["line"], caller["column"]), (2, 1024))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

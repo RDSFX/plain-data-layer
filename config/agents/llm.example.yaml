@@ -66,3 +66,14 @@ agents:
     model: ""
     timeout_sec: 120
     max_steps: 16
+
+  # 可选专职角色：仅当用户在协作台模板勾选「尝试 JS 逆向解密」且探测命中加密响应时按需派发
+  js_reverse:
+    name: "JS 逆向 Agent（可选）"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_JS_REVERSE_API_KEY"
+    model: ""
+    reasoning_effort: "high"
+    timeout_sec: 180
+    max_steps: 24

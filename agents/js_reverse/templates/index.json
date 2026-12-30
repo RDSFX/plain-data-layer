@@ -1,0 +1,44 @@
+{
+  "role": "js_reverse",
+  "updated_at": "2026-12-30T11:29:26.825Z",
+  "basic": [
+    {
+      "name": "cipher_fingerprint",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/basic/cipher_fingerprint/v1",
+          "summary": "分析加密密文编码（Base64/Hex）、16 字节 AES 块对齐、OpenSSL `Salted__` 头及 JS 源码加密算法特征。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:29:26.762Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "cdp_decrypt_trace",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/composite/cdp_decrypt_trace/v1",
+          "summary": "通过真实 Chrome CDP 注入只读 `JSON.parse` 调用栈与 WebCrypto `subtle.decrypt` 调试钩子，定位解密函数所在 JS bundle 行列与源码片段。",
+          "depends_on": [
+            "basic/cipher_fingerprint/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:29:26.824Z"
+          }
+        }
+      ]
+    }
+  ]
+}

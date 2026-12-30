@@ -9,13 +9,16 @@ from urllib.parse import urlparse
 
 import yaml
 
-AGENT_ROLES = ("controller", "probe", "build", "schedule", "execute", "clean", "inspect")
-SPECIALIST_ROLES = ("probe", "build", "schedule", "execute", "clean", "inspect")
+CORE_AGENT_ROLES = ("controller", "probe", "build", "schedule", "execute", "clean", "inspect")
+OPTIONAL_AGENT_ROLES = ("js_reverse",)
+AGENT_ROLES = CORE_AGENT_ROLES + OPTIONAL_AGENT_ROLES
+SPECIALIST_ROLES = ("probe", "js_reverse", "build", "schedule", "execute", "clean", "inspect")
 VALID_REASONING_EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
 
 ROLE_LABELS = {
     "controller": "主控 Agent",
     "probe": "站点探测 Agent",
+    "js_reverse": "JS 逆向 Agent（可选）",
     "build": "采集开发 Agent",
     "schedule": "串并决策 Agent",
     "execute": "采集实施 Agent",
@@ -71,14 +74,16 @@ def load_llm_config(config_path: str | Path) -> dict[str, Any]:
 
 
 def validate_llm_config(cfg: dict[str, Any], roles: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
-    """Validate required fields per role; reports exact role and missing/invalid field (A03)."""
+    """Validate required fields per role; optional roles (e.g. js_reverse) only fail overall validity when explicitly requested."""
     agents = cfg.get("agents") or {}
+    explicit = roles is not None
     check_roles = roles or AGENT_ROLES
     errors: list[dict[str, str]] = []
     role_status: dict[str, dict[str, Any]] = {}
 
     for role in check_roles:
         entry = agents.get(role) or {}
+        is_optional = (not explicit) and (role in OPTIONAL_AGENT_ROLES)
         role_errors: list[dict[str, str]] = []
 
         base_url = str(entry.get("base_url") or "").strip()
@@ -105,10 +110,12 @@ def validate_llm_config(cfg: dict[str, Any], roles: list[str] | tuple[str, ...] 
                 }
             )
 
-        errors.extend(role_errors)
+        if not is_optional:
+            errors.extend(role_errors)
         role_status[role] = {
             "role": role,
             "name": entry.get("name", ROLE_LABELS.get(role, role)),
+            "optional": role in OPTIONAL_AGENT_ROLES,
             "configured": len(role_errors) == 0,
             "base_url": base_url,
             "model": model,

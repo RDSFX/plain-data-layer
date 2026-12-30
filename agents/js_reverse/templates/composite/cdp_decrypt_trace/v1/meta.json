@@ -1,0 +1,14 @@
+{
+  "role": "js_reverse",
+  "kind": "composite",
+  "name": "cdp_decrypt_trace",
+  "version": "v1",
+  "depends_on": [
+    "basic/cipher_fingerprint/v1"
+  ],
+  "admitted_at": "2026-12-30T11:29:26.824Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T11:29:26.824Z"
+  }
+}

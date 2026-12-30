@@ -229,7 +229,14 @@ html, body {
   background: var(--df-selected); color: var(--df-link);
 }
 .role-badge.role-probe { background: color-mix(in srgb, var(--df-role-probe) 13%, transparent); color: var(--df-role-probe); }
+.role-badge.role-js_reverse { background: color-mix(in srgb, var(--df-node-chain) 15%, transparent); color: var(--df-node-chain); }
 .role-badge.role-build { background: color-mix(in srgb, var(--df-role-collector) 13%, transparent); color: var(--df-role-collector); }
+.opt-in-box {
+  grid-column: 1 / -1; display: flex; align-items: center; gap: 7px; padding: 6px 10px;
+  border-radius: 6px; background: var(--df-surface); border: 1px dashed var(--df-border);
+  font-size: 12px; color: var(--df-secondary); cursor: pointer;
+}
+.opt-in-box:has(input:checked) { background: var(--df-selected); border-color: var(--df-action); color: var(--df-link); }
 .role-badge.role-schedule { background: var(--df-success-bg); color: var(--df-success); }
 .role-badge.role-execute { background: var(--df-warning-bg); color: var(--df-warning); }
 .role-badge.role-clean { background: var(--df-selected); color: var(--df-link); }

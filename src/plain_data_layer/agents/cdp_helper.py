@@ -12,6 +12,7 @@ from ..runner.cdp_runtime import (
     launch_headed_chrome,
     probe_site_via_cdp,
     run_full_downgrade_probe,
+    trace_js_decrypt_via_cdp,
     verify_cdp_endpoint,
     verify_http_api_downgrade,
 )
@@ -25,6 +26,7 @@ __all__ = [
     "probe_via_existing_cdp",
     "probe_with_cloud_headed_chrome",
     "run_full_downgrade_probe",
+    "trace_js_decrypt_via_cdp",
     "verify_cdp_endpoint",
     "verify_http_api_downgrade",
 ]
