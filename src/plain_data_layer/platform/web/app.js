@@ -103,6 +103,10 @@ function switchView(view) {
   const [t, d] = VIEW_META[view] || [view, ""];
   document.getElementById("viewTitle").textContent = t;
   document.getElementById("viewDesc").textContent = d;
+  const pipeBar = document.getElementById("pipePolicyBar");
+  const descEl = document.getElementById("viewDesc");
+  if (pipeBar) pipeBar.classList.toggle("hidden", view !== "pipelines");
+  if (descEl) descEl.classList.toggle("hidden", view === "pipelines");
   if (view === "workbench" && !selectedSession) {
     initWorkbenchSession();
   }
@@ -130,19 +134,12 @@ async function refreshAll() {
     promptsCache = prompts.prompts || {};
     document.getElementById("serverTime").textContent = `同步 ${(st.server_time || "").slice(11, 19)} UTC`;
 
-    const allSources = (st.domains || []).flatMap((d) => d.sources || []);
-    const allBatches = allSources.flatMap((s) => s.recent_batches || []);
-    const released = allSources.filter((s) => !!s.active_batch_id).length;
-    document.getElementById("mSources").textContent = allSources.length;
-    document.getElementById("mBatches").textContent = allBatches.length;
-    document.getElementById("mReleased").textContent = released;
-    document.getElementById("mSchedules").textContent = (st.schedules || []).length;
-
     const topSb = document.getElementById("topSingboxBadge");
     const sb = st.singbox || {};
     topSb.className = "pill " + (sb.running ? "pill-ok" : (sb.binary ? "pill-accent" : "pill-warn"));
     topSb.textContent = sb.running ? `sing-box 运行 (${(sb.active_ports || []).length}口)` : (sb.binary ? "sing-box 就绪" : "无 sing-box");
 
+    renderPipelineMetrics(st);
     renderPipelines(st);
     renderSchedules(st.schedules || []);
     renderBatchList(st);
@@ -156,64 +153,662 @@ async function refreshAll() {
   }
 }
 
-/* ---------------- Pipelines ---------------- */
+/* ---------------- Pipelines (data-flow #pipelines architecture) ---------------- */
+const PIPE_VIEW_KEY = "pdl-pipeline-view-v1";
+const PIPE_PAGE_SIZE = 8;
+const pipeState = {
+  mode: "serial",
+  attentionOnly: false,
+  selectedByDomain: {},
+  pages: {},
+  hiddenDomains: new Set(),
+  foldedDomains: new Set(),
+  domainOrder: [],
+  runningSources: new Set(),
+  batchProgress: {}, // domain -> { total, completed, cancelled }
+};
+
+function restorePipeView() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PIPE_VIEW_KEY) || "null");
+    if (Array.isArray(saved?.order)) pipeState.domainOrder = saved.order.filter((x) => typeof x === "string");
+    for (const id of saved?.hidden || []) if (typeof id === "string") pipeState.hiddenDomains.add(id);
+    for (const id of saved?.folded || []) if (typeof id === "string") pipeState.foldedDomains.add(id);
+  } catch {}
+}
+function savePipeView() {
+  try {
+    localStorage.setItem(
+      PIPE_VIEW_KEY,
+      JSON.stringify({
+        order: pipeState.domainOrder,
+        hidden: [...pipeState.hiddenDomains],
+        folded: [...pipeState.foldedDomains],
+      })
+    );
+  } catch {}
+}
+restorePipeView();
+
+function dfIcon(name, small = false) {
+  return `<svg class="ico${small ? " mini" : ""}" aria-hidden="true"><use href="#df-${name}"/></svg>`;
+}
+function dfNum(n) {
+  return n == null ? "—" : Number(n).toLocaleString("en-US");
+}
+function dfDuration(ms) {
+  if (ms == null) return "—";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + " 秒";
+  return Math.floor(ms / 60000) + " 分 " + Math.floor((ms / 1000) % 60) + " 秒";
+}
+function formatPipeTime(iso, compact = false) {
+  if (!iso) return "—";
+  const stamp = String(iso).replace("T", " ").replace("Z", "");
+  return compact ? stamp.slice(5, 16) : stamp.slice(0, 19);
+}
+
+function sourceMetrics(s) {
+  const b = s.latest_batch || s.active_batch || null;
+  const qs = b?.quality_summary || {};
+  const exitCode = b ? b.exit_code : null;
+  const recCount = qs.unique_records ?? qs.clean_records ?? null;
+  const durMs = b?.duration_ms ?? null;
+  const evalAt = b?.finished_at || b?.started_at || null;
+  const running = pipeState.runningSources.has(s.source_id);
+  return { batch: b, qs, exitCode, recCount, durMs, evalAt, running };
+}
+
+function needsAttention(s) {
+  const { exitCode } = sourceMetrics(s);
+  return exitCode === 2 || exitCode === 3;
+}
+
+function orderedDomains(st) {
+  const domains = st?.domains || [];
+  const remaining = new Map(domains.map((d) => [d.domain, d]));
+  const out = [];
+  for (const id of pipeState.domainOrder) {
+    if (remaining.has(id)) {
+      out.push(remaining.get(id));
+      remaining.delete(id);
+    }
+  }
+  return out.concat([...remaining.values()]);
+}
+
+function getPipeSelectedSet(domain) {
+  if (!pipeState.selectedByDomain[domain]) pipeState.selectedByDomain[domain] = new Set();
+  return pipeState.selectedByDomain[domain];
+}
+
+function setPipeMode(mode) {
+  pipeState.mode = mode === "concurrent" ? "concurrent" : "serial";
+  const sel = document.getElementById("pipeMode");
+  if (sel) sel.value = pipeState.mode;
+  document.getElementById("modeSerialBtn")?.classList.toggle("active", pipeState.mode === "serial");
+  document.getElementById("modeConcBtn")?.classList.toggle("active", pipeState.mode === "concurrent");
+  const inp = document.getElementById("maxWorkersInput");
+  const grp = document.getElementById("concGroup");
+  if (inp) inp.disabled = pipeState.mode !== "concurrent";
+  if (grp) grp.classList.toggle("disabled", pipeState.mode !== "concurrent");
+}
+
+function updateTopRunningStatus() {
+  const activeCnt = pipeState.runningSources.size + Object.keys(stateCache?.in_flight || {}).length;
+  const pill = document.getElementById("globalStatusPill");
+  const stopBtn = document.getElementById("stopAllBtn");
+  if (pill) {
+    if (activeCnt > 0) {
+      pill.className = "pill pill-accent";
+      pill.innerHTML = `<span class="dot pulse"></span>运行中 (${activeCnt})`;
+    } else {
+      pill.className = "pill pill-ok";
+      pill.innerHTML = '<span class="dot"></span>空闲';
+    }
+  }
+  if (stopBtn) stopBtn.disabled = activeCnt === 0;
+}
+
+function renderPipelineMetrics(st) {
+  const el = document.getElementById("pipelineMetrics");
+  if (!el || !st) return;
+  const allSources = (st.domains || []).flatMap((d) => d.sources || []);
+  const released = allSources.filter((s) => !!s.active_batch_id).length;
+  const totalRecords = allSources.reduce((sum, s) => sum + (sourceMetrics(s).recCount || 0), 0);
+  const runningCnt = pipeState.runningSources.size + Object.keys(st.in_flight || {}).length;
+  const okCnt = allSources.filter((s) => sourceMetrics(s).exitCode === 0).length;
+  const attnCnt = allSources.filter(needsAttention).length;
+  updateTopRunningStatus();
+
+  el.innerHTML = `
+    <div class="df-metric">
+      <span>${dfIcon("db")}数据源</span>
+      <strong>${allSources.length}<em>${released} 已放行</em></strong>
+    </div>
+    <div class="df-metric">
+      <span>${dfIcon("layers")}记录总数</span>
+      <strong>${dfNum(totalRecords)}</strong>
+    </div>
+    <div class="df-metric">
+      <span>${dfIcon("pulse")}运行中</span>
+      <strong>${runningCnt}</strong>
+    </div>
+    <div class="df-metric">
+      <span>${dfIcon("ok")}体检正常</span>
+      <strong class="green">${okCnt}</strong>
+    </div>
+    <button type="button" id="attentionMetric" class="df-metric" aria-pressed="${pipeState.attentionOnly}" onclick="togglePipeAttention()">
+      <span>${dfIcon("warn")}需关注</span>
+      <strong class="amber">${attnCnt}${dfIcon("up", true)}</strong>
+    </button>
+  `;
+}
+
+function togglePipeAttention() {
+  pipeState.attentionOnly = !pipeState.attentionOnly;
+  pipeState.pages = {};
+  if (stateCache) {
+    renderPipelineMetrics(stateCache);
+    renderPipelines(stateCache);
+  }
+}
+
+function renderPipeChooser(list) {
+  const chooser = document.getElementById("pipeChooser");
+  if (!chooser) return;
+  chooser.hidden = pipeState.attentionOnly || !list.length;
+  if (chooser.hidden) return;
+  const choices = document.getElementById("pipeChoices");
+  const showAll = document.getElementById("pipeShowAll");
+  const visible = list.filter((d) => !pipeState.hiddenDomains.has(d.domain));
+  showAll.checked = visible.length === list.length;
+  showAll.indeterminate = visible.length > 0 && !showAll.checked;
+
+  const toggleBtn = document.getElementById("pipeToggleAll");
+  const allExpanded = visible.length > 0 && visible.every((d) => !pipeState.foldedDomains.has(d.domain));
+  toggleBtn.disabled = !visible.length;
+  toggleBtn.setAttribute("aria-expanded", String(allExpanded));
+  toggleBtn.querySelector("span").textContent = allExpanded ? "全部折叠" : "全部展开";
+
+  choices.innerHTML = list
+    .map(
+      (d) => `<div class="pipe-choice">
+        <label>
+          <input type="checkbox" value="${esc(d.domain)}" ${pipeState.hiddenDomains.has(d.domain) ? "" : "checked"} onchange="toggleDomainVisible('${esc(d.domain)}', this.checked)" />
+          <span>${esc(d.name)}</span>
+          <span class="df-count" title="渠道数">${(d.sources || []).length}</span>
+        </label>
+        <button type="button" class="pipe-grip" id="sort-domain-${esc(d.domain)}" data-domain="${esc(d.domain)}" data-name="${esc(d.name)}" ${list.length < 2 ? "disabled" : ""} title="拖动或按方向键排序">
+          <svg aria-hidden="true" width="12" height="16" viewBox="0 0 14 18"><path d="M4 4h.01M10 4h.01M4 9h.01M10 9h.01M4 14h.01M10 14h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+        </button>
+      </div>`
+    )
+    .join("");
+}
+
+function toggleDomainVisible(domain, checked) {
+  if (checked) pipeState.hiddenDomains.delete(domain);
+  else pipeState.hiddenDomains.add(domain);
+  savePipeView();
+  if (stateCache) renderPipelines(stateCache);
+}
+
+function showAllDomains(visible) {
+  for (const d of stateCache?.domains || []) {
+    if (visible) pipeState.hiddenDomains.delete(d.domain);
+    else pipeState.hiddenDomains.add(d.domain);
+  }
+  savePipeView();
+  if (stateCache) renderPipelines(stateCache);
+}
+
+document.getElementById("pipeShowAll")?.addEventListener("change", (e) => showAllDomains(e.target.checked));
+document.getElementById("pipeToggleAll")?.addEventListener("click", (e) => {
+  const shouldFold = e.currentTarget.getAttribute("aria-expanded") === "true";
+  for (const d of stateCache?.domains || []) {
+    if (pipeState.hiddenDomains.has(d.domain)) continue;
+    if (shouldFold) pipeState.foldedDomains.add(d.domain);
+    else pipeState.foldedDomains.delete(d.domain);
+  }
+  savePipeView();
+  if (stateCache) renderPipelines(stateCache);
+});
+
+(function setupPipeDomainSort() {
+  const choices = document.getElementById("pipeChoices");
+  if (!choices) return;
+  let drag = null;
+  function move(id, to) {
+    const ids = orderedDomains(stateCache).map((d) => d.domain);
+    const from = ids.indexOf(id);
+    if (from < 0 || to < 0 || to >= ids.length || from === to) return false;
+    ids.splice(from, 1);
+    ids.splice(to, 0, id);
+    pipeState.domainOrder = ids;
+    renderPipelines(stateCache);
+    return true;
+  }
+  choices.addEventListener("keydown", (e) => {
+    const h = e.target.closest(".pipe-grip");
+    if (!h || drag) return;
+    const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const id = h.dataset.domain;
+    const idx = orderedDomains(stateCache).findIndex((d) => d.domain === id);
+    if (move(id, idx + step)) {
+      savePipeView();
+      document.getElementById("sort-domain-" + id)?.focus({ preventScroll: true });
+    }
+  });
+  choices.addEventListener("pointerdown", (e) => {
+    const h = e.target.closest(".pipe-grip");
+    if (!h || h.disabled || drag || e.button !== 0) return;
+    const row = h.closest(".pipe-choice");
+    const box = row.getBoundingClientRect();
+    drag = {
+      id: h.dataset.domain,
+      name: h.dataset.name,
+      pointer: e.pointerId,
+      dx: e.clientX - box.left,
+      dy: e.clientY - box.top,
+      startX: e.clientX,
+      startY: e.clientY,
+      original: [...pipeState.domainOrder],
+      slots: [...choices.children].map((el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 + choices.scrollTop };
+      }),
+    };
+    choices.setPointerCapture(e.pointerId);
+  });
+  choices.addEventListener("pointermove", (e) => {
+    if (!drag || drag.pointer !== e.pointerId) return;
+    if (!drag.ghost) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+      const g = (drag.ghost = document.createElement("div"));
+      g.className = "pipe-drag-preview";
+      g.textContent = drag.name;
+      g.style.width = "160px";
+      g.style.height = "36px";
+      document.body.append(g);
+    }
+    drag.ghost.style.transform = `translate(${e.clientX - drag.dx}px,${e.clientY - drag.dy}px)`;
+    let target = -1;
+    let best = Infinity;
+    drag.slots.forEach((slot, i) => {
+      const dist = Math.hypot(e.clientX - slot.x, e.clientY + choices.scrollTop - slot.y);
+      if (dist < best) { best = dist; target = i; }
+    });
+    if (target >= 0) move(drag.id, target);
+  });
+  function endDrag(cancel) {
+    if (!drag) return;
+    const cur = drag;
+    drag = null;
+    if (choices.hasPointerCapture(cur.pointer)) choices.releasePointerCapture(cur.pointer);
+    cur.ghost?.remove();
+    if (cancel) {
+      pipeState.domainOrder = cur.original;
+      renderPipelines(stateCache);
+    } else {
+      savePipeView();
+    }
+  }
+  choices.addEventListener("pointerup", (e) => { if (e.pointerId === drag?.pointer) endDrag(false); });
+  choices.addEventListener("pointercancel", (e) => { if (e.pointerId === drag?.pointer) endDrag(true); });
+})();
+
+function togglePipeGroup(domain) {
+  if (pipeState.foldedDomains.has(domain)) pipeState.foldedDomains.delete(domain);
+  else pipeState.foldedDomains.add(domain);
+  savePipeView();
+  if (stateCache) renderPipelines(stateCache);
+}
+
+function togglePipeSource(domain, sid, checked) {
+  const set = getPipeSelectedSet(domain);
+  if (checked) set.add(sid);
+  else set.delete(sid);
+  if (stateCache) renderPipelines(stateCache);
+}
+
+function togglePipeSelectAll(domain, checked) {
+  const dom = (stateCache?.domains || []).find((d) => d.domain === domain);
+  if (!dom) return;
+  const set = getPipeSelectedSet(domain);
+  const pool = pipeState.attentionOnly ? dom.sources.filter(needsAttention) : dom.sources;
+  for (const s of pool) {
+    if (checked) set.add(s.source_id);
+    else set.delete(s.source_id);
+  }
+  renderPipelines(stateCache);
+}
+
+function setPipePage(domain, page) {
+  pipeState.pages[domain] = page;
+  if (stateCache) renderPipelines(stateCache);
+}
+
+function buildPipePager(domain, total, page, size) {
+  if (!total) return "";
+  const last = Math.max(1, Math.ceil(total / size));
+  const start = (page - 1) * size + 1;
+  const end = Math.min(total, page * size);
+  const range = `<span>显示 ${dfNum(start)}–${dfNum(end)}，共 ${dfNum(total)} 个数据源</span>`;
+  if (last === 1) return `<div class="df-pager">${range}</div>`;
+  const btns = [];
+  btns.push(`<button type="button" ${page <= 1 ? "disabled" : ""} onclick="setPipePage('${esc(domain)}',${page - 1})" aria-label="上一页">${dfIcon("left", true)}</button>`);
+  for (let p = 1; p <= last; p++) {
+    btns.push(`<button type="button" ${p === page ? 'aria-current="page"' : ""} onclick="setPipePage('${esc(domain)}',${p})">${p}</button>`);
+  }
+  btns.push(`<button type="button" ${page >= last ? "disabled" : ""} onclick="setPipePage('${esc(domain)}',${page + 1})" aria-label="下一页">${dfIcon("right", true)}</button>`);
+  return `<div class="df-pager">${range}<nav class="df-pages" aria-label="分页">${btns.join("")}</nav></div>`;
+}
+
+function renderStatusChip(exitCode, running) {
+  if (running) return '<span class="df-status blue">运行中</span>';
+  if (exitCode === 0) return '<span class="df-status green">正常</span>';
+  if (exitCode === 2) return '<span class="df-status amber">质量阻断</span>';
+  if (exitCode === 3) return '<span class="df-status red">执行失败</span>';
+  return '<span class="df-status">未运行</span>';
+}
+
+function renderStepIcons(exitCode, running) {
+  const c0 = running ? "blue" : exitCode === 3 ? "red" : exitCode != null ? "green" : "";
+  const c1 = running ? "" : exitCode === 0 ? "green" : exitCode === 2 ? "amber" : exitCode === 3 ? "red" : "";
+  const c2 = running ? "" : exitCode === 0 ? "green" : exitCode === 2 ? "amber" : exitCode === 3 ? "red" : "";
+  const icon2 = exitCode === 2 || exitCode === 3 ? "warn" : "ok";
+  return `<span class="${c0}">${dfIcon("collect", true)}</span><i></i><span class="${c1}">${dfIcon("clean", true)}</span><i></i><span class="${c2}">${dfIcon(icon2, true)}</span>`;
+}
+
 function renderPipelines(st) {
-  const box = document.getElementById("pipelinesContainer");
-  box.innerHTML = "";
-  for (const dom of st.domains || []) {
-    const sec = document.createElement("div");
-    sec.className = "domain-section";
-    const rows = (dom.sources || []).map((s) => {
-      const vers = Object.keys(s.versions || {});
-      const verOpts = vers.map((v) => `<option value="${esc(v)}" ${v === s.active_version ? "selected" : ""}>${esc(v)}</option>`).join("");
-      const latest = s.latest_batch;
-      const active = s.active_batch;
-      const mono = (s.source_id || "?").slice(0, 2).toUpperCase();
-      const sCol = latest ? (latest.exit_code === 3 ? "fail" : "ok") : "";
-      const sCln = latest ? (latest.exit_code === 0 ? "ok" : (latest.exit_code === 2 ? "warn" : "")) : "";
-      const sIns = latest ? (latest.exit_code === 0 ? "ok" : (latest.exit_code === 2 ? "warn" : "fail")) : "";
-      return `
-        <div class="source-row">
-          <div class="row-gap" style="flex-wrap:nowrap;min-width:0;">
-            <span class="avatar ${dom.domain === "news" ? "news" : ""}">${esc(mono)}</span>
-            <div style="min-width:0;">
-              <div class="row-gap">
-                <strong>${esc(s.source_id)}</strong>
-                <span class="pill pill-accent">${esc(s.active_version || "无版本")}</span>
-                ${latest ? pillForExit(latest.exit_code) : pillForExit(null)}
+  const pane = document.getElementById("domainList");
+  if (!pane || !st) return;
+  const list = orderedDomains(st);
+  renderPipeChooser(list);
+
+  const overview = !pipeState.attentionOnly;
+  const visibleDomains = list.filter((d) =>
+    overview ? !pipeState.hiddenDomains.has(d.domain) : (d.sources || []).some(needsAttention)
+  );
+
+  if (overview && list.length && !visibleDomains.length) {
+    pane.innerHTML = `<div class="df-empty">${dfIcon("layers")}<b>未选择大类</b><p>在左侧大类列表中勾选即可查看对应渠道。</p><button type="button" class="btn sm" onclick="showAllDomains(true)">显示全部大类</button></div>`;
+    return;
+  }
+  if (!visibleDomains.length) {
+    pane.innerHTML = pipeState.attentionOnly
+      ? `<div class="df-empty">${dfIcon("ok")}<b>当前没有需要关注的数据源</b><p>未发现质量阻断或执行失败的渠道。</p><button type="button" class="btn sm" onclick="togglePipeAttention()">清除筛选</button></div>`
+      : `<div class="df-empty">${dfIcon("db")}<b>暂无数据源</b><p>前往 Agent 协作台接入新数据源即可在流水线中查看。</p><button type="button" class="btn sm" onclick="switchView('workbench')">前往 Agent 协作台</button></div>`;
+    return;
+  }
+
+  const attnBanner = pipeState.attentionOnly
+    ? `<div class="df-notice attention-bar"><span>仅显示质量阻断与执行失败的数据源</span><button type="button" class="btn xs" onclick="togglePipeAttention()">清除筛选 ${dfIcon("close", true)}</button></div>`
+    : "";
+
+  const schList = st.schedules || [];
+  pane.innerHTML =
+    attnBanner +
+    visibleDomains
+      .map((d) => {
+        const domId = d.domain;
+        const allDomSources = d.sources || [];
+        const visibleSrcs = (pipeState.attentionOnly ? allDomSources.filter(needsAttention) : allDomSources).slice();
+        visibleSrcs.sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)) || (sourceMetrics(b).recCount || 0) - (sourceMetrics(a).recCount || 0));
+
+        const selected = getPipeSelectedSet(domId);
+        for (const sid of [...selected]) {
+          if (!allDomSources.some((s) => s.source_id === sid)) selected.delete(sid);
+        }
+        const checkedInView = visibleSrcs.filter((s) => selected.has(s.source_id)).length;
+        const totalPages = Math.max(1, Math.ceil(visibleSrcs.length / PIPE_PAGE_SIZE));
+        const page = Math.max(1, Math.min(pipeState.pages[domId] || 1, totalPages));
+        const pageItems = visibleSrcs.slice((page - 1) * PIPE_PAGE_SIZE, page * PIPE_PAGE_SIZE);
+
+        const releasedRecords = allDomSources.reduce((acc, s) => {
+          const ab = s.active_batch;
+          return acc + (ab?.quality_summary?.unique_records || 0);
+        }, 0);
+        const domSchedules = schList.filter((sc) => allDomSources.some((s) => s.source_id === sc.source_id)).length;
+        const prog = pipeState.batchProgress[domId];
+        const busy = Boolean(prog);
+        const folded = overview && pipeState.foldedDomains.has(domId);
+
+        const rowsHtml = pageItems
+          .map((s) => {
+            const sid = s.source_id;
+            const m = sourceMetrics(s);
+            const attn = needsAttention(s);
+            const mono = (s.name || sid || "?").slice(0, 1).toUpperCase();
+            const isChecked = selected.has(sid);
+            const openAttr = `onclick="openPipeDrawer('${esc(domId)}','${esc(sid)}')"`;
+            const inspectBtn = m.batch
+              ? `<button type="button" onclick="openBatchInInspector('${esc(m.batch.run_id)}')">体检</button>`
+              : "";
+            const subNote = m.running
+              ? '<small class="pipe-sub-note running">正在执行采集、清洗与体检...</small>'
+              : attn && (m.qs.reasons || []).length
+              ? `<small class="pipe-sub-note err">${esc(m.qs.reasons[0])}</small>`
+              : "";
+            return `<tr class="${attn ? "alert-row" : ""}">
+              <td><label class="df-pick"><input type="checkbox" id="sel-${esc(sid)}" aria-label="选择 ${esc(sid)}" ${busy ? "disabled" : ""} ${isChecked ? "checked" : ""} onchange="togglePipeSource('${esc(domId)}','${esc(sid)}',this.checked)" /></label></td>
+              <td>
+                <button type="button" class="pipe-name" ${openAttr}>
+                  <b>${esc(mono)}</b>
+                  <span>
+                    <span class="pipe-name-top">${esc(s.name || sid)}<span class="pipe-ver-tag">${esc(s.active_version || "v1")}</span></span>
+                    <code class="df-id">${esc(sid)}</code>
+                  </span>
+                </button>
+                ${subNote}
+              </td>
+              <td class="num">${m.recCount == null ? "—" : dfNum(m.recCount)}</td>
+              <td><button type="button" class="df-status-btn" ${openAttr}>${renderStatusChip(m.exitCode, m.running)}</button></td>
+              <td><button type="button" class="pipe-steps" aria-label="查看流水线阶段" ${openAttr}>${renderStepIcons(m.exitCode, m.running)}</button></td>
+              <td class="num">${dfDuration(m.durMs)}</td>
+              <td>${esc(formatPipeTime(m.evalAt, true))}</td>
+              <td>
+                <div class="pipe-tools">
+                  <button type="button" class="blue" id="runbtn-${esc(sid)}" aria-label="单跑 ${esc(sid)}" ${busy || m.running ? "disabled" : ""} onclick="runSourceNow('${esc(sid)}')" title="单跑采集">${dfIcon("play", true)}</button>
+                  ${inspectBtn}
+                  <button type="button" aria-label="更多 ${esc(sid)}" ${openAttr} title="查看详情 / 切换版本 / 导出">${dfIcon("more", true)}</button>
+                </div>
+              </td>
+            </tr>`;
+          })
+          .join("");
+
+        const titleHtml = overview
+          ? `<button type="button" class="pipe-fold" id="fold-${esc(domId)}" aria-expanded="${!folded}" onclick="togglePipeGroup('${esc(domId)}')">${dfIcon("down", true)}${esc(d.name)}<span class="df-count">${visibleSrcs.length} 个渠道</span></button>`
+          : esc(d.name);
+
+        const progBar = prog
+          ? `<div class="df-notice"><span>执行中 · ${prog.completed}/${prog.total}（${pipeState.mode === "concurrent" ? "并发" : "串行"}）</span><div class="row-gap"><progress max="${prog.total || 1}" value="${prog.completed}"></progress><button type="button" class="btn xs danger" onclick="cancelDomainRun('${esc(domId)}')">停止本大类</button></div></div>`
+          : "";
+
+        return `<section class="pipe-group${folded ? " folded" : ""}">
+          <div class="df-line pipe-head">
+            <div class="df-actions">
+              <h3>${titleHtml}</h3>
+              <small>${dfNum(releasedRecords)} 条已放行 · ${domSchedules} 个定时</small>
+              <button type="button" class="df-link-btn" onclick="openAggDialog('${esc(domId)}')">聚合看板 ${dfIcon("up", true)}</button>
+            </div>
+            <div class="df-actions pipe-run">
+              <button type="button" class="btn sm" onclick="openScheduleDialog('${esc(domId)}')">${dfIcon("cal", true)}定时任务</button>
+              <div class="df-inline split">
+                <button type="button" class="btn sm primary" ${busy || !visibleSrcs.length ? "disabled" : ""} onclick="runDomainPipelines('${esc(domId)}')">${dfIcon("play", true)}执行${checkedInView ? "已选" : pipeState.attentionOnly ? "筛选" : "全部"} (${checkedInView || visibleSrcs.length})</button>
+                <button type="button" class="btn sm primary" aria-label="大类操作" popovertarget="extra-${esc(domId)}">${dfIcon("down", true)}</button>
               </div>
-              <div class="muted-xs" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;" title="${esc(s.url)}">${esc(s.url)}</div>
-              <div class="stepper" style="margin-top:4px;">
-                <span class="step-chip ${sCol}">采集</span>
-                <span class="step-chip ${sCln}">清洗</span>
-                <span class="step-chip ${sIns}">体检</span>
-                <span class="muted-xs" style="margin-left:4px;">已放行：${esc(active ? active.run_id : "无")}</span>
+              <div popover id="extra-${esc(domId)}" class="pipe-options" onclick="if(event.target.closest('button'))this.hidePopover()">
+                <h3>${esc(d.name)} (${esc(domId)})</h3>
+                <small class="muted-xs">仅已通过验收放行的批次纳入聚合，单跑不自动触发 Agent。</small>
+                <button type="button" class="btn sm" onclick="openAggDialog('${esc(domId)}')">查看聚合维度分布</button>
+                <button type="button" class="btn sm" onclick="openScheduleDialog('${esc(domId)}')">管理本大类定时任务</button>
               </div>
             </div>
           </div>
-          <div class="row-gap">
-            <select id="ver-${esc(s.source_id)}" style="min-height:26px;padding:2px 6px;font-size:11.5px;">${verOpts}</select>
-            <button class="btn xs" onclick="switchSourceVersion('${esc(s.source_id)}')">切换</button>
+          ${progBar}
+          <div class="df-table">
+            <table class="pipe-table" aria-label="${esc(d.name)}渠道">
+              <thead>
+                <tr>
+                  <th><label class="df-pick"><input type="checkbox" id="all-${esc(domId)}" aria-label="全选 ${esc(d.name)}" ${busy || !visibleSrcs.length ? "disabled" : ""} ${checkedInView && checkedInView === visibleSrcs.length ? "checked" : ""} data-part="${checkedInView > 0 && checkedInView < visibleSrcs.length}" onchange="togglePipeSelectAll('${esc(domId)}',this.checked)" /></label></th>
+                  <th>数据源</th>
+                  <th class="num">记录数</th>
+                  <th>体检</th>
+                  <th>流水线阶段</th>
+                  <th class="num">采集耗时</th>
+                  <th>体检时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
           </div>
-          <div class="row-gap">
-            <button class="btn primary xs" id="runbtn-${esc(s.source_id)}" onclick="runSourceNow('${esc(s.source_id)}')">单跑</button>
-            <a class="btn xs" href="/api/sources/${encodeURIComponent(s.source_id)}/export?version=${encodeURIComponent(s.active_version || "v1")}" target="_blank">导出包</a>
-          </div>
-        </div>`;
-    }).join("");
-    sec.innerHTML = `
-      <div class="domain-head">
-        <strong>${esc(dom.name)} <span class="muted-xs">(${esc(dom.domain)})</span></strong>
-        <span class="pill">${(dom.sources || []).length} 源</span>
-      </div>
-      <div>${rows || '<div class="muted-xs" style="padding:12px;">暂无数据源，可在 Agent 协作台接入。</div>'}</div>`;
-    box.appendChild(sec);
+          ${buildPipePager(domId, visibleSrcs.length, page, PIPE_PAGE_SIZE)}
+        </section>`;
+      })
+      .join("");
+
+  pane.querySelectorAll('[data-part="true"]').forEach((el) => { el.indeterminate = true; });
+}
+
+async function openBatchInInspector(runId) {
+  await loadBatchDetail(runId);
+  switchView("inspector");
+}
+
+function openPipeDrawer(domain, sid) {
+  const dom = (stateCache?.domains || []).find((d) => d.domain === domain);
+  const s = dom?.sources?.find((x) => x.source_id === sid);
+  if (!s) return;
+  const m = sourceMetrics(s);
+  const vers = Object.keys(s.versions || {});
+  const verOpts = vers
+    .map((v) => `<option value="${esc(v)}" ${v === s.active_version ? "selected" : ""}>${esc(v)}</option>`)
+    .join("");
+  const s0 = m.batch ? (m.exitCode === 3 ? "fail" : "ok") : "";
+  const s1 = m.batch ? (m.exitCode === 0 ? "ok" : m.exitCode === 2 ? "warn" : "fail") : "";
+  const s2 = m.batch ? (m.exitCode === 0 ? "ok" : m.exitCode === 2 ? "warn" : "fail") : "";
+  const reasonsHtml = (m.qs.reasons || [])
+    .map((r) => `<div class="df-alert warn">${esc(r)}</div>`)
+    .join("");
+
+  document.getElementById("pipeDrawerTitle").textContent = s.name || sid;
+  document.getElementById("pipeDrawerBody").innerHTML = `
+    <div class="row-gap">
+      <code class="df-id">${esc(sid)}</code>
+      ${renderStatusChip(m.exitCode, m.running)}
+      ${m.batch?.gate_decision ? `<span class="pill ${m.batch.gate_decision === "allow" ? "pill-ok" : "pill-warn"}">门禁：${esc(m.batch.gate_decision)}</span>` : ""}
+    </div>
+    ${reasonsHtml}
+    <div class="drawer-kv"><small>数据大类</small><span>${esc(dom.name)} (${esc(domain)})</span></div>
+    <div class="drawer-kv"><small>入口 URL</small><span style="font-size:12px;">${esc(s.url || "—")}</span></div>
+    <div class="drawer-kv"><small>流程版本切换</small>
+      <span class="row-gap" style="justify-content:flex-end;">
+        <select id="ver-${esc(sid)}" style="min-height:28px;padding:2px 8px;font-size:12px;">${verOpts}</select>
+        <button type="button" class="btn xs" onclick="switchSourceVersion('${esc(sid)}')">切换</button>
+      </span>
+    </div>
+    <div class="drawer-kv"><small>已放行批次</small><span class="df-id">${esc(s.active_batch_id || "无")}</span></div>
+    <div class="drawer-kv"><small>最近记录数</small><span>${m.recCount == null ? "—" : dfNum(m.recCount)}</span></div>
+    <div class="drawer-kv"><small>采集耗时</small><span>${dfDuration(m.durMs)}</span></div>
+    <div class="drawer-kv"><small>最近体检时间</small><span>${esc(formatPipeTime(m.evalAt, false))}</span></div>
+    <div class="drawer-kv"><small>流水线阶段</small>
+      <span class="stepper">
+        <span class="step-chip ${s0}">0采集</span>
+        <span class="step-chip ${s1}">1清洗</span>
+        <span class="step-chip ${s2}">2体检</span>
+      </span>
+    </div>
+    <div class="row-gap" style="margin-top:6px;">
+      <button type="button" class="btn sm primary" onclick="document.getElementById('pipeDrawer').close(); runSourceNow('${esc(sid)}')">${dfIcon("play", true)}单跑采集</button>
+      ${m.batch ? `<button type="button" class="btn sm" onclick="document.getElementById('pipeDrawer').close(); openBatchInInspector('${esc(m.batch.run_id)}')">体检与溯源</button>` : ""}
+      <a class="btn sm" href="/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}" target="_blank">导出包 (.zip)</a>
+      <button type="button" class="btn sm" onclick="document.getElementById('pipeDrawer').close(); openScheduleDialog('${esc(domain)}','${esc(sid)}')">定时任务</button>
+      ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" onclick="document.getElementById('pipeDrawer').close(); initiateRevision('${esc(sid)}','${esc(m.batch.run_id)}')">交给 Agent 复核</button>` : ""}
+    </div>
+  `;
+  const dlg = document.getElementById("pipeDrawer");
+  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
+  dlg.showModal();
+}
+
+async function openAggDialog(domain) {
+  const dlg = document.getElementById("aggDialog");
+  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
+  dlg.showModal();
+  await loadAggregate(domain);
+}
+
+function openScheduleDialog(domain, sourceId = "") {
+  const dlg = document.getElementById("schDialog");
+  const dom = (stateCache?.domains || []).find((d) => d.domain === domain);
+  const defaultSid = sourceId || dom?.sources?.[0]?.source_id || "demo_jobs";
+  const inp = document.getElementById("schSource");
+  if (inp) inp.value = defaultSid;
+  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
+  dlg.showModal();
+}
+
+async function runDomainPipelines(domain) {
+  const dom = (stateCache?.domains || []).find((d) => d.domain === domain);
+  if (!dom) return;
+  const visible = pipeState.attentionOnly ? dom.sources.filter(needsAttention) : dom.sources;
+  const selected = getPipeSelectedSet(domain);
+  const checked = visible.filter((s) => selected.has(s.source_id)).map((s) => s.source_id);
+  const targets = checked.length ? checked : visible.map((s) => s.source_id);
+  if (!targets.length) return;
+
+  const prog = { total: targets.length, completed: 0, cancelled: false };
+  pipeState.batchProgress[domain] = prog;
+  renderPipelineMetrics(stateCache);
+  renderPipelines(stateCache);
+
+  const workers = pipeState.mode === "concurrent"
+    ? Math.max(1, Math.min(8, parseInt(document.getElementById("maxWorkersInput")?.value || "3", 10) || 3))
+    : 1;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < targets.length && !prog.cancelled) {
+      const sid = targets[cursor++];
+      pipeState.runningSources.add(sid);
+      renderPipelineMetrics(stateCache);
+      renderPipelines(stateCache);
+      try {
+        await api(`/api/sources/${encodeURIComponent(sid)}/run`, { method: "POST", body: "{}" });
+      } catch (err) {
+        console.error(`Run failed for ${sid}:`, err);
+      } finally {
+        pipeState.runningSources.delete(sid);
+        prog.completed += 1;
+        await refreshAll();
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(workers, targets.length) }, () => worker()));
+  delete pipeState.batchProgress[domain];
+  await refreshAll();
+}
+
+function cancelDomainRun(domain) {
+  if (pipeState.batchProgress[domain]) pipeState.batchProgress[domain].cancelled = true;
+}
+
+function cancelAllPipelineRuns() {
+  for (const dom of Object.keys(pipeState.batchProgress)) {
+    pipeState.batchProgress[dom].cancelled = true;
   }
 }
 
 async function runSourceNow(sourceId) {
-  const btn = document.getElementById(`runbtn-${sourceId}`);
-  if (btn) { btn.disabled = true; btn.textContent = "运行中..."; }
+  pipeState.runningSources.add(sourceId);
+  if (stateCache) {
+    renderPipelineMetrics(stateCache);
+    renderPipelines(stateCache);
+  }
   try {
     const res = await api(`/api/sources/${encodeURIComponent(sourceId)}/run`, { method: "POST", body: JSON.stringify({}) });
     await refreshAll();
@@ -223,18 +818,24 @@ async function runSourceNow(sourceId) {
   } catch (e) {
     alert("单跑失败：" + e.message);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "单跑"; }
+    pipeState.runningSources.delete(sourceId);
+    if (stateCache) {
+      renderPipelineMetrics(stateCache);
+      renderPipelines(stateCache);
+    }
   }
 }
 
 async function switchSourceVersion(sourceId) {
-  const ver = document.getElementById(`ver-${sourceId}`).value;
+  const ver = document.getElementById(`ver-${sourceId}`)?.value;
+  if (!ver) return;
   try {
     await api(`/api/sources/${encodeURIComponent(sourceId)}/switch`, {
       method: "POST",
       body: JSON.stringify({ version: ver, note: "控制台切换版本" }),
     });
     await refreshAll();
+    document.getElementById("pipeDrawer")?.close();
   } catch (e) {
     alert("切换失败：" + e.message);
   }

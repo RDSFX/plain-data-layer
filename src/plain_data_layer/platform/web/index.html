@@ -17,6 +17,25 @@
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
+  <!-- Inline SVG sprite matching data-flow iconography -->
+  <svg style="display:none;" aria-hidden="true">
+    <symbol id="df-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+    <symbol id="df-layers" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 13l9 5 9-5M3 18l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 5 12 2.5-6H21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8.5 12.2 2.3 2.3 4.8-4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-warn" viewBox="0 0 24 24"><path d="M12 3.5 21 19.5H3L12 3.5ZM12 10v4.2M12 17h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-up" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-play" viewBox="0 0 24 24"><path d="M7 5.5v13l11-6.5-11-6.5Z" fill="currentColor"/></symbol>
+    <symbol id="df-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="18" cy="12" r="1.7" fill="currentColor"/></symbol>
+    <symbol id="df-cal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 3v4M16 3v4M3.5 10h17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="df-collect" viewBox="0 0 24 24"><path d="M12 4v10m0 0-3.5-3.5M12 14l3.5-3.5M5 18h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-clean" viewBox="0 0 24 24"><path d="M4 6h16l-6 7v5l-4 2v-7L4 6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="df-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="df-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9" cy="7" r="2.2" fill="var(--df-canvas)" stroke="currentColor" stroke-width="1.7"/><circle cx="15" cy="17" r="2.2" fill="var(--df-canvas)" stroke="currentColor" stroke-width="1.7"/></symbol>
+  </svg>
   <div class="app-shell">
     <!-- Left Rail (184px, data-flow Design v1.0) -->
     <aside class="rail">
@@ -75,58 +94,58 @@
           <span id="llmBadge" class="pill">模型检查中</span>
         </div>
         <div class="controls-bar">
-          <span id="viewDesc" class="muted-sm hide-narrow">双端统一流程包 · 告警不自动唤起 Agent</span>
-          <button id="refreshBtn" class="btn sm">
+          <div id="pipePolicyBar" class="pipe-policy">
+            <select id="pipeMode" aria-label="跨源执行方式" onchange="setPipeMode(this.value)">
+              <option value="serial">跨源串行</option>
+              <option value="concurrent">跨源并发</option>
+            </select>
+            <button type="button" class="btn sm" popovertarget="pipeSettings">
+              <svg class="ico mini" aria-hidden="true"><use href="#df-settings"/></svg> 执行设置
+            </button>
+            <button type="button" id="stopAllBtn" class="btn sm danger" onclick="cancelAllPipelineRuns()" disabled>停止全部</button>
+          </div>
+          <span id="viewDesc" class="muted-sm hide-narrow hidden">双端统一流程包 · 告警不自动唤起 Agent</span>
+          <button id="refreshBtn" class="btn sm" aria-label="刷新状态">
             <svg class="ico" viewBox="0 0 24 24"><path d="M4 4v5h5M20 20v-5h-5M5.6 9A7 7 0 0119 7.5M18.4 15A7 7 0 015 16.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
             刷新
           </button>
         </div>
       </header>
 
-      <!-- VIEW 1: PIPELINES -->
+      <!-- VIEW 1: PIPELINES (data-flow #pipelines layout) -->
       <section id="view-pipelines" class="view active">
-        <div id="pipelineMetrics" class="df-metrics">
-          <div class="metric-cell"><span class="metric-label">已发布数据源</span><strong id="mSources">-</strong></div>
-          <div class="metric-cell"><span class="metric-label">历史运行批次</span><strong id="mBatches">-</strong></div>
-          <div class="metric-cell"><span class="metric-label">已放行可用源</span><strong id="mReleased">-</strong></div>
-          <div class="metric-cell"><span class="metric-label">定时调度计划</span><strong id="mSchedules">-</strong></div>
+        <div id="pipelineMetrics" class="df-metrics" aria-live="polite"></div>
+
+        <div id="pipeSettings" class="pipe-options" popover>
+          <h3>执行设置</h3>
+          <div class="df-seg">
+            <button type="button" id="modeSerialBtn" class="active" onclick="setPipeMode('serial')">跨源串行</button>
+            <button type="button" id="modeConcBtn" onclick="setPipeMode('concurrent')">跨源并发</button>
+          </div>
+          <div id="concGroup" class="df-field disabled">
+            <label for="maxWorkersInput">最大并发数据源数</label>
+            <input id="maxWorkersInput" type="number" min="1" max="8" value="3" disabled />
+          </div>
+          <small class="muted-xs">每个数据源按当前活跃版本依次执行采集、清洗与体检，告警不自动唤起 Agent。</small>
+          <button type="button" class="btn sm" popovertarget="pipeSettings">完成</button>
         </div>
 
-        <div class="split-main">
-          <div class="df-card pane">
-            <div class="pane-head">
-              <h2>数据源与流程版本</h2>
-              <span class="muted-xs">版本切换与回退不影响在途批次</span>
+        <div id="pipeWorkspace">
+          <aside id="pipeChooser" aria-labelledby="pipeChooserTitle">
+            <div class="df-line pipe-chooser-head">
+              <h3 id="pipeChooserTitle"><svg class="ico" aria-hidden="true"><use href="#df-layers"/></svg>大类列表</h3>
+              <label><input id="pipeShowAll" type="checkbox" aria-label="显示全部大类" />全选</label>
             </div>
-            <div id="pipelinesContainer" class="pane-scroll stack"></div>
-          </div>
-
-          <div class="pane-col-right">
-            <div class="df-card pane pane-half">
-              <div class="pane-head">
-                <h2>大类聚合（仅消费已放行批次）</h2>
-                <div class="row-gap">
-                  <button class="btn xs" onclick="loadAggregate('recruitment')">招聘聚合</button>
-                  <button class="btn xs" onclick="loadAggregate('news')">快讯聚合</button>
-                </div>
-              </div>
-              <div class="pane-scroll stack-sm">
-                <div id="aggregateCards" class="agg-grid"></div>
-                <pre id="aggregateBox" class="code-box">点击上方按钮查看已放行数据的维度分布与来源批次。</pre>
-              </div>
+            <div id="pipeChoices"></div>
+            <span id="pipeSortStatus" role="status"></span>
+            <div class="pipe-fold-actions">
+              <button type="button" id="pipeToggleAll" aria-controls="domainList" aria-expanded="true">
+                <svg class="ico mini" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 4 6 6 6-6M6 14l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>全部折叠</span>
+              </button>
             </div>
-
-            <div class="df-card pane pane-half">
-              <div class="pane-head"><h2>定时任务（5 字段 Cron · UTC+8）</h2></div>
-              <form id="scheduleForm" class="inline-bar">
-                <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:110px;" required />
-                <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:100px;" required />
-                <input id="schName" type="text" placeholder="名称（可选）" style="flex:1;min-width:80px;" />
-                <button type="submit" class="btn primary xs">新建</button>
-              </form>
-              <div id="schedulesList" class="pane-scroll stack-xs"></div>
-            </div>
-          </div>
+          </aside>
+          <div id="domainList"></div>
         </div>
       </section>
 
@@ -345,6 +364,49 @@
       </section>
     </main>
   </div>
+
+  <!-- Right-side Detail Drawer (data-flow style) -->
+  <dialog id="pipeDrawer" class="df-drawer" aria-label="数据源详情">
+    <div class="drawer-head">
+      <h3 id="pipeDrawerTitle">数据源详情</h3>
+      <button type="button" class="btn xs" aria-label="关闭" onclick="document.getElementById('pipeDrawer').close()">
+        <svg class="ico mini" aria-hidden="true"><use href="#df-close"/></svg>
+      </button>
+    </div>
+    <div id="pipeDrawerBody" class="drawer-body"></div>
+  </dialog>
+
+  <!-- Aggregate Dashboard Modal -->
+  <dialog id="aggDialog" class="df-dialog" aria-label="大类聚合看板">
+    <div class="pane-head">
+      <h2 id="aggDialogTitle">大类聚合看板（仅消费已放行批次）</h2>
+      <div class="row-gap">
+        <button type="button" class="btn xs" onclick="loadAggregate('recruitment')">招聘职位</button>
+        <button type="button" class="btn xs" onclick="loadAggregate('news')">新闻快讯</button>
+        <button type="button" class="btn xs" onclick="document.getElementById('aggDialog').close()">关闭</button>
+      </div>
+    </div>
+    <div class="pane-scroll stack-sm">
+      <div id="aggregateCards" class="agg-grid"></div>
+      <pre id="aggregateBox" class="code-box">加载中...</pre>
+    </div>
+  </dialog>
+
+  <!-- Schedules Modal -->
+  <dialog id="schDialog" class="df-dialog" aria-label="定时任务">
+    <div class="pane-head">
+      <h2 id="schDialogTitle">定时任务（5 字段 Cron · UTC+8）</h2>
+      <button type="button" class="btn xs" onclick="document.getElementById('schDialog').close()">关闭</button>
+    </div>
+    <form id="scheduleForm" class="inline-bar">
+      <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:140px;" required />
+      <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:110px;" required />
+      <input id="schName" type="text" placeholder="名称（可选）" style="flex:1;min-width:100px;" />
+      <button type="submit" class="btn primary xs">新建</button>
+    </form>
+    <div id="schedulesList" class="pane-scroll stack-xs"></div>
+  </dialog>
+
   <script src="/assets/app.js"></script>
 </body>
 </html>
