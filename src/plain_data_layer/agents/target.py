@@ -10,14 +10,29 @@ from urllib.parse import urlparse
 from ..runner.utils import read_json
 
 
+GENERIC_SUBDOMAINS = {
+    "www", "apply", "careers", "career", "jobs", "job", "hr", "talent",
+    "app", "portal", "campus", "recruit", "recruitment", "zhaopin", "join",
+}
+
+
 def _slugify_source(url: str, domain: str) -> str:
-    host = (urlparse(url).hostname or "source").lower()
-    host = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "source").lower()
     if "jobs.example.org" in url:
         return "demo_jobs"
     if "news.example.org" in url:
         return "demo_news"
-    prefix = host.split("_")[0] or "site"
+    labels = [p for p in host.split(".") if p and p not in ("com", "cn", "org", "net", "io", "co", "gov", "edu")]
+    meaningful = [p for p in labels if p not in GENERIC_SUBDOMAINS]
+    # Also check path for known ATS brand slug (e.g. mokahr.com/apply/shopee/...)
+    if not meaningful or (meaningful[0] in ("mokahr", "zhiye", "feishu") and len(meaningful) == 1):
+        path_parts = [re.sub(r"[^a-z0-9]+", "", seg.lower()) for seg in parsed.path.split("/") if seg]
+        for seg in path_parts:
+            if seg and seg not in GENERIC_SUBDOMAINS and not seg.isdigit() and len(seg) >= 2:
+                meaningful = [seg]
+                break
+    prefix = re.sub(r"[^a-z0-9]+", "_", (meaningful[0] if meaningful else labels[0] if labels else "site")).strip("_")
     suffix = "jobs" if domain == "recruitment" else ("news" if domain == "news" else "data")
     return f"{prefix}_{suffix}"
 

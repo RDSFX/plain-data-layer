@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -125,6 +127,37 @@ def create_server(
                     self._send_json(200, {"sessions": service.workbench.list_sessions()})
                     return
 
+                if path.startswith("/api/agent/sessions/") and path.endswith("/stream"):
+                    sid = unquote(path[len("/api/agent/sessions/") : -len("/stream")].strip("/"))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    sent_count = 0
+                    deadline = time.monotonic() + 300.0
+                    try:
+                        while time.monotonic() < deadline:
+                            detail = service.workbench.get_session_detail(sid)
+                            events = detail.get("events") or []
+                            if len(events) > sent_count:
+                                for ev in events[sent_count:]:
+                                    chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                                    self.wfile.write(chunk)
+                                self.wfile.flush()
+                                sent_count = len(events)
+                            st = detail["session"].get("status", "")
+                            if st in ("completed", "blocked", "error"):
+                                done_ev = {"type": "done", "data": detail["session"]}
+                                self.wfile.write(f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
+                                self.wfile.flush()
+                                break
+                            time.sleep(0.35)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
                 if path.startswith("/api/agent/sessions/"):
                     sid = unquote(path.split("/api/agent/sessions/", 1)[1].strip("/"))
                     self._send_json(200, service.workbench.get_session_detail(sid))
@@ -195,12 +228,42 @@ def create_server(
                     return
 
                 if path == "/api/agent/intake":
-                    base_override = body.get("base_url_override") or default_mock_base_url or body.get("url")
+                    in_url = str(body.get("url") or "https://jobs.example.org/open").strip()
+                    # ONLY apply default_mock_base_url to demo/example.org fixture URLs — NEVER hijack real external URLs!
+                    is_demo_url = "example.org" in in_url.lower()
+                    base_override = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
+                    async_mode = bool(body.get("async", False))
+                    if async_mode:
+                        sess, tgt = orchestrator.prepare_intake_session(
+                            url=in_url,
+                            goal_text=str(body.get("goal_text") or ""),
+                            structured_sample=body.get("structured_sample"),
+                            constraints=body.get("constraints"),
+                        )
+
+                        def _bg() -> None:
+                            orchestrator.run_intake_pipeline(
+                                url=in_url,
+                                goal_text=str(body.get("goal_text") or ""),
+                                structured_sample=body.get("structured_sample"),
+                                base_url_override=str(base_override) if base_override else None,
+                                constraints=body.get("constraints"),
+                                flow_version=str(body.get("flow_version") or "v1"),
+                                use_llm=bool(body.get("use_llm", False)),
+                                activate=bool(body.get("activate", True)),
+                                existing_session=sess,
+                                existing_target=tgt,
+                            )
+
+                        threading.Thread(target=_bg, daemon=True, name=f"intake-{sess['session_id']}").start()
+                        self._send_json(202, {"session_id": sess["session_id"], "status": "running", "target": tgt})
+                        return
+
                     res = orchestrator.run_intake_pipeline(
-                        url=str(body.get("url") or "https://jobs.example.org/open"),
+                        url=in_url,
                         goal_text=str(body.get("goal_text") or ""),
                         structured_sample=body.get("structured_sample"),
-                        base_url_override=str(base_override),
+                        base_url_override=str(base_override) if base_override else None,
                         constraints=body.get("constraints"),
                         flow_version=str(body.get("flow_version") or "v1"),
                         use_llm=bool(body.get("use_llm", False)),
@@ -247,7 +310,8 @@ def create_server(
                     parts = path.strip("/").split("/")
                     source_id = unquote(parts[2])
                     run_cfg = dict(body.get("run_cfg") or {})
-                    if default_mock_base_url and "base_url_override" not in run_cfg:
+                    # ONLY inject default_mock_base_url for demo fixture sources (demo_jobs / demo_news)
+                    if default_mock_base_url and source_id in ("demo_jobs", "demo_news") and "base_url_override" not in run_cfg:
                         run_cfg["base_url_override"] = default_mock_base_url
                         run_cfg.setdefault("reset_mock_server", True)
                     res = service.run_source(

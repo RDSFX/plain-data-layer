@@ -11,10 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from plain_data_layer.agents.target import normalize_target
 from plain_data_layer.platform.cron import BEIJING, ScheduleError, next_cron
+from plain_data_layer.platform.server import create_server
 from plain_data_layer.platform.service import PlatformService
 from plain_data_layer.platform.singbox import build_singbox_config, parse_proxy_uris, parse_vless_uri
 from plain_data_layer.runner.diagnostics import classify_http_response
+from plain_data_layer.testkit import FixtureMockServer
 
 FAKE_VLESS_RELAY = (
     "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443"
@@ -85,6 +88,54 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             svc.delete_node(chain_id)
             svc.delete_node(relay_id)
             svc.delete_node(exit_id)
+
+    def test_source_slug_and_async_sse_stream_no_mock_hijack(self) -> None:
+        import json, threading, urllib.request
+        dji_t = normalize_target(url="https://apply.careers.dji.com/social-recruitment/dji/170070#/", goal_text="大疆社招")["target"]
+        self.assertEqual(dji_t["source_id"], "dji_jobs")
+        shopee_t = normalize_target(url="https://app.mokahr.com/apply/shopee/2963#/jobs", goal_text="Shopee招聘")["target"]
+        self.assertEqual(shopee_t["source_id"], "shopee_jobs")
+
+        with FixtureMockServer() as mock_srv, tempfile.TemporaryDirectory(prefix="pdl_sse_") as tmp:
+            srv, svc = create_server(ROOT, host="127.0.0.1", port=0, data_dir=Path(tmp) / "data", default_mock_base_url=mock_srv.base_url)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Async intake on demo fixture -> returns 202 immediately, then SSE streams events to done
+                req = urllib.request.Request(
+                    base + "/api/agent/intake",
+                    data=json.dumps({
+                        "url": "https://jobs.example.org/open",
+                        "goal_text": "采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。",
+                        "async": True,
+                        "use_llm": False,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 202)
+                    meta = json.loads(resp.read().decode("utf-8"))
+                sid = meta["session_id"]
+
+                # Stream SSE events until done
+                events = []
+                with urllib.request.urlopen(base + f"/api/agent/sessions/{sid}/stream", timeout=30) as sresp:
+                    for raw_line in sresp:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line.startswith("data: "):
+                            ev = json.loads(line[6:])
+                            events.append(ev)
+                            if ev.get("type") == "done":
+                                break
+                types = [e["type"] for e in events]
+                self.assertIn("dispatch", types)
+                self.assertIn("decision", types)
+                self.assertEqual(types[-1], "done")
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -190,12 +190,57 @@ class Workbench:
         ver = ticket["prompt_version"]
         return ver, self.prompts.get_prompt_version(role, ver)
 
+    def update_session_status(
+        self,
+        session_id: str,
+        *,
+        status: str | None = None,
+        active_role: str | None = None,
+        progress_message: str | None = None,
+    ) -> dict[str, Any]:
+        sdir = self._sdir(session_id)
+        meta = read_json(sdir / "session.json")
+        if status is not None:
+            meta["status"] = status
+        if active_role is not None:
+            meta["active_role"] = active_role
+        if progress_message is not None:
+            meta["progress_message"] = progress_message
+        meta["updated_at"] = utc_now_iso()
+        write_json(sdir / "session.json", meta)
+        append_jsonl(
+            sdir / "events.jsonl",
+            {
+                "type": "status",
+                "timestamp": meta["updated_at"],
+                "data": {
+                    "status": meta["status"],
+                    "active_role": meta.get("active_role", ""),
+                    "progress_message": meta.get("progress_message", ""),
+                },
+            },
+        )
+        return meta
+
     def close_session(self, session_id: str, status: str = "completed", summary: dict[str, Any] | None = None) -> dict[str, Any]:
         sdir = self._sdir(session_id)
         meta = read_json(sdir / "session.json")
         meta["status"] = status
+        meta["active_role"] = ""
         meta["updated_at"] = utc_now_iso()
         if summary:
             meta["summary"] = summary
         write_json(sdir / "session.json", meta)
+        append_jsonl(
+            sdir / "events.jsonl",
+            {
+                "type": "status",
+                "timestamp": meta["updated_at"],
+                "data": {
+                    "status": status,
+                    "active_role": "",
+                    "summary": summary or {},
+                },
+            },
+        )
         return meta

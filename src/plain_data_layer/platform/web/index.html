@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>data-flow · Agent 协作采集控制台（B 阶段 v0.5）</title>
+  <title>plain-data-layer · B 阶段 Agent 协作采集控制台</title>
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
@@ -13,206 +13,293 @@
         <span class="brand-dot"></span>
         <div>
           <div class="brand-title">plain-data-layer</div>
-          <div class="brand-sub">B 阶段协作采集控制台</div>
+          <div class="brand-sub">B 阶段协作采集控制台 · v0.5</div>
         </div>
       </div>
+
       <nav class="nav">
-        <button class="nav-item active" data-view="pipelines">流水线与版本</button>
-        <button class="nav-item" data-view="inspector">体检与原始溯源</button>
-        <button class="nav-item" data-view="workbench">Agent 协作台</button>
-        <button class="nav-item" data-view="config">Agent 配置与模板库</button>
-        <button class="nav-item" data-view="nodes">节点管理</button>
+        <button class="nav-item active" data-view="pipelines">
+          <span class="nav-ico">◈</span><span>流水线与版本</span>
+        </button>
+        <button class="nav-item" data-view="inspector">
+          <span class="nav-ico">◎</span><span>体检与原始溯源</span>
+        </button>
+        <button class="nav-item" data-view="workbench">
+          <span class="nav-ico">✦</span><span>Agent 协作台</span>
+        </button>
+        <button class="nav-item" data-view="config">
+          <span class="nav-ico">⚙</span><span>Agent 配置与模板库</span>
+        </button>
+        <button class="nav-item" data-view="nodes">
+          <span class="nav-ico">⬡</span><span>节点与代理</span>
+        </button>
       </nav>
+
       <div class="sidebar-foot">
-        <button id="themeToggle" class="btn btn-ghost">切换浅色/深色</button>
+        <div class="kpi-mini">
+          <span class="muted-xs">已发布源</span>
+          <strong id="kpiSources">-</strong>
+        </div>
+        <div class="kpi-mini">
+          <span class="muted-xs">运行批次</span>
+          <strong id="kpiBatches">-</strong>
+        </div>
+        <button id="themeToggle" class="btn btn-ghost btn-block">切换浅色 / 深色</button>
         <div id="serverTime" class="muted-xs">加载中...</div>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
-        <div>
+        <div class="topbar-title">
           <h1 id="viewTitle">流水线与版本</h1>
           <div id="viewDesc" class="muted-sm">平台与独立命令行共享同一份流程包；日常运行告警不自动唤起 Agent。</div>
         </div>
         <div class="topbar-actions">
           <span id="llmBadge" class="badge badge-warn">检查模型配置...</span>
-          <button id="refreshBtn" class="btn">刷新状态</button>
+          <span id="topSingboxBadge" class="badge">sing-box</span>
+          <button id="refreshBtn" class="btn btn-sm">刷新</button>
         </div>
       </header>
 
-      <!-- VIEW 1: PIPELINES -->
+      <!-- VIEW 1: PIPELINES (2-column fixed-viewport split, internal scroll only) -->
       <section id="view-pipelines" class="view active">
-        <div id="pipelinesContainer" class="stack"></div>
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <h2>大类聚合预览（仅消费已放行批次）</h2>
-              <div class="row-gap">
-                <button class="btn btn-sm" onclick="loadAggregate('recruitment')">招聘聚合</button>
-                <button class="btn btn-sm" onclick="loadAggregate('news')">快讯聚合</button>
+        <div class="split-main">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>大类数据源与版本管理</h2>
+              <span class="muted-xs">切换/回退不影响在途批次</span>
+            </div>
+            <div id="pipelinesContainer" class="pane-scroll stack"></div>
+          </div>
+
+          <div class="pane-col-right">
+            <div class="pane pane-half">
+              <div class="pane-head">
+                <h2>大类聚合预览（仅已放行）</h2>
+                <div class="row-gap">
+                  <button class="btn btn-xs" onclick="loadAggregate('recruitment')">招聘</button>
+                  <button class="btn btn-xs" onclick="loadAggregate('news')">快讯</button>
+                </div>
+              </div>
+              <div class="pane-scroll stack-sm">
+                <div id="aggregateCards" class="agg-grid"></div>
+                <pre id="aggregateBox" class="code-box">点击上方按钮查看已放行数据的维度汇总与来源批次。</pre>
               </div>
             </div>
-            <div id="aggregateCards" class="agg-grid"></div>
-            <pre id="aggregateBox" class="code-box" style="margin-top:10px;">点击上方按钮查看已放行数据的维度汇总与来源批次。</pre>
-          </div>
-          <div class="card">
-            <div class="card-head"><h2>定时调度（5 字段 Cron · UTC+8）</h2></div>
-            <form id="scheduleForm" class="row-gap" style="margin-bottom:10px;">
-              <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:120px;" required />
-              <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:120px;" required />
-              <input id="schName" type="text" placeholder="任务名称（可选）" style="flex:1;" />
-              <button type="submit" class="btn btn-primary btn-sm">新建定时</button>
-            </form>
-            <div id="schedulesList" class="stack-sm muted-sm">暂无定时任务。</div>
+
+            <div class="pane pane-half">
+              <div class="pane-head">
+                <h2>定时调度（5 字段 Cron · UTC+8）</h2>
+              </div>
+              <form id="scheduleForm" class="inline-bar">
+                <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:110px;" required />
+                <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:100px;" required />
+                <input id="schName" type="text" placeholder="名称（可选）" style="flex:1;min-width:80px;" />
+                <button type="submit" class="btn btn-primary btn-xs">新建</button>
+              </form>
+              <div id="schedulesList" class="pane-scroll stack-sm"></div>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 2: INSPECTOR & PROVENANCE -->
+      <!-- VIEW 2: INSPECTOR & PROVENANCE (3-column locked-height layout) -->
       <section id="view-inspector" class="view">
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <h2>批次列表</h2>
-              <span class="muted-xs">点击查看体检结论与原始溯源</span>
+        <div class="split-3">
+          <div class="pane">
+            <div class="pane-head">
+              <h2>运行批次</h2>
+              <span id="batchCountBadge" class="badge">0</span>
             </div>
-            <div id="batchList" class="list"></div>
+            <div id="batchList" class="pane-scroll stack-xs"></div>
           </div>
-          <div class="card">
-            <div class="card-head">
-              <h2>体检报告与异常溯源</h2>
-              <button id="initiateRevisionBtn" class="btn btn-warn btn-sm" disabled>发起修正（人工）</button>
+
+          <div class="pane">
+            <div class="pane-head">
+              <h2>体检结论与异常记录</h2>
+              <button id="initiateRevisionBtn" class="btn btn-warn btn-xs" disabled>发起修正</button>
             </div>
-            <div id="batchDetailBox" class="stack-sm muted-sm">请从左侧选择一个批次。</div>
+            <div id="batchDetailBox" class="pane-scroll stack-sm muted-sm">请从左侧选择一个批次查看体检指标与异常明细。</div>
           </div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2>单条记录原始溯源链（记录 → raw_refs → 原始响应 → 尝试表）</h2>
+
+          <div class="pane">
+            <div class="pane-head">
+              <h2>单条记录原始溯源链</h2>
+              <span class="muted-xs">raw_refs → 响应 → 尝试</span>
+            </div>
+            <div class="pane-scroll">
+              <pre id="provenanceBox" class="code-box code-full">点击中间面板的记录 ID 展开原始引用、原始响应与全部请求尝试（含超时重试）。</pre>
+            </div>
           </div>
-          <pre id="provenanceBox" class="code-box">在上方批次详情中点击任意记录 ID 或异常字段即可展开溯源证据。</pre>
         </div>
       </section>
 
-      <!-- VIEW 3: AGENT WORKBENCH -->
+      <!-- VIEW 3: AGENT WORKBENCH (Left: Intake + Sessions, Right: Live SSE Timeline) -->
       <section id="view-workbench" class="view">
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head"><h2>新源接入表单（自然语言或结构化样例）</h2></div>
-            <form id="intakeForm" class="form-stack">
-              <label>入口 URL
-                <input id="inUrl" type="text" value="https://jobs.example.org/open" required />
-              </label>
-              <label>数据目标（自然语言描述）
-                <textarea id="inGoal" rows="3">采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。</textarea>
-              </label>
-              <label>或首屏结构化样例（可选 JSON）
-                <textarea id="inSample" rows="3" placeholder='{"job_id":"J01","title":"数据工程师","cities":["上海"],"require":"掌握 Python"}'></textarea>
-              </label>
-              <div class="row-gap">
-                <label class="inline-check"><input id="inUseLlm" type="checkbox" /> 使用真实 LLM 模型渠道（需先完成 Agent 配置）</label>
+        <div class="split-workbench">
+          <div class="wb-left">
+            <div class="pane wb-intake-pane">
+              <div class="pane-head">
+                <h2>新源接入表单</h2>
+                <button type="button" class="btn btn-xs" onclick="previewTarget()">预览 target</button>
               </div>
-              <div class="row-gap">
-                <button type="button" class="btn" onclick="previewTarget()">预览 target.json</button>
-                <button type="submit" class="btn btn-primary">提交主控接入</button>
+              <div class="pane-scroll">
+                <form id="intakeForm" class="form-stack">
+                  <label>入口 URL
+                    <input id="inUrl" type="text" value="https://jobs.example.org/open" required />
+                  </label>
+                  <label>数据目标（自然语言描述）
+                    <textarea id="inGoal" rows="2">采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。</textarea>
+                  </label>
+                  <label>结构化样例（可选 JSON）
+                    <textarea id="inSample" rows="2" placeholder='{"job_id":"J01","title":"数据工程师","cities":["上海"],"require":"掌握 Python"}'></textarea>
+                  </label>
+                  <label class="inline-check">
+                    <input id="inUseLlm" type="checkbox" checked />
+                    <span>使用真实 7 角色 LLM 渠道协作</span>
+                  </label>
+                  <div class="row-gap">
+                    <button id="intakeSubmitBtn" type="submit" class="btn btn-primary btn-sm" style="flex:1;">提交主控接入</button>
+                  </div>
+                </form>
+                <pre id="targetPreview" class="code-box hidden" style="margin-top:8px;"></pre>
               </div>
-            </form>
-            <pre id="targetPreview" class="code-box hidden"></pre>
+            </div>
+
+            <div class="pane wb-sessions-pane">
+              <div class="pane-head">
+                <h2>协作会话列表</h2>
+                <span id="sessionCountBadge" class="badge">0</span>
+              </div>
+              <div id="sessionList" class="pane-scroll stack-xs"></div>
+            </div>
           </div>
-          <div class="card">
-            <div class="card-head"><h2>协作会话列表</h2></div>
-            <div id="sessionList" class="list"></div>
+
+          <div class="pane wb-right">
+            <div class="pane-head">
+              <div class="row-gap">
+                <h2 id="timelineTitle">会话时间线</h2>
+                <span id="timelineStatusBadge" class="badge">未选择</span>
+                <span id="sseStatusBadge" class="badge hidden">实时同步</span>
+              </div>
+              <div id="timelineProgress" class="muted-xs"></div>
+            </div>
+            <div id="sessionTimeline" class="pane-scroll stack-sm">
+              <div class="empty-state">在左侧提交新源接入或选择一个历史会话，主控派单与专职 <code>decision / basis</code> 将在此实时流式呈现。</div>
+            </div>
           </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>会话时间线（主控派单 · 专职 decision / basis 判断 · 交接产物）</h2></div>
-          <div id="sessionTimeline" class="stack-sm muted-sm">选择一个会话查看完整协作记录。</div>
         </div>
       </section>
 
-      <!-- VIEW 4: CONFIG & TEMPLATES -->
+      <!-- VIEW 4: CONFIG & TEMPLATES (Sub-tabs, zero outer scroll) -->
       <section id="view-config" class="view">
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h2>7 角色模型渠道配置</h2>
-              <div id="llmFilePath" class="muted-xs">配置文件：config/agents/llm.yaml</div>
-            </div>
-            <button id="saveLlmBtn" class="btn btn-primary btn-sm">保存并校验配置</button>
+        <div class="subtab-bar">
+          <button class="subtab active" data-subtab="cfg-llm">7 角色模型渠道</button>
+          <button class="subtab" data-subtab="cfg-prompts">提示词治理（仅设计者）</button>
+          <button class="subtab" data-subtab="cfg-templates">专职模板库（basic / composite）</button>
+          <div style="margin-left:auto;" class="row-gap">
+            <span id="llmFilePath" class="muted-xs">config/agents/llm.yaml</span>
           </div>
-          <div id="llmErrors" class="alert hidden"></div>
-          <div id="llmGrid" class="llm-grid"></div>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <h2>提示词管理（仅设计者可编辑启用）</h2>
-              <select id="promptRoleSelect"></select>
+        <div id="subtab-cfg-llm" class="subtab-panel active">
+          <div class="pane full-pane">
+            <div class="pane-head">
+              <h2>OpenAI 兼容模型渠道配置</h2>
+              <button id="saveLlmBtn" class="btn btn-primary btn-xs">保存并校验配置</button>
             </div>
-            <div id="promptMeta" class="muted-xs" style="margin-bottom:8px;"></div>
-            <textarea id="promptEditor" rows="12" class="mono-area"></textarea>
-            <div class="row-gap" style="margin-top:8px;">
-              <input id="promptNote" type="text" placeholder="版本变更说明" style="flex:1;" />
-              <button class="btn btn-primary btn-sm" onclick="savePrompt()">以设计者身份保存并启用新版</button>
+            <div id="llmErrors" class="alert hidden" style="margin:8px 14px 0;"></div>
+            <div id="llmGrid" class="pane-scroll llm-grid"></div>
+          </div>
+        </div>
+
+        <div id="subtab-cfg-prompts" class="subtab-panel">
+          <div class="pane full-pane">
+            <div class="pane-head">
+              <div class="row-gap">
+                <h2>系统提示词版本管理</h2>
+                <select id="promptRoleSelect"></select>
+                <span id="promptMeta" class="muted-xs"></span>
+              </div>
+              <div class="row-gap">
+                <input id="promptNote" type="text" placeholder="版本变更说明" style="width:200px;" />
+                <button class="btn btn-primary btn-xs" onclick="savePrompt()">以设计者身份保存并启用新版</button>
+              </div>
+            </div>
+            <div class="pane-scroll" style="display:flex;flex-direction:column;">
+              <textarea id="promptEditor" class="mono-area full-textarea"></textarea>
             </div>
           </div>
+        </div>
 
-          <div class="card">
-            <div class="card-head">
-              <h2>专职角色模板库（basic / composite）</h2>
-              <select id="templateRoleSelect"></select>
+        <div id="subtab-cfg-templates" class="subtab-panel">
+          <div class="pane full-pane">
+            <div class="pane-head">
+              <div class="row-gap">
+                <h2>专职角色模板库</h2>
+                <select id="templateRoleSelect"></select>
+              </div>
+              <span class="muted-xs">所有模板均附带独立单测，入库不覆盖旧版本</span>
             </div>
-            <div id="templateList" class="stack-sm"></div>
+            <div id="templateList" class="pane-scroll stack-sm"></div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 5: NODES -->
+      <!-- VIEW 5: NODES & SING-BOX PROXIES -->
       <section id="view-nodes" class="view">
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <h2>通过 URL 导入 sing-box 节点</h2>
-              <span id="singboxStatusBadge" class="badge">检查 sing-box...</span>
-            </div>
-            <form id="importNodeForm" class="form-stack">
-              <label>节点 URL（支持单条或多行 `vless://...` REALITY/TLS 链接，凭据仅存私有文件）
-                <textarea id="importNodeUris" rows="3" placeholder="vless://<uuid>@<host>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=...&fp=chrome&pbk=...&sid=...&type=tcp&headerType=none#Label" required></textarea>
-              </label>
-              <div class="row-gap">
-                <select id="importNodeRole">
-                  <option value="relay">前置 / 直出节点 (relay)</option>
-                  <option value="exit">落地节点 (exit)</option>
-                </select>
-                <button type="submit" class="btn btn-primary btn-sm">导入并加载 sing-box</button>
-                <button type="button" class="btn btn-sm" onclick="reloadSingbox()">重载 sing-box</button>
+        <div class="split-nodes">
+          <div class="pane-col-left">
+            <div class="pane">
+              <div class="pane-head">
+                <h2>URL 导入 sing-box 节点</h2>
+                <span id="singboxStatusBadge" class="badge">检查中</span>
               </div>
-            </form>
-            <div id="singboxError" class="alert hidden" style="margin-top:8px;"></div>
+              <div class="pane-scroll">
+                <form id="importNodeForm" class="form-stack">
+                  <label>VLESS URL（单条或多行，凭据隔离存储）
+                    <textarea id="importNodeUris" rows="3" placeholder="vless://<uuid>@<host>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=...&fp=chrome&pbk=...&sid=...&type=tcp&headerType=none#Label" required></textarea>
+                  </label>
+                  <div class="row-gap">
+                    <select id="importNodeRole" style="flex:1;">
+                      <option value="relay">前置 / 直出节点 (relay)</option>
+                      <option value="exit">落地节点 (exit)</option>
+                    </select>
+                    <button type="submit" class="btn btn-primary btn-xs">导入</button>
+                    <button type="button" class="btn btn-xs" onclick="reloadSingbox()">重载</button>
+                  </div>
+                </form>
+                <div id="singboxError" class="alert hidden" style="margin-top:8px;"></div>
+              </div>
+            </div>
+
+            <div class="pane">
+              <div class="pane-head"><h2>新建 sing-box 链式代理（detour）</h2></div>
+              <div class="pane-scroll">
+                <form id="chainNodeForm" class="form-stack">
+                  <label>前置节点 (relay)
+                    <select id="chainRelaySelect"></select>
+                  </label>
+                  <label>落地节点 (exit)
+                    <select id="chainExitSelect"></select>
+                  </label>
+                  <label>链式节点名称（可选）
+                    <input id="chainNodeName" type="text" placeholder="例如：HK_Relay → TW_Exit" />
+                  </label>
+                  <button type="submit" class="btn btn-primary btn-xs">创建链式代理</button>
+                </form>
+              </div>
+            </div>
           </div>
 
-          <div class="card">
-            <div class="card-head"><h2>新建 sing-box 链式代理（前置 → 落地 detour）</h2></div>
-            <form id="chainNodeForm" class="form-stack">
-              <label>前置节点 (relay)
-                <select id="chainRelaySelect"></select>
-              </label>
-              <label>落地节点 (exit)
-                <select id="chainExitSelect"></select>
-              </label>
-              <label>链式节点名称（可选）
-                <input id="chainNodeName" type="text" placeholder="如：HK_Relay → TW_Exit" />
-              </label>
-              <button type="submit" class="btn btn-primary btn-sm">创建链式代理</button>
-            </form>
+          <div class="pane">
+            <div class="pane-head">
+              <h2>执行节点池与代理出口</h2>
+              <span class="muted-xs">勾选启用后供采集任务路由</span>
+            </div>
+            <div id="nodesList" class="pane-scroll stack-sm"></div>
           </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head"><h2>执行节点池与代理出口</h2></div>
-          <div id="nodesList" class="stack-sm"></div>
         </div>
       </section>
     </main>
