@@ -301,6 +301,136 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
         self.assertEqual(caller["script_url"], "https://static.dji.com/app.js")
         self.assertEqual((caller["line"], caller["column"]), (2, 1024))
 
+    def test_l1_aes_cbc_response_decrypt_and_offset_auto_runner(self) -> None:
+        import base64, html, json, threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from plain_data_layer.runner.clean import run_clean
+        from plain_data_layer.runner.collect import run_collection
+        from plain_data_layer.runner.packager import build_package
+
+        iv_str = "de7c21ed8d6f50fe"
+        key_str = "068b077bc1080c69"
+
+        def encrypt_cbc(pt_str: str) -> str:
+            pt = pt_str.encode("utf-8")
+            try:
+                from cryptography.hazmat.primitives import padding
+                from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                padder = padding.PKCS7(128).padder()
+                padded = padder.update(pt) + padder.finalize()
+                enc = Cipher(algorithms.AES(key_str.encode()), modes.CBC(iv_str.encode())).encryptor()
+                ct = enc.update(padded) + enc.finalize()
+            except ImportError:
+                import subprocess
+                ct = subprocess.run(
+                    ["openssl", "enc", "-e", "-aes-128-cbc", "-K", key_str.encode().hex(), "-iv", iv_str.encode().hex()],
+                    input=pt,
+                    capture_output=True,
+                    check=True,
+                ).stdout
+            return base64.b64encode(ct).decode("ascii")
+
+        all_jobs = [
+            {"id": f"J{i:02d}", "title": f"工程师 {i}", "locations": [{"provinceName": "广东", "cityName": "南山区"}], "jobDescription": f"<p>熟悉 Python {i}</p>"}
+            for i in range(1, 6)
+        ]
+
+        class MokaMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+            def do_GET(self):
+                init_val = html.escape(json.dumps({"aesIv": iv_str, "siteId": "170070"}), quote=True)
+                body = f'<html><body><input id="init-data" type="hidden" value="{init_val}"></body></html>'.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                req_b = json.loads(self.rfile.read(n).decode("utf-8"))
+                off = int(req_b.get("offset", 0))
+                lim = int(req_b.get("limit", 2))
+                pt = json.dumps({"code": 0, "data": {"jobStats": {"total": len(all_jobs)}, "jobs": all_jobs[off : off + lim]}}, ensure_ascii=False)
+                enc_env = json.dumps({"data": encrypt_cbc(pt), "necromancer": key_str}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(enc_env)))
+                self.end_headers()
+                self.wfile.write(enc_env)
+
+        srv = HTTPServer(("127.0.0.1", 0), MokaMockHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="pdl_moka_l1_") as tmp:
+                pkg = Path(tmp) / "pkg"
+                site_cfg = {
+                    "base_url": f"http://127.0.0.1:{port}",
+                    "entry_url": f"http://127.0.0.1:{port}/social",
+                    "http_method": "POST",
+                    "first_page_format": "json",
+                    "page_endpoint": "/api/jobs/v2",
+                    "request_body_template": {"limit": 2, "offset": 0},
+                    "offset_body_key": "offset",
+                    "offset_step": 2,
+                    "items_path": "data.jobs",
+                    "total_path": "data.jobStats.total",
+                    "item_id_field": "id",
+                    "details_required": False,
+                    "pagination": {"mode": "offset_auto", "max_pages": 10},
+                    "response_decrypt": {
+                        "algorithm": "aes_cbc_pkcs7",
+                        "data_field": "data",
+                        "key_field": "necromancer",
+                        "iv_source": "html_init_data",
+                        "iv_url": f"http://127.0.0.1:{port}/social",
+                        "iv_field": "aesIv",
+                        "input_id": "init-data",
+                    },
+                }
+                target = {
+                    "source_id": "mock_moka_l1",
+                    "domain": "recruitment",
+                    "target_version": 1,
+                    "url": f"http://127.0.0.1:{port}/social",
+                    "key": ["source_id", "job_id"],
+                    "scope": {"mode": "snapshot"},
+                    "fields": {"job_id": "string", "title": "string", "cities": "string[]", "require": "string"},
+                }
+                mapping_cfg = {
+                    "rule_version": "v1",
+                    "fields": {
+                        "job_id": {"source": "list", "path": "id"},
+                        "title": {"source": "list", "path": "title"},
+                        "cities": {"source": "list", "path": "locations"},
+                        "require": {"source": "list", "path": "jobDescription", "strip_html": True},
+                    },
+                }
+                build_package(
+                    pkg,
+                    target=target,
+                    site_cfg=site_cfg,
+                    dispatch_cfg={"list_mode": "parallel", "list_parallelism": 2, "details_parallelism": 1, "local_fallback": 1},
+                    mapping_cfg=mapping_cfg,
+                    required_capabilities=["http", "http_session"],
+                )
+                bdir = Path(tmp) / "batch"
+                bdir.mkdir()
+                col = run_collection(pkg, target, site_cfg, {"list_parallelism": 2, "details_parallelism": 1}, {"capabilities": ["http", "http_session"]}, bdir)
+                self.assertTrue(col["completed"])
+                self.assertEqual(col["completed_pages"], 3)
+                self.assertEqual(col["declared_total"], 5)
+
+                cln = run_clean(pkg, target, bdir)
+                self.assertEqual(cln["clean_count"], 5)
+                rows = [json.loads(ln) for ln in (bdir / "clean.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(rows[0]["cities"], ["南山区"])
+                self.assertEqual(rows[0]["require"], "熟悉 Python 1")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

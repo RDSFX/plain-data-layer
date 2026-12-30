@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from .crypto_decrypt import decrypt_aes_cbc_pkcs7, fetch_html_init_data
 from .diagnostics import classify_http_response
 
 
@@ -1101,9 +1102,12 @@ def trace_js_decrypt_via_cdp(
     webcrypto_calls: list[dict[str, Any]] = []
     script_urls: list[str] = []
     live_cipher = ""
+    live_top_keys: list[str] = []
+    dynamic_key_field: str | None = None
+    dynamic_key_val = ""
     enc_key = (encrypted_api or {}).get("encrypted_key") or "data"
 
-    # Re-fetch full live ciphertext sample if we have the encrypted API info
+    # Re-fetch full live ciphertext sample & inspect ALL top-level JSON keys (Playbook Rule 4: key often sits after data!)
     if encrypted_api and encrypted_api.get("url"):
         st_c, _, body_c = _http_request_raw(
             encrypted_api["url"],
@@ -1114,10 +1118,140 @@ def trace_js_decrypt_via_cdp(
         if st_c == 200:
             try:
                 jc = json.loads(body_c)
-                if isinstance(jc, dict) and isinstance(jc.get(enc_key), str):
-                    live_cipher = jc[enc_key]
+                if isinstance(jc, dict):
+                    live_top_keys = list(jc.keys())
+                    if isinstance(jc.get(enc_key), str):
+                        live_cipher = jc[enc_key]
+                    # Check sibling short string fields (16/24/32 bytes, e.g. MokaHR 'necromancer')
+                    for k, v in jc.items():
+                        if k != enc_key and isinstance(v, str) and len(v.encode("utf-8")) in (16, 24, 32):
+                            dynamic_key_field = k
+                            dynamic_key_val = v
+                            break
             except Exception:
                 pass
+
+    # Fast L1 offline decryption probe BEFORE spinning up browser: check HTML init-data aesIv + sibling key_field!
+    offline_verified = False
+    offline_site_cfg: dict[str, Any] | None = None
+    offline_mapping_hint: dict[str, Any] | None = None
+    offline_proof: dict[str, Any] | None = None
+
+    if live_cipher and dynamic_key_field and dynamic_key_val and encrypted_api:
+        try:
+            init_data = fetch_html_init_data(entry_url, input_id="init-data", timeout_sec=15.0, proxy_url=proxy_url)
+            aes_iv = str(init_data.get("aesIv") or "")
+            if len(aes_iv.encode("utf-8")) == 16:
+                pt1 = decrypt_aes_cbc_pkcs7(live_cipher, dynamic_key_val, aes_iv)
+                j1 = json.loads(pt1)
+                items1, total1, items_path, total_path = _extract_list_candidates(j1)
+                if items1:
+                    mp = infer_job_mapping_from_sample(items1[0])
+                    id_f = mp["job_id"]["path"]
+                    ids1 = {str(x.get(id_f)) for x in items1 if isinstance(x, dict) and x.get(id_f)}
+                    # Verify Page 2 in pure L1 HTTP with offline decrypt!
+                    url2, body2, pag_meta = _mutate_page2_request(
+                        str(encrypted_api["url"]),
+                        str(encrypted_api.get("method") or "POST"),
+                        encrypted_api.get("post_data"),
+                    )
+                    ids2: set[str] = set()
+                    p2_ok = False
+                    if url2:
+                        st2, _, raw2 = _http_request_raw(
+                            url2,
+                            method=str(encrypted_api.get("method") or "POST"),
+                            headers=encrypted_api.get("req_headers") or {"Content-Type": "application/json"},
+                            body_bytes=body2.encode("utf-8") if isinstance(body2, str) else None,
+                        )
+                        if st2 == 200:
+                            jraw2 = json.loads(raw2)
+                            k2 = str(jraw2.get(dynamic_key_field) or "")
+                            c2 = jraw2.get(enc_key)
+                            if k2 and isinstance(c2, str):
+                                j2 = json.loads(decrypt_aes_cbc_pkcs7(c2, k2, aes_iv))
+                                items2, _, _, _ = _extract_list_candidates(j2)
+                                ids2 = {str(x.get(id_f)) for x in items2 if isinstance(x, dict) and x.get(id_f)}
+                                p2_ok = bool(ids2) and not ids2.issubset(ids1)
+                    elif total1 is not None and len(items1) >= total1:
+                        p2_ok = True
+
+                    if p2_ok and pag_meta:
+                        parsed_api = urlsplit(str(encrypted_api["url"]))
+                        clean_entry = entry_url.split("#", 1)[0]
+                        offline_verified = True
+                        offline_mapping_hint = mp
+                        offline_site_cfg = {
+                            "base_url": f"{parsed_api.scheme}://{parsed_api.netloc}",
+                            "entry_url": entry_url,
+                            "http_method": str(encrypted_api.get("method") or "POST").upper(),
+                            "first_page_format": "json",
+                            "page_endpoint": parsed_api.path + (f"?{parsed_api.query}" if parsed_api.query else ""),
+                            "request_headers": {
+                                **(encrypted_api.get("req_headers") or {}),
+                                "Content-Type": "application/json",
+                                "Accept": "application/json",
+                            },
+                            "request_body_template": pag_meta.get("base_body") or json.loads(encrypted_api.get("post_data") or "{}"),
+                            "page_body_key": pag_meta["param"] if pag_meta.get("kind") == "body_page" else None,
+                            "offset_body_key": pag_meta["param"] if pag_meta.get("kind") == "body_offset" else None,
+                            "offset_step": int(pag_meta.get("step", 30)),
+                            "items_path": items_path or "data.jobs",
+                            "total_path": total_path or "data.jobStats.total",
+                            "item_id_field": id_f,
+                            "details_required": False,
+                            "pagination": {"mode": "offset_auto", "max_pages": 60},
+                            "response_decrypt": {
+                                "algorithm": "aes_cbc_pkcs7",
+                                "data_field": enc_key,
+                                "key_field": dynamic_key_field,
+                                "iv_source": "html_init_data",
+                                "iv_url": clean_entry,
+                                "iv_field": "aesIv",
+                                "input_id": "init-data",
+                            },
+                            "retry_timeout": 1,
+                        }
+                        offline_proof = {
+                            "algorithm": f"AES-{len(dynamic_key_val.encode('utf-8'))*8}-CBC-PKCS7",
+                            "data_field": enc_key,
+                            "key_field": dynamic_key_field,
+                            "iv_source": "html_init_data (CookieJar GET -> #init-data -> aesIv)",
+                            "page1_count": len(items1),
+                            "page2_count": len(ids2),
+                            "overlap_count": len(ids1 & ids2),
+                            "declared_total": total1,
+                            "sample_id": items1[0].get(id_f),
+                        }
+        except Exception:
+            pass
+
+    if offline_verified and offline_proof and offline_site_cfg:
+        cipher_analysis = analyze_ciphertext_payload(live_cipher)
+        return {
+            "ok": True,
+            "error": None,
+            "browser": "none (pure L1 HTTP verified)",
+            "entry_url": entry_url,
+            "encrypted_api_url": (encrypted_api or {}).get("url", ""),
+            "response_top_keys": live_top_keys,
+            "cipher_analysis": cipher_analysis,
+            "offline_proof": offline_proof,
+            "offline_site_config": offline_site_cfg,
+            "offline_mapping_hint": offline_mapping_hint,
+            "stack_traces": [],
+            "webcrypto_calls": [],
+            "caller": None,
+            "caller_snippet": "",
+            "script_urls": [],
+            "reproducible_offline": True,
+            "recommendation": (
+                f"离线解密验证通过！算法={offline_proof['algorithm']}，密钥来自响应字段 `{dynamic_key_field}`，"
+                f"IV 来自 L1 CookieJar GET 页面 `#init-data` 的 `aesIv`；纯 HTTP 离线连续解密第 1 页（{offline_proof['page1_count']} 条）"
+                f"与第 2 页（{offline_proof['page2_count']} 条，重复 {offline_proof['overlap_count']} 条，声明总数 {offline_proof['declared_total']}），"
+                "可直接降级为 L1 纯 HTTP 运行，运行期零浏览器！"
+            ),
+        }
 
     browser_ver = ""
     error_msg: str | None = None

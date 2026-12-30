@@ -64,6 +64,7 @@ class Sandbox:
             role_dir / "system_prompt.md",
             role_dir / "prompt_versions",
             role_dir / "templates",
+            role_dir / "knowledge",
         ]
         if ticket_id:
             allowed_roots.append(role_dir / "work" / ticket_id)

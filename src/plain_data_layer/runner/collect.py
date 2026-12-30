@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import math
 import socket
 import threading
 import time
@@ -14,6 +15,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .cdp_runtime import collect_mokahr_pages
+from .crypto_decrypt import decrypt_response_body, fetch_html_init_data
 from .diagnostics import classify_http_response
 from .utils import (
     extract_embedded_json,
@@ -70,6 +72,17 @@ def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[st
     """Generate initial logical tasks (L1 for cursor chain, or P1..Pn for independent page mode)."""
     pagination = site_cfg.get("pagination", {})
     mode = pagination.get("mode", "cursor")
+    if mode == "offset_auto":
+        return [
+            {
+                "task_id": "P1",
+                "task_type": "list",
+                "page_index": 1,
+                "input": {"page": 1},
+                "parents": [],
+                "discovery_refs": [],
+            }
+        ]
     if mode == "page":
         pages = pagination.get("pages") or list(range(1, int(target.get("scope", {}).get("pages", 1)) + 1))
         tasks = []
@@ -593,6 +606,40 @@ def run_collection(
     }
     node_rr = {"i": 0}
 
+    # Pre-fetch dynamic IV from HTML init-data once per batch when response_decrypt requires it (L1 HTTP)
+    decrypt_cfg = site_cfg.get("response_decrypt")
+    cached_iv: str | None = None
+    if isinstance(decrypt_cfg, dict):
+        cached_iv = decrypt_cfg.get("iv")
+        if decrypt_cfg.get("iv_source") == "html_init_data" and not cached_iv:
+            iv_url = str(decrypt_cfg.get("iv_url") or site_cfg.get("entry_url") or site_cfg.get("base_url") or "")
+            iv_field = str(decrypt_cfg.get("iv_field") or "aesIv")
+            input_id = str(decrypt_cfg.get("input_id") or "init-data")
+            try:
+                init_data = fetch_html_init_data(
+                    iv_url,
+                    input_id=input_id,
+                    timeout_sec=timeout_sec,
+                    proxy_url=run_cfg.get("proxy_url"),
+                )
+                cached_iv = str(init_data.get(iv_field) or "")
+            except Exception as exc:
+                err_msg = f"Failed to fetch decryption IV ({iv_field}) from {iv_url}: {exc}"
+                write_jsonl(batch_dir / "tasks.jsonl", [])
+                write_jsonl(batch_dir / "attempts.jsonl", [])
+                write_jsonl(batch_dir / "records.jsonl", [])
+                return {
+                    "completed": False,
+                    "execution_error": {"category": "decrypt_init_error", "message": err_msg},
+                    "declared_total": None,
+                    "completed_pages": 0,
+                    "site_requests": 1,
+                    "recovered_timeouts": 0,
+                    "invalid_responses": 0,
+                    "edges": [],
+                    "actual_dispatch": actual_dispatch,
+                }
+
     def pick_node() -> str:
         with stats_lock:
             nid = node_ids[node_rr["i"] % len(node_ids)]
@@ -655,6 +702,11 @@ def run_collection(
                     method=req_method,
                     body_bytes=req_body_bytes,
                 )
+                if http_status == 200 and isinstance(decrypt_cfg, dict):
+                    try:
+                        body = decrypt_response_body(body, decrypt_cfg, cached_iv=cached_iv)
+                    except Exception as dec_exc:
+                        raise CollectorError("decrypt_error", f"Response decrypt failed: {dec_exc}") from dec_exc
                 ext = "html" if ("html" in content_type.lower() or body.lstrip().startswith("<!doctype") or body.lstrip().startswith("<html")) else "json"
                 raw_filename = f"{t_id}_a{attempt_no}.{ext}"
                 (raw_dir / raw_filename).write_text(body, encoding="utf-8")
@@ -765,7 +817,81 @@ def run_collection(
     detail_queue: list[dict[str, Any]] = []
 
     pagination_mode = site_cfg.get("pagination", {}).get("mode", "cursor")
-    if pagination_mode == "page" and actual_dispatch["list_parallelism"] > 1:
+    if pagination_mode == "offset_auto":
+        # Fetch P1 first to discover declared_total, then fetch P2..PN (concurrently or serially)
+        p1_task = registered_seeds[0]
+        ok1, parsed1 = execute_single_task(p1_task)
+        if not ok1 or parsed1 is None:
+            execution_error = {
+                "category": p1_task["error_category"] or "request_error",
+                "message": p1_task["error_message"] or "List task P1 failed",
+            }
+        else:
+            stats["completed_pages"] += 1
+            if parsed1.get("declared_total") is not None:
+                stats["declared_total"] = parsed1["declared_total"]
+            exp1 = ledger.expand_list_result(
+                p1_task, p1_task["selected_attempt_id"], parsed1, site_cfg, target, visited_cursors
+            )
+            detail_queue.extend(exp1["new_detail_tasks"])
+
+            step = max(1, int(site_cfg.get("offset_step", 30)))
+            max_pages = int(site_cfg.get("pagination", {}).get("max_pages", 60))
+            scope = target.get("scope", {})
+            if scope.get("mode") == "window" and scope.get("pages"):
+                total_pages = min(max_pages, int(scope["pages"]))
+            elif stats["declared_total"] is not None:
+                total_pages = min(max_pages, max(1, math.ceil(int(stats["declared_total"]) / step)))
+            else:
+                total_pages = 1
+
+            rem_tasks: list[dict[str, Any]] = []
+            for pno in range(2, total_pages + 1):
+                pt, _ = ledger.register_task(
+                    task_id=f"P{pno}",
+                    task_type="list",
+                    task_input={"page": pno},
+                    parent_id="P1",
+                    discovery_ref="P1:total",
+                    page_index=pno,
+                )
+                rem_tasks.append(pt)
+
+            if rem_tasks:
+                list_workers = max(1, min(4, int(actual_dispatch.get("list_parallelism", 2))))
+                if list_workers > 1:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=list_workers) as pool:
+                        futs = {pool.submit(execute_single_task, pt): pt for pt in rem_tasks}
+                        for fut in concurrent.futures.as_completed(futs):
+                            pt = futs[fut]
+                            ok_p, parsed_p = fut.result()
+                            if not ok_p or parsed_p is None:
+                                execution_error = {
+                                    "category": pt["error_category"] or "request_error",
+                                    "message": pt["error_message"] or f"List task {pt['task_id']} failed",
+                                }
+                                continue
+                            with stats_lock:
+                                stats["completed_pages"] += 1
+                            exp_p = ledger.expand_list_result(
+                                pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
+                            )
+                            detail_queue.extend(exp_p["new_detail_tasks"])
+                else:
+                    for pt in rem_tasks:
+                        ok_p, parsed_p = execute_single_task(pt)
+                        if not ok_p or parsed_p is None:
+                            execution_error = {
+                                "category": pt["error_category"] or "request_error",
+                                "message": pt["error_message"] or f"List task {pt['task_id']} failed",
+                            }
+                            break
+                        stats["completed_pages"] += 1
+                        exp_p = ledger.expand_list_result(
+                            pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
+                        )
+                        detail_queue.extend(exp_p["new_detail_tasks"])
+    elif pagination_mode == "page" and actual_dispatch["list_parallelism"] > 1:
         # Independent pages executed concurrently
         def run_list_page(t: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
             ok, parsed = execute_single_task(t)

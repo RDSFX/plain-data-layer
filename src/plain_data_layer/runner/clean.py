@@ -49,9 +49,11 @@ def _normalize_value(val: Any, field_type: str, *, strip_html: bool = False) -> 
                     continue
                 if isinstance(x, dict):
                     part = str(
-                        x.get("city")
+                        x.get("cityName")
+                        or x.get("city")
                         or x.get("name")
                         or x.get("label")
+                        or x.get("provinceName")
                         or x.get("province")
                         or x.get("country")
                         or x.get("address")

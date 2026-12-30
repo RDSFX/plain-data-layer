@@ -1,6 +1,6 @@
 {
   "role": "js_reverse",
-  "updated_at": "2026-12-30T11:43:53.510Z",
+  "updated_at": "2026-12-30T12:08:49.651Z",
   "basic": [
     {
       "name": "cipher_fingerprint",
@@ -106,6 +106,26 @@
     }
   ],
   "composite": [
+    {
+      "name": "aes_cbc_offline_decrypt",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/composite/aes_cbc_offline_decrypt/v1",
+          "summary": "针对「响应体下发动态密钥（如 `necromancer`）+ 首屏 HTML 隐藏 `#init-data` 携带 `aesIv`」的 AES-CBC-PKCS7 前端加密体系（如 MokaHR 大疆/Shopee/SHEIN），执行脱离浏览器的 L1 纯 HTTP 离线解密与校验。",
+          "depends_on": [
+            "basic/cipher_fingerprint/v1",
+            "basic/key_iv_extractor/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T12:08:49.648Z"
+          }
+        }
+      ]
+    },
     {
       "name": "cdp_decrypt_trace",
       "kind": "composite",

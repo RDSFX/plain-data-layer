@@ -1,6 +1,6 @@
 {
   "role": "js_reverse",
-  "active_version": "v1",
+  "active_version": "v2",
   "versions": [
     {
       "version": "v1",
@@ -9,6 +9,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-30T11:28:38.616Z",
       "note": "Initial v0.5 design handoff prompt"
+    },
+    {
+      "version": "v2",
+      "file": "v2.md",
+      "sha256": "4d2fa7df6ee0b65f66286a76ebddc443dfa5a4559ac230be6d5c5e98fd78bec0",
+      "updated_by": "designer",
+      "updated_at": "2026-12-30T12:07:05.496Z",
+      "note": "沉淀通用调用栈逆向与密文排查调试方法论"
     }
   ]
 }

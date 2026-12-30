@@ -492,12 +492,22 @@ class CollaborativeOrchestrator:
 
         ca = report.get("cipher_analysis") or {}
         caller = report.get("caller") or {}
-        fb_dec = (
-            f"JS 逆向追踪完成：已定位解密调用栈 {caller.get('script_url', '')}:{caller.get('line', '')}:{caller.get('column', '')}，但未提取出可独立离线复现的静态密钥，建议保留当前已验证浏览器方案。"
-            if caller
-            else "JS 逆向追踪完成：已完成密文指纹分析但未定位到可独立离线解密的静态算法，建议保留当前已验证浏览器方案。"
-        )
-        fb_bas = report.get("recommendation") or f"密文分析={ca}"
+        offline_ok = bool(report.get("reproducible_offline"))
+        proof = report.get("offline_proof") or {}
+        if offline_ok:
+            fb_dec = (
+                f"JS 逆向离线解密验证通过（{proof.get('algorithm', 'AES-CBC')}）："
+                f"纯 L1 HTTP 解密两页不重复（第 1 页 {proof.get('page1_count')} 条、第 2 页 {proof.get('page2_count')} 条，声明总数 {proof.get('declared_total')}），"
+                "可降级为 L1 纯 HTTP 运行，无需浏览器！"
+            )
+            fb_bas = report.get("recommendation") or f"offline_proof={proof}"
+        else:
+            fb_dec = (
+                f"JS 逆向追踪完成：已定位解密调用栈 {caller.get('script_url', '')}:{caller.get('line', '')}:{caller.get('column', '')}，但未提取出可独立离线复现的静态密钥，建议保留当前已验证浏览器方案。"
+                if caller
+                else "JS 逆向追踪完成：已完成密文指纹分析但未定位到可独立离线解密的静态算法，建议保留当前已验证浏览器方案。"
+            )
+            fb_bas = report.get("recommendation") or f"密文分析={ca}"
 
         # Use dedicated js_reverse LLM only if configured; otherwise fall back cleanly to real trace evidence
         js_llm_ready = False
@@ -1174,7 +1184,24 @@ class CollaborativeOrchestrator:
                     probe_plan=plan,
                     use_llm=use_llm,
                 )
-                plan["js_reverse_report"] = jsr_res["report"]
+                jsr_rep = jsr_res["report"]
+                plan["js_reverse_report"] = jsr_rep
+                # If js_reverse PROVED offline decryption across 2 pages -> downgrade plan to L1 pure HTTP (ZERO browser!)
+                if jsr_rep.get("reproducible_offline") and jsr_rep.get("offline_site_config"):
+                    plan["ready_for_build"] = True
+                    plan["downgraded_to_l1_offline_decrypt"] = True
+                    plan["runtime_levels"] = {"list": "L1_http_aes_cbc_decrypt", "detail": "inline_in_list"}
+                    plan["required_capabilities"] = ["http", "http_session"]
+                    plan["site_config"] = jsr_rep["offline_site_config"]
+                    if jsr_rep.get("offline_mapping_hint"):
+                        plan["mapping_hint"] = jsr_rep["offline_mapping_hint"]
+                    plan["templates_used"] = list(
+                        dict.fromkeys(
+                            (plan.get("templates_used") or [])
+                            + ["js_reverse/composite/aes_cbc_offline_decrypt/v1"]
+                        )
+                    )
+                    write_json(Path(t_probe["out_dir"]) / "plan.json", plan)
 
             # Probe-only mode completes right after probe (and optional js_reverse) without generating or registering a package
             if probe_only:

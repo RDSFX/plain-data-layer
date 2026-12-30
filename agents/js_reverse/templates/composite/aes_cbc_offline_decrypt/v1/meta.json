@@ -1,0 +1,15 @@
+{
+  "role": "js_reverse",
+  "kind": "composite",
+  "name": "aes_cbc_offline_decrypt",
+  "version": "v1",
+  "depends_on": [
+    "basic/cipher_fingerprint/v1",
+    "basic/key_iv_extractor/v1"
+  ],
+  "admitted_at": "2026-12-30T12:08:49.648Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T12:08:49.648Z"
+  }
+}
