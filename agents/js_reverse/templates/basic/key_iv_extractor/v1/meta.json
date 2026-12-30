@@ -1,0 +1,12 @@
+{
+  "role": "js_reverse",
+  "kind": "basic",
+  "name": "key_iv_extractor",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T11:43:34.335Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T11:43:34.335Z"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "role": "js_reverse",
+  "kind": "composite",
+  "name": "offline_vs_browser_cost_gate",
+  "version": "v1",
+  "depends_on": [
+    "basic/cipher_fingerprint/v1",
+    "basic/key_iv_extractor/v1"
+  ],
+  "admitted_at": "2026-12-30T11:43:53.508Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T11:43:53.508Z"
+  }
+}

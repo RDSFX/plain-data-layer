@@ -1,6 +1,6 @@
 {
   "role": "js_reverse",
-  "updated_at": "2026-12-30T11:29:26.825Z",
+  "updated_at": "2026-12-30T11:43:53.510Z",
   "basic": [
     {
       "name": "cipher_fingerprint",
@@ -15,6 +15,91 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T11:29:26.762Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "crypto_hook_injector",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/basic/crypto_hook_injector/v1",
+          "summary": "生成只读运行时加密库 Hook 脚本，覆盖 `CryptoJS.AES`、`crypto.subtle.{encrypt,decrypt,sign}`、`window.atob` 与 `TextDecoder.prototype.decode`，用于捕获算法名、IV 长度、明/密文片段与调用栈。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:42:58.022Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "key_iv_extractor",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/basic/key_iv_extractor/v1",
+          "summary": "从 JS 源码片段中静态提取疑似硬编码密钥、IV、Salt 与 RSA PEM 公钥（如 `enc.Utf8.parse(\"...\")`、`enc.Hex.parse(\"...\")`、`key/iv` 字面量），并标注 AES-128/192/256 或 SM4 长度分类。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:43:34.335Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "sign_recipe_verifier",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/basic/sign_recipe_verifier/v1",
+          "summary": "纯 Python 标准库离线签名复现校验器：针对捕获到的请求参数、时间戳、Nonce 与目标签名值，逐一验证常见 MD5 / SHA256 / HMAC-SHA256 配方是否与线上签名完全一致。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:43:34.406Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "webpack_chunk_locator",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/basic/webpack_chunk_locator/v1",
+          "summary": "静态扫描压缩后的 Webpack / Vite 前端 JS bundle，识别打包器特征（`webpackChunk` / `webpackJsonp` / `__webpack_require__` / ESM Vite），按加密与签名关键词定位命中位置并截取上下文源码片段。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:43:34.271Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "xhr_fetch_hook",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/basic/xhr_fetch_hook/v1",
+          "summary": "生成只读 CDP `window.fetch` 与 `XMLHttpRequest` 请求拦截脚本，记录请求方法、URL、动态签名请求头、请求体及调用栈，并提供签名头自动识别辅助函数。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:42:57.959Z"
           }
         }
       ]
@@ -36,6 +121,69 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T11:29:26.824Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "offline_vs_browser_cost_gate",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/composite/offline_vs_browser_cost_gate/v1",
+          "summary": "离线解密 vs 浏览器 JS 注入的工程成本与稳定性决策门禁：严格要求离线解密必须通过实测对照（`offline_roundtrip_verified=True`）才允许降级至 L0，否则按 L2 无头优先、L3 有头兜底输出最小依赖建议。",
+          "depends_on": [
+            "basic/cipher_fingerprint/v1",
+            "basic/key_iv_extractor/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:43:53.508Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "request_sign_reverse",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/composite/request_sign_reverse/v1",
+          "summary": "请求签名参数逆向与离线复验组合模板：提取动态签名请求头、在打包 JS 中定位签名逻辑，并调用离线签名校验器验证纯 Python 签名能否逐字节复现。",
+          "depends_on": [
+            "basic/xhr_fetch_hook/v1",
+            "basic/webpack_chunk_locator/v1",
+            "basic/sign_recipe_verifier/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:43:53.441Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "response_decrypt_audit",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/js_reverse/templates/composite/response_decrypt_audit/v1",
+          "summary": "响应密文端到端逆向审计组合模板：整合密文指纹、Webpack/Vite 加密片段定位与静态 Key/IV 提取，输出结构化审计结论（绝不在未实测复现前宣称可离线解密）。",
+          "depends_on": [
+            "basic/cipher_fingerprint/v1",
+            "basic/crypto_hook_injector/v1",
+            "basic/webpack_chunk_locator/v1",
+            "basic/key_iv_extractor/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T11:43:53.364Z"
           }
         }
       ]

@@ -13,7 +13,7 @@ const VIEW_META = {
   pipelines: ["流水线", "双端统一流程包 · 告警不自动唤起 Agent"],
   inspector: ["体检与溯源", "从异常字段穿透至原始响应与请求尝试 · 人工发起修正"],
   workbench: ["Agent 协作台", "实时 SSE 同步派单、decision / basis 与本地无痕 Chrome 接入"],
-  config: ["配置与模板", "7 角色模型渠道、设计者提示词治理与 36 个专职模板"],
+  config: ["配置与模板", "模型渠道（7 核心 + 可选 JS 逆向）、设计者提示词治理与专职模板库"],
   nodes: ["节点管理", "云端真实有头 Google Chrome CDP、本地无痕接入与 sing-box 链式代理"],
 };
 

@@ -1,0 +1,16 @@
+{
+  "role": "js_reverse",
+  "kind": "composite",
+  "name": "request_sign_reverse",
+  "version": "v1",
+  "depends_on": [
+    "basic/xhr_fetch_hook/v1",
+    "basic/webpack_chunk_locator/v1",
+    "basic/sign_recipe_verifier/v1"
+  ],
+  "admitted_at": "2026-12-30T11:43:53.441Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T11:43:53.441Z"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "role": "js_reverse",
+  "kind": "composite",
+  "name": "response_decrypt_audit",
+  "version": "v1",
+  "depends_on": [
+    "basic/cipher_fingerprint/v1",
+    "basic/crypto_hook_injector/v1",
+    "basic/webpack_chunk_locator/v1",
+    "basic/key_iv_extractor/v1"
+  ],
+  "admitted_at": "2026-12-30T11:43:53.364Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T11:43:53.364Z"
+  }
+}
