@@ -345,6 +345,7 @@ class PlatformService:
         run_cfg: dict[str, Any],
         *,
         repeat: int = 1,
+        allow_live_inventory_drift: float = 0.0,
     ) -> dict[str, Any]:
         """Verify the exact same package via BOTH platform runner and isolated standalone CLI (model & controller OFF)."""
         pkg = Path(package_dir).resolve()
@@ -385,7 +386,7 @@ class PlatformService:
                     encoding="utf-8",
                     errors="replace",
                     env=clean_env,
-                    timeout=150,
+                    timeout=300,
                 )
                 c_res = json.loads(proc.stdout)
                 c_dir = Path(c_res["batch_dir"])
@@ -403,6 +404,7 @@ class PlatformService:
         unique_run_dirs = len(set(all_run_ids)) == len(all_run_ids)
 
         ref_clean = platform_runs[0]["clean"]
+        ref_by_id = {str(r.get("record_id")): r for r in ref_clean}
         ref_exit = platform_runs[0]["quality"]["exit_code"]
         ref_gate = platform_runs[0]["quality"]["gate_decision"]
         ref_missing = (platform_runs[0]["quality"]["source_missing"], platform_runs[0]["quality"]["clean_missing"])
@@ -414,14 +416,25 @@ class PlatformService:
         for item in platform_runs + cli_runs:
             if item["run"].get("model_calls", 0) != 0:
                 zero_model_calls = False
-            if item["clean"] != ref_clean:
-                consistent = False
             if item["quality"]["exit_code"] != ref_exit or item["quality"]["gate_decision"] != ref_gate:
-                consistent = False
-            if (item["quality"]["source_missing"], item["quality"]["clean_missing"]) != ref_missing:
                 consistent = False
             if item["quality"]["exit_code"] != 0:
                 all_passed = False
+
+            if allow_live_inventory_drift <= 0.0:
+                if item["clean"] != ref_clean:
+                    consistent = False
+                if (item["quality"]["source_missing"], item["quality"]["clean_missing"]) != ref_missing:
+                    consistent = False
+            else:
+                cur_by_id = {str(r.get("record_id")): r for r in item["clean"]}
+                union_ids = set(ref_by_id.keys()) | set(cur_by_id.keys())
+                inter_ids = set(ref_by_id.keys()) & set(cur_by_id.keys())
+                jaccard = (len(inter_ids) / len(union_ids)) if union_ids else 1.0
+                if jaccard < (1.0 - allow_live_inventory_drift):
+                    consistent = False
+                elif any(cur_by_id[rid] != ref_by_id[rid] for rid in inter_ids):
+                    consistent = False
 
         passed = manifest_check["valid"] and unique_run_dirs and consistent and zero_model_calls and all_passed
         return {

@@ -199,18 +199,34 @@ def run_inspect(
     coverage_passed = True
 
     if scope_mode == "snapshot" and coverage_basis == "declared_total":
-        if declared_total is not None:
+        if declared_total is not None and int(declared_total) > 0:
             gap = max(0, int(declared_total) - len(raw_unique_ids_ordered))
-            max_gap = int(coverage_cfg.get("max_gap", 0))
-            if gap > max_gap:
-                coverage_passed = False
-                quality_reasons.append(f"Coverage gap {gap} exceeds max_gap={max_gap}")
-            global_coverage = round(len(raw_unique_ids_ordered) / declared_total, 6) if declared_total > 0 else 1.0
+            global_coverage = round(len(raw_unique_ids_ordered) / declared_total, 6)
+            if "min_ratio" in coverage_cfg and coverage_cfg["min_ratio"] is not None:
+                min_ratio = float(coverage_cfg["min_ratio"])
+                if global_coverage < min_ratio:
+                    coverage_passed = False
+                    quality_reasons.append(
+                        f"Coverage ratio {global_coverage} ({len(raw_unique_ids_ordered)}/{declared_total}) below min_ratio={min_ratio}"
+                    )
+            else:
+                max_gap = int(coverage_cfg.get("max_gap", 0))
+                if gap > max_gap:
+                    coverage_passed = False
+                    quality_reasons.append(f"Coverage gap {gap} exceeds max_gap={max_gap}")
+        elif declared_total == 0:
+            gap = 0
+            global_coverage = 1.0
         else:
             # Declared total missing when snapshot requires it
             if completed:
                 coverage_passed = False
                 quality_reasons.append("Declared total missing for snapshot coverage check")
+    elif scope_mode == "snapshot" and coverage_basis == "pages_exhausted":
+        global_coverage = None
+        if completed and len(raw_unique_ids_ordered) == 0:
+            coverage_passed = False
+            quality_reasons.append("No records collected across exhausted pages")
     elif scope_mode == "window":
         req_pages = int(coverage_cfg.get("required", scope.get("pages", 1)))
         global_coverage = None  # Never fabricate global coverage when site total is unknown

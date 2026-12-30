@@ -236,11 +236,12 @@ class CollaborativeOrchestrator:
                     "first_page_format": "json",
                     "page_endpoint": "/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageSize=20",
                     "page_param": "pageIndex",
+                    "offset_step": 20,
                     "items_path": "Data.Posts",
                     "total_path": "Data.Count",
                     "item_id_field": "PostId",
                     "details_required": False,
-                    "pagination": {"mode": "page", "pages": [1, 2]},
+                    "pagination": {"mode": "offset_auto", "max_pages": 300},
                     "retry_timeout": 1,
                 },
                 "mapping_hint": {
@@ -337,7 +338,7 @@ class CollaborativeOrchestrator:
                         "total_path": "data.count",
                         "item_id_field": "id",
                         "details_required": False,
-                        "pagination": {"mode": "offset_auto", "max_pages": 40},
+                        "pagination": {"mode": "offset_auto", "max_pages": 200},
                         "retry_timeout": 1,
                     }
                     mapping_hint = {
@@ -1156,7 +1157,8 @@ class CollaborativeOrchestrator:
         is_cdp_flow = site_cfg.get("collection_mode") == "mokahr_cdp"
         dispatch_cfg = {
             "list_mode": "mokahr_cdp_serial" if is_cdp_flow else ("serial" if site_cfg.get("pagination", {}).get("mode", "cursor") == "cursor" else "parallel"),
-            "details_parallelism": 1 if is_cdp_flow else (2 if site_cfg.get("details_required") else 1),
+            "list_parallelism": 1 if is_cdp_flow else 4,
+            "details_parallelism": 1 if is_cdp_flow else (6 if site_cfg.get("details_required") else 1),
             "local_fallback": 1,
             "detail_timeout_retries": int((constraints or {}).get("retry_timeout", 1)),
         }
@@ -1205,14 +1207,22 @@ class CollaborativeOrchestrator:
         )
         self.wb.record_decision(sid, role="clean", ticket_id=t_clean["ticket_id"], decision=cl_dec, basis=cl_bas, artifact_refs=[str(clean_out / "mapping.json")])
 
-        # Adjust live external scope/coverage appropriately
+        # Adjust live external scope/coverage appropriately: ALWAYS full snapshot (never truncate to 2 pages!)
         if not use_mock:
             # Real production job boards occasionally omit optional city/require on 1-2% of postings; keep strict on ID/title
             target.setdefault("max_missing", {})
             target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
             target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
 
-            if plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0", "xhr_downgraded_l1_csrf"):
+            dec_total = plan.get("declared_total")
+            has_declared_total = isinstance(dec_total, int) and dec_total > 0
+            if site_cfg.get("pagination", {}).get("mode") in ("offset_auto", "cursor"):
+                target["scope"] = {"mode": "snapshot", "filter": "在招"}
+                if has_declared_total:
+                    target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
+                else:
+                    target["coverage"] = {"basis": "pages_exhausted"}
+            elif plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0", "xhr_downgraded_l1_csrf"):
                 base_pages = len((site_cfg.get("pagination") or {}).get("pages") or [1, 2])
                 variants = site_cfg.get("list_variants")
                 if isinstance(variants, list) and len(variants) > 0:
@@ -1221,22 +1231,9 @@ class CollaborativeOrchestrator:
                     pages_len = base_pages
                 target["scope"] = {"mode": "window", "channel": "social", "pages": pages_len}
                 target["coverage"] = {"basis": "pages", "required": pages_len}
-            elif plan.get("ats_detected") == "feishu_hire":
-                dec_total = plan.get("declared_total")
-                if dec_total is not None and int(dec_total) > 400:
-                    target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
-                    target["coverage"] = {"basis": "pages", "required": 2}
-                else:
-                    target["scope"] = {"mode": "snapshot", "channel": "social"}
-                    target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
-            elif plan.get("ats_detected") == "mokahr_spa":
-                dec_total = plan.get("declared_total")
-                if site_cfg.get("details_required") or (dec_total is not None and int(dec_total) > 600):
-                    target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
-                    target["coverage"] = {"basis": "pages", "required": 2}
-                else:
-                    target["scope"] = {"mode": "snapshot", "channel": "social"}
-                    target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
+            elif plan.get("ats_detected") in ("feishu_hire", "mokahr_spa"):
+                target["scope"] = {"mode": "snapshot", "filter": "在招"}
+                target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
 
         # 5. Assemble candidate package
         cand_pkg_dir = self.service.data_dir / "candidates" / f"{target['source_id']}_{flow_version}_{sid}"
@@ -1283,7 +1280,12 @@ class CollaborativeOrchestrator:
         if proxy_url:
             verify_cfg["proxy_url"] = proxy_url
 
-        verify_report = self.service.dual_entry_verify(cand_pkg_dir, verify_cfg, repeat=2 if use_mock else 1)
+        verify_report = self.service.dual_entry_verify(
+            cand_pkg_dir,
+            verify_cfg,
+            repeat=2 if use_mock else 1,
+            allow_live_inventory_drift=0.0 if use_mock else 0.02,
+        )
         self.wb.record_decision(
             sid,
             role="execute",
@@ -1476,7 +1478,7 @@ class CollaborativeOrchestrator:
             # MULTI-URL GROUP SUPPORT: if extra_urls belong to the same (company, category) group, probe & merge list_variants
             if extra_urls and plan.get("ready_for_build") and isinstance(plan.get("site_config"), dict):
                 base_sc = plan["site_config"]
-                if base_sc.get("pagination", {}).get("mode") == "page":
+                if base_sc.get("pagination", {}).get("mode") in ("page", "offset_auto"):
                     base_pages = list((base_sc.get("pagination") or {}).get("pages") or [1, 2])
                     variants: list[dict[str, Any]] = [
                         {

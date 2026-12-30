@@ -199,19 +199,22 @@ def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | 
         return [], None, None, None
     best_items: list[dict[str, Any]] = []
     best_items_path: str | None = None
-    declared_total: int | None = None
-    total_path: str | None = None
+    total_candidates: list[tuple[int, str, int]] = []
+    total_keys = (
+        "total", "Total", "totalCount", "TotalCount", "count", "Count",
+        "jobTotal", "recordsTotal", "totalNum", "totalSize", "totalElements",
+    )
 
     def walk(obj: Any, prefix: str = "", depth: int = 0) -> None:
-        nonlocal best_items, best_items_path, declared_total, total_path
+        nonlocal best_items, best_items_path
         if depth > 4:
             return
         if isinstance(obj, dict):
-            for tk in ("total", "Total", "count", "Count", "totalCount", "jobTotal"):
+            for tk in total_keys:
                 v = obj.get(tk)
-                if isinstance(v, int) and v >= 0 and declared_total is None:
-                    declared_total = v
-                    total_path = f"{prefix}.{tk}" if prefix else tk
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    tpath = f"{prefix}.{tk}" if prefix else tk
+                    total_candidates.append((v, tpath, depth))
             for k, v in obj.items():
                 if k.lower() in _SCHEMA_META_ARRAY_KEYS:
                     continue
@@ -223,6 +226,25 @@ def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | 
                 best_items_path = prefix
 
     walk(payload)
+
+    declared_total: int | None = None
+    total_path: str | None = None
+    if total_candidates:
+        items_parent = best_items_path.rsplit(".", 1)[0] if (best_items_path and "." in best_items_path) else ""
+        item_len = len(best_items)
+
+        def _rank_total(cand: tuple[int, str, int]) -> tuple[int, int, int, int]:
+            val, tpath, depth = cand
+            t_parent = tpath.rsplit(".", 1)[0] if "." in tpath else ""
+            # Strongly prefer positive totals >= current page item count over bogus 0s (e.g. Beisen Total=0, Count=74)
+            ge_items = 1 if (val > 0 and val >= item_len) else 0
+            positive = 1 if val > 0 else 0
+            same_parent = 1 if (t_parent == items_parent) else 0
+            return (ge_items, positive, same_parent, -depth)
+
+        best_cand = max(total_candidates, key=_rank_total)
+        declared_total, total_path = best_cand[0], best_cand[1]
+
     return best_items, declared_total, best_items_path, total_path
 
 
@@ -1027,6 +1049,7 @@ def verify_http_api_downgrade(
         if method == "GET" and pag_meta["kind"] in ("query_page", "query_offset"):
             kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k != pag_meta["param"] and k not in strip_q_keys]
             ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
+            eff_step = int(pag_meta.get("step", len(items1) or 20)) if pag_meta["kind"] == "query_offset" else (len(items1) or int(pag_meta.get("step", 20)))
             site_cfg = {
                 "base_url": base_url,
                 "http_method": "GET",
@@ -1035,17 +1058,18 @@ def verify_http_api_downgrade(
                 "page_param": pag_meta["param"] if pag_meta["kind"] == "query_page" else None,
                 "page_base": int(pag_meta.get("page_base", 1)),
                 "offset_param": pag_meta["param"] if pag_meta["kind"] == "query_offset" else None,
-                "offset_step": int(pag_meta.get("step", 20)),
+                "offset_step": eff_step,
                 "items_path": items_path or "items",
                 "total_path": total_path or "total",
                 "item_id_field": id_field,
                 "details_required": detail_cfg_verified is not None,
-                "pagination": {"mode": "page", "pages": [1, 2]},
+                "pagination": {"mode": "offset_auto", "max_pages": 300},
                 "retry_timeout": 1,
             }
         elif method == "POST" and pag_meta["kind"] in ("body_page", "body_offset"):
             kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k not in strip_q_keys]
             ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
+            eff_step = int(pag_meta.get("step", len(items1) or 20)) if pag_meta["kind"] == "body_offset" else (len(items1) or int(pag_meta.get("step", 20)))
             site_cfg = {
                 "base_url": base_url,
                 "http_method": "POST",
@@ -1056,12 +1080,12 @@ def verify_http_api_downgrade(
                 "page_body_key": pag_meta["param"] if pag_meta["kind"] == "body_page" else None,
                 "page_base": int(pag_meta.get("page_base", 1)),
                 "offset_body_key": pag_meta["param"] if pag_meta["kind"] == "body_offset" else None,
-                "offset_step": pag_meta.get("step", 20),
+                "offset_step": eff_step,
                 "items_path": items_path or "items",
                 "total_path": total_path or "total",
                 "item_id_field": id_field,
                 "details_required": detail_cfg_verified is not None,
-                "pagination": {"mode": "page", "pages": [1, 2]},
+                "pagination": {"mode": "offset_auto", "max_pages": 300},
                 "retry_timeout": 1,
             }
         if site_cfg and active_csrf_cfg:
@@ -2197,7 +2221,7 @@ def trace_js_decrypt_via_cdp(
                                 if need_moka_detail
                                 else {}
                             ),
-                            "pagination": {"mode": "offset_auto", "max_pages": 60},
+                            "pagination": {"mode": "offset_auto", "max_pages": 200},
                             "response_decrypt": {
                                 "algorithm": "aes_cbc_pkcs7",
                                 "data_field": enc_key,

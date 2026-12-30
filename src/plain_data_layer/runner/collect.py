@@ -92,6 +92,19 @@ def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[st
     pagination = site_cfg.get("pagination", {})
     mode = pagination.get("mode", "cursor")
     if mode == "offset_auto":
+        variants = site_cfg.get("list_variants")
+        if isinstance(variants, list) and len(variants) > 0:
+            return [
+                {
+                    "task_id": f"V{vi + 1}_P1",
+                    "task_type": "list",
+                    "page_index": 1,
+                    "input": {"page": 1, "variant_index": vi},
+                    "parents": [],
+                    "discovery_refs": [],
+                }
+                for vi in range(len(variants))
+            ]
         return [
             {
                 "task_id": "P1",
@@ -954,79 +967,145 @@ def run_collection(
 
     pagination_mode = site_cfg.get("pagination", {}).get("mode", "cursor")
     if pagination_mode == "offset_auto":
-        # Fetch P1 first to discover declared_total, then fetch P2..PN (concurrently or serially)
-        p1_task = registered_seeds[0]
-        ok1, parsed1 = execute_single_task(p1_task)
-        if not ok1 or parsed1 is None:
-            execution_error = {
-                "category": p1_task["error_category"] or "request_error",
-                "message": p1_task["error_message"] or "List task P1 failed",
-            }
-        else:
+        # Fetch P1 (or V1_P1..Vk_P1 for multi-URL groups) to discover declared_total & page size, then fetch all remaining pages
+        max_pages = int(site_cfg.get("pagination", {}).get("max_pages", 300))
+        scope = target.get("scope", {})
+        list_workers = max(1, min(6, int(actual_dispatch.get("list_parallelism", 4))))
+        total_sum = 0
+        any_declared = False
+
+        for p1_task in registered_seeds:
+            vi = p1_task["input"].get("variant_index")
+            prefix = f"V{int(vi) + 1}_" if vi is not None else ""
+            ok1, parsed1 = execute_single_task(p1_task)
+            if not ok1 or parsed1 is None:
+                execution_error = {
+                    "category": p1_task["error_category"] or "request_error",
+                    "message": p1_task["error_message"] or f"List task {p1_task['task_id']} failed",
+                }
+                continue
             stats["completed_pages"] += 1
-            if parsed1.get("declared_total") is not None:
-                stats["declared_total"] = parsed1["declared_total"]
+            v_total = parsed1.get("declared_total")
+            if v_total is not None and int(v_total) > 0:
+                any_declared = True
+                total_sum += int(v_total)
             exp1 = ledger.expand_list_result(
                 p1_task, p1_task["selected_attempt_id"], parsed1, site_cfg, target, visited_cursors
             )
             detail_queue.extend(exp1["new_detail_tasks"])
 
-            step = max(1, int(site_cfg.get("offset_step", 30)))
-            max_pages = int(site_cfg.get("pagination", {}).get("max_pages", 60))
-            scope = target.get("scope", {})
+            eff_v_cfg = _effective_list_site_cfg(p1_task, site_cfg)
+            p1_items = parsed1.get("items") or []
+            is_offset_mode = bool(eff_v_cfg.get("offset_param") or eff_v_cfg.get("offset_body_key"))
+            step = (
+                max(1, int(eff_v_cfg.get("offset_step", len(p1_items) or 20)))
+                if is_offset_mode
+                else max(1, len(p1_items) or int(eff_v_cfg.get("offset_step", 20)))
+            )
+
             if scope.get("mode") == "window" and scope.get("pages"):
                 total_pages = min(max_pages, int(scope["pages"]))
-            elif stats["declared_total"] is not None:
-                total_pages = min(max_pages, max(1, math.ceil(int(stats["declared_total"]) / step)))
+            elif v_total is not None and int(v_total) > 0:
+                total_pages = min(max_pages, max(1, math.ceil(int(v_total) / step)))
             else:
-                total_pages = 1
+                total_pages = None  # Unknown total: walk serially until empty or short page
 
-            rem_tasks: list[dict[str, Any]] = []
-            for pno in range(2, total_pages + 1):
-                pt, _ = ledger.register_task(
-                    task_id=f"P{pno}",
-                    task_type="list",
-                    task_input={"page": pno},
-                    parent_id="P1",
-                    discovery_ref="P1:total",
-                    page_index=pno,
-                )
-                rem_tasks.append(pt)
+            if total_pages is not None:
+                rem_tasks: list[dict[str, Any]] = []
+                for pno in range(2, total_pages + 1):
+                    t_in = {"page": pno}
+                    if vi is not None:
+                        t_in["variant_index"] = vi
+                    pt, _ = ledger.register_task(
+                        task_id=f"{prefix}P{pno}",
+                        task_type="list",
+                        task_input=t_in,
+                        parent_id=p1_task["task_id"],
+                        discovery_ref=f"{p1_task['task_id']}:total",
+                        page_index=pno,
+                    )
+                    rem_tasks.append(pt)
 
-            if rem_tasks:
-                list_workers = max(1, min(4, int(actual_dispatch.get("list_parallelism", 2))))
-                if list_workers > 1:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=list_workers) as pool:
-                        futs = {pool.submit(execute_single_task, pt): pt for pt in rem_tasks}
-                        for fut in concurrent.futures.as_completed(futs):
-                            pt = futs[fut]
-                            ok_p, parsed_p = fut.result()
+                if rem_tasks:
+                    if list_workers > 1:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=list_workers) as pool:
+                            futs = {pool.submit(execute_single_task, pt): pt for pt in rem_tasks}
+                            for fut in concurrent.futures.as_completed(futs):
+                                pt = futs[fut]
+                                ok_p, parsed_p = fut.result()
+                                if not ok_p or parsed_p is None:
+                                    execution_error = {
+                                        "category": pt["error_category"] or "request_error",
+                                        "message": pt["error_message"] or f"List task {pt['task_id']} failed",
+                                    }
+                                    continue
+                                with stats_lock:
+                                    stats["completed_pages"] += 1
+                                exp_p = ledger.expand_list_result(
+                                    pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
+                                )
+                                detail_queue.extend(exp_p["new_detail_tasks"])
+                    else:
+                        for pt in rem_tasks:
+                            ok_p, parsed_p = execute_single_task(pt)
                             if not ok_p or parsed_p is None:
                                 execution_error = {
                                     "category": pt["error_category"] or "request_error",
                                     "message": pt["error_message"] or f"List task {pt['task_id']} failed",
                                 }
-                                continue
-                            with stats_lock:
-                                stats["completed_pages"] += 1
+                                break
+                            stats["completed_pages"] += 1
                             exp_p = ledger.expand_list_result(
                                 pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
                             )
                             detail_queue.extend(exp_p["new_detail_tasks"])
-                else:
-                    for pt in rem_tasks:
-                        ok_p, parsed_p = execute_single_task(pt)
-                        if not ok_p or parsed_p is None:
-                            execution_error = {
-                                "category": pt["error_category"] or "request_error",
-                                "message": pt["error_message"] or f"List task {pt['task_id']} failed",
-                            }
-                            break
-                        stats["completed_pages"] += 1
-                        exp_p = ledger.expand_list_result(
-                            pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
-                        )
-                        detail_queue.extend(exp_p["new_detail_tasks"])
+            elif len(p1_items) >= step:
+                # Serial auto-exhaustion when API omits declared_total
+                seen_v_ids = {
+                    str(read_dotted_path(it, site_cfg.get("item_id_field", "id"))[1])
+                    for it in p1_items
+                    if isinstance(it, dict)
+                }
+                for pno in range(2, max_pages + 1):
+                    t_in = {"page": pno}
+                    if vi is not None:
+                        t_in["variant_index"] = vi
+                    pt, _ = ledger.register_task(
+                        task_id=f"{prefix}P{pno}",
+                        task_type="list",
+                        task_input=t_in,
+                        parent_id=p1_task["task_id"],
+                        discovery_ref=f"{p1_task['task_id']}:auto",
+                        page_index=pno,
+                    )
+                    ok_p, parsed_p = execute_single_task(pt)
+                    if not ok_p or parsed_p is None:
+                        execution_error = {
+                            "category": pt["error_category"] or "request_error",
+                            "message": pt["error_message"] or f"List task {pt['task_id']} failed",
+                        }
+                        break
+                    stats["completed_pages"] += 1
+                    p_items = parsed_p.get("items") or []
+                    if not p_items:
+                        break
+                    cur_ids = {
+                        str(read_dotted_path(it, site_cfg.get("item_id_field", "id"))[1])
+                        for it in p_items
+                        if isinstance(it, dict)
+                    }
+                    if cur_ids and cur_ids.issubset(seen_v_ids):
+                        break
+                    seen_v_ids.update(cur_ids)
+                    exp_p = ledger.expand_list_result(
+                        pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
+                    )
+                    detail_queue.extend(exp_p["new_detail_tasks"])
+                    if len(p_items) < step:
+                        break
+
+        if any_declared:
+            stats["declared_total"] = total_sum
     elif pagination_mode == "page" and actual_dispatch["list_parallelism"] > 1:
         # Independent pages executed concurrently
         def run_list_page(t: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
