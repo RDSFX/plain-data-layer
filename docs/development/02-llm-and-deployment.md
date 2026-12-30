@@ -50,16 +50,27 @@ python scripts/start_server.py --host 0.0.0.0 --port 8765
 ./bin/flow replay --input ./runs/<run_id> --output ./checks
 ```
 
-## 4. 云端部署步骤（Linux 云主机）
+## 4. 云端部署说明（已部署于 Debian 13 云主机）
+
+- **控制台地址**：`http://35.206.197.219:8765/`
+- **健康检查**：`http://35.206.197.219:8765/api/health`
+- **部署路径**：`/opt/plain-data-layer`
+- **系统服务**：`plain-data-layer.service`（systemd 常驻，自动重启）
+- **防火墙状态**：主机 `iptables INPUT` 默认策略为 `ACCEPT`，云服务商安全组已放行 8765 端口
+
+常用运维命令：
 
 ```bash
-git clone https://github.com/RDSFX/plain-data-layer.git
-cd plain-data-layer
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp config/agents/llm.example.yaml config/agents/llm.yaml
-# 填入各 Agent 的 base_url / api_key / model
-python scripts/run_acceptance.py
-nohup python scripts/start_server.py --host 0.0.0.0 --port 8765 > data/server.log 2>&1 &
+# 查看服务状态与日志
+systemctl status plain-data-layer.service
+journalctl -u plain-data-layer.service -n 50 --no-pager
+
+# 更新代码并重启
+cd /opt/plain-data-layer && git pull origin main && systemctl restart plain-data-layer.service
+
+# 在云端执行 A01–A20 全量验收
+cd /opt/plain-data-layer && python3 scripts/run_acceptance.py
+
+# 在云端执行 7 角色真实模型渠道 + 真实招聘站联调
+cd /opt/plain-data-layer && python3 scripts/test_live_agents.py
 ```

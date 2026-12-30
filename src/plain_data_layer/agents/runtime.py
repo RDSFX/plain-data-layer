@@ -120,22 +120,31 @@ class CollaborativeOrchestrator:
         unique_ids = list(dict.fromkeys(first_ids + second_ids))
 
         # 4. Probe detail endpoint dependency level (L0 vs L3 headed_cdp)
-        st_det_l0, _ = _safe_http_get(f"{base_url.rstrip('/')}/api/detail/{check_detail_id}")
+        st_det_l0, body_det_l0 = _safe_http_get(f"{base_url.rstrip('/')}/api/detail/{check_detail_id}")
         list_level = "L0"
         detail_level = "L0"
         required_caps = ["http"]
         unresolved_limitations: list[str] = []
-
-        if st_det_l0 != 200:
+        detail_sample: Any = None
+        if st_det_l0 == 200:
+            try:
+                detail_sample = json.loads(body_det_l0)
+            except Exception:
+                detail_sample = body_det_l0[:200]
+        else:
             # Try headed CDP mode if available
             if has_headed_cdp:
-                st_det_l3, _ = _safe_http_get(
+                st_det_l3, body_det_l3 = _safe_http_get(
                     f"{base_url.rstrip('/')}/api/detail/{check_detail_id}",
                     headers={"X-Browser-Mode": "headed_cdp"},
                 )
                 if st_det_l3 == 200:
                     detail_level = "L3"
                     required_caps = ["http", "headed_cdp"]
+                    try:
+                        detail_sample = json.loads(body_det_l3)
+                    except Exception:
+                        detail_sample = body_det_l3[:200]
                 else:
                     unresolved_limitations.append(f"Detail endpoint failed even under L3 headed_cdp (HTTP {st_det_l3}).")
             else:
@@ -156,6 +165,15 @@ class CollaborativeOrchestrator:
             "unique_ids": unique_ids,
             "cursor": cursor,
             "stop_condition": "has_next == false",
+            "detail_probe": {
+                "checked_id": check_detail_id,
+                "http_status_l0": st_det_l0,
+                "sample": detail_sample,
+            },
+            "list_samples": {
+                "first_page_items": data1.get("items", [])[:2],
+                "second_page_items": data2.get("items", [])[:2],
+            },
             "unresolved_limitations": unresolved_limitations,
             "site_config": {
                 "base_url": base_url,
@@ -376,7 +394,19 @@ class CollaborativeOrchestrator:
         b_dec, b_bas = self._call_llm_for_decision(
             "build",
             self.wb.get_ticket_prompt("build", t_build["ticket_id"])[1],
-            {"site_cfg": site_cfg},
+            {
+                "site_cfg": site_cfg,
+                "probe_plan": {
+                    "first_ids": plan["first_ids"],
+                    "second_ids": plan["second_ids"],
+                    "unique_ids": plan["unique_ids"],
+                    "cursor": plan["cursor"],
+                    "stop_condition": plan["stop_condition"],
+                    "list_samples": plan.get("list_samples"),
+                    "detail_probe": plan.get("detail_probe"),
+                },
+                "template_used": "build/composite/list_with_details/v1",
+            },
             "交付基于 list_with_details/v1 的游标分页与详情去重任务生成器。",
             "首屏仅生成 L1，按游标顺序展开并保留多处发现关系，重复游标有界停止。",
             use_llm,

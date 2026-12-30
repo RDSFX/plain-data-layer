@@ -26,8 +26,19 @@
 | B4 | A20 | `test_A07_and_A20_wrong_mapping_and_offline_replay_recovery` | 通过（离线重放 0 请求恢复 SQL，新建批次保留旧证据，修订包通过双端复验） |
 | 平台 | API/UI | `test_platform_http_api_and_ui_smoke` | 通过（Web 控制台页面、接入、单跑、聚合接口全链路正常） |
 
-## 待云端与真实模型联调项
+## 云端部署与真实模型联调实测结果（2026-12-30）
 
-1. **云主机部署与测试（`34.2.132.134:22`）**：当前本地到云主机 TCP 连接建立后在 SSH 握手阶段被远端立即关闭（`kex_exchange_identification: Connection closed by remote host`），待排查云端防火墙/sshd 白名单或代理端口限制后完成云端部署与复测。
-2. **真实模型渠道联调**：待用户在 `config/agents/llm.yaml` 填入 7 个角色的 `base_url`、`api_key`、`model` 后执行真实 LLM 协作联调。
-3. **`docs/example/0-collect` 样例素材**：当前工作区 `docs/` 下尚未发现 `example/0-collect` 目录，补齐后可将其转为 `agents/probe/templates/` 模板素材。
+1. **云主机部署与服务验证（`35.206.197.219:8765`）**：
+   - 系统环境：Debian 13 (`trixie`)，Python 3.13.5，`systemd` 服务 `plain-data-layer.service` 常驻运行，`iptables INPUT` 默认放行。
+   - 外部访问：`GET http://35.206.197.219:8765/api/health` 返回 `{"ok": true, "version": "0.5.0"}`，Web 控制台 `/` 及全部 API 正常响应。
+   - 云端 A01–A20 验收：在云主机执行 `python3 /opt/plain-data-layer/scripts/run_acceptance.py`，**21/21 全部通过**（证据：云主机 `/opt/plain-data-layer/data/acceptance_report.json`）。
+2. **7 角色真实模型渠道连通性与 B5 协作联调**：
+   - `controller`（`gpt-6.3-astra` @ `https://ai.hanhanapi.top`）及 6 个专职角色（`deepseek-flash` @ `https://api.deepseek.com/v1`）**7/7 连通通过**，均严格按 `system_prompt.md` 输出 `{"decision", "basis"}`。
+   - B5 真实模型协作全流程完成 6 次显式派单与 7 条判断记录，生成候选包通过平台 + 独立 CLI 双端复验（运行期模型调用 0 次）。
+3. **真实招聘站探测联调（取自 `docs/reference/招聘渠道整理.xlsx`）**：
+   - `tencent_jobs`（腾讯招聘，`page_json_api/v1`，L0）：声明总数 `1885`，两页独立复现 20 条唯一职位，`probe` + `controller` 均给出带未验证边界的真实判断。
+   - `heytea_jobs`（喜茶招聘，`beisen_zhiye/v1`，L0）：声明总数 `71`，两页独立复现 20 条唯一职位。
+   - `bambulab_jobs`（拓竹科技，`feishu_hire/v1`，L1 CSRF）：声明总数 `317`，两页独立复现 20 条唯一职位。
+   - 证据位置：云主机 `/opt/plain-data-layer/data/live_agents_report.json`。
+4. **`docs/example/0-collect` 模板沉淀**：
+   - 已从 `0-collect` 提炼 6 个新探测模板入库并通过单元测试：`http_post_json/v1`、`strip_replay/v1`、`csrf_session/v1`、`beisen_zhiye/v1`、`feishu_hire/v1`、`page_json_api/v1`（`probe` 现含 6 个基础模板 + 4 个组合模板，全平台共 29 个已验证模板）。
