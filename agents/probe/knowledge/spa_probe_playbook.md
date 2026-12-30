@@ -60,18 +60,21 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Token 接口 → Header** | 飞书招聘 (`*.jobs.feishu.cn`)、B 站 | `POST /api/v1/csrf/token` 或 `GET /api/auth/v1/csrf/token` | JSON `data.token` / `data` 或 Cookie `atsx-csrf-token` | `x-csrf-token` / `X-CSRF` |
 | **入口页 Cookie → Query** | 阿里招聘 (`talent.alibaba.com`) | `GET <entry_url>` 种下 `XSRF-TOKEN` Cookie | `CookieJar["XSRF-TOKEN"]` | URL Query `?_csrf=<token>` |
-| **入口页 Cookie → Header** | Spring/Axios/北森类站点 | `GET <entry_url>` 种下 `XSRF-TOKEN` / `csrftoken` | `CookieJar[cookie_name]` | `X-XSRF-TOKEN` / `X-CSRF-Token` |
+| **入口页 Cookie → Header** | Spring/Axios 类站点 | `GET <entry_url>` 种下 `XSRF-TOKEN` / `csrftoken` | `CookieJar[cookie_name]` | `X-XSRF-TOKEN` / `X-CSRF-Token` |
+| **入口页纯会话 Cookie（`session_only`）** | 北森 (`*.zhiye.com`)、阿里云 WAF (`acw_tc`) | `GET <entry_url>` 预热 CookieJar | 无需显式 Token，直接携带 Cookie + `X-Requested-With: XMLHttpRequest` | CookieJar 自动附带 |
 
 - 只要在独立 `CookieJar` 下完成握手并复现两页不重复列表（及详情），即可签发 `runtime_levels = L1`、`required_capabilities = ["http", "http_session"]`，**运行期彻底脱离浏览器**。
+- **字段映射推断硬规则**：候选字段同名存在但实样值为 `None` / `""` / `[]` 时（如平安 `positionName` 为空而 `positionShowName` 非空），**必须优先选择实样非空的候选键**；且点击翻页/详情前先关闭常见 Cookie 同意横幅（如 `#onetrust-accept-btn-handler`），并对同首屏内已返回的详情对象（如 Eightfold `/api/apply/v2/jobs/<id>`）独立提取正文路径并做数字 ID 槽位参数化验证。
 
 ---
 
-## 五、地域 / 云主机 IP 受限时的新增路径
+## 五、地域 / 云主机 IP 受限与验证触发时的自动切节点策略
 
-遇到云主机 IP 被目标站点直接拒绝或触发风控拦截时（如 B 站、网易、中信银行）：
-1. **严禁伪造数据或绕过验证码**；
-2. 优先检查用户是否在控制台「节点与代理」配置并选择了 **「探测出口节点（`proxy_node_id`）」**（如 `sing-box` 链式代理节点），若有则全链路（初探 HTTP、有头/无头 Chrome `--proxy-server`、JS 逆向、双端验收运行）统一走该出口节点；
-3. 若仍受阻，诚实暂停在 `waiting_local_browser`，引导用户在本地以 `--incognito` 无痕模式启动真实 Google Chrome 接入继续探测。
+遇到云主机直连 IP 触发人机验证、风控或被目标站点拒绝时（如 B 站、网易、美团、中信银行）：
+1. **严禁伪造数据或尝试绕过/破解验证码**；
+2. **自动多节点容错切换（Failover）**：若控制台「节点与代理」已导入并启用可用的 `sing-box` / 链式代理节点，探测受阻时**自动按非同云厂商 ASN（避开 GCP/Google 节点）+ 亚太优先（HK/TW/JP → US）顺序切换最多 4 个节点重试探测**，并完整留存 `node_failover_attempts` 证据；
+3. 一旦某个代理节点探测与降级成功，自动将 `preferred_proxy_node_id` 写入候选包 `site.json` 并在双端验收与后续单跑/定时调度中自动沿用该出口节点；
+4. 若用户指定节点及自动切换的多个节点仍全部触发人机验证或受阻，诚实暂停在 `waiting_local_browser`，引导用户在本地以 `--incognito` 无痕模式启动真实 Google Chrome 接入继续探测。
 
 ---
 

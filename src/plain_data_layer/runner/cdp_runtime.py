@@ -518,6 +518,19 @@ def build_detail_config_from_capture(detail_xhr: dict[str, Any], sample_id: str)
                     "detail_endpoint": ep,
                     "require_path": req_path,
                 }
+        # Generic fallback: if sample_id is numeric/UUID and detail URL path ends with a sibling ID segment (e.g. Eightfold /jobs/<pid>?domain=...)
+        segs = u.path.split("/")
+        if sid.isdigit() and len(sid) >= 5:
+            for si in range(len(segs) - 1, -1, -1):
+                if segs[si].isdigit() and abs(len(segs[si]) - len(sid)) <= 3 and len(segs[si]) >= 5:
+                    new_segs = list(segs)
+                    new_segs[si] = "{id}"
+                    ep = "/".join(new_segs) + (f"?{u.query}" if u.query else "")
+                    return {
+                        "detail_http_method": "GET",
+                        "detail_endpoint": ep,
+                        "require_path": req_path,
+                    }
     elif method == "POST":
         try:
             body_obj = json.loads(detail_xhr.get("post_data") or "{}")
@@ -662,7 +675,16 @@ def verify_http_api_downgrade(
     post_data = api_info.get("post_data")
     safe_headers: dict[str, str] = {}
     for hk, hv in (api_info.get("req_headers") or {}).items():
-        if hk.lower() in ("content-type", "accept", "referer", "origin", "use-http-status", "website-path", "portal-channel"):
+        if hk.lower() in (
+            "content-type",
+            "accept",
+            "referer",
+            "origin",
+            "use-http-status",
+            "website-path",
+            "portal-channel",
+            "x-requested-with",
+        ):
             safe_headers[hk] = hv
     if method == "POST" and "content-type" not in {k.lower() for k in safe_headers}:
         safe_headers["Content-Type"] = "application/json"
@@ -675,7 +697,7 @@ def verify_http_api_downgrade(
 
     st1, ctype1, text1 = _http_request_raw(url, method=method, headers=safe_headers, body_bytes=body_bytes, proxy_url=proxy_url)
 
-    # Check if L0 failed/returned empty and L1 CSRF handshake is available!
+    # Check if L0 failed/returned empty and L1 CSRF or CookieJar session handshake is available!
     need_csrf = st1 != 200
     if not need_csrf:
         try:
@@ -687,12 +709,12 @@ def verify_http_api_downgrade(
         except Exception:
             need_csrf = True
 
-    if need_csrf and csrf_hints:
+    if need_csrf and (csrf_hints or entry_url):
         parsed_api = urlsplit(url)
         base_u = f"{parsed_api.scheme}://{parsed_api.netloc}"
         cand_csrfs: list[dict[str, Any]] = []
         # 1) Explicit captured CSRF endpoint (e.g. Bilibili /api/auth/v1/csrf/token or Feishu /api/v1/csrf/token)
-        for ce in csrf_hints.get("endpoints") or []:
+        for ce in (csrf_hints or {}).get("endpoints") or []:
             cand_csrfs.append(ce)
         # 2) Cookie XSRF-TOKEN -> query param _csrf or header X-XSRF-TOKEN (e.g. Alibaba)
         q_keys = dict(parse_qsl(parsed_api.query, keep_blank_values=True))
@@ -704,18 +726,25 @@ def verify_http_api_downgrade(
                 "query_param": "_csrf",
             })
         for ck_name in ("XSRF-TOKEN", "csrfToken", "atsx-csrf-token"):
-            if ck_name in (csrf_hints.get("cookies") or []) and entry_url:
+            if ck_name in ((csrf_hints or {}).get("cookies") or []) and entry_url:
                 cand_csrfs.append({
                     "endpoint": entry_url.split("#", 1)[0],
                     "method": "GET",
                     "cookie_name": ck_name,
                     "header_name": "X-XSRF-TOKEN" if ck_name == "XSRF-TOKEN" else "x-csrf-token",
                 })
+        # 3) Plain L1 CookieJar session handshake (e.g. Beisen / Aliyun WAF acw_tc cookie from entry_url)
+        if entry_url:
+            cand_csrfs.append({
+                "endpoint": entry_url.split("#", 1)[0],
+                "method": "GET",
+                "session_only": True,
+            })
 
         for ccfg in cand_csrfs:
             cj = http.cookiejar.CookieJar()
             ch, cq = _apply_csrf_handshake(ccfg, base_url=base_u, cookie_jar=cj, proxy_url=proxy_url)
-            if not ch and not cq:
+            if not ch and not cq and not (ccfg.get("session_only") and len(cj) > 0):
                 continue
             test_u = _append_query_params(url, cq)
             st_t, ct_t, tx_t = _http_request_raw(
@@ -1153,20 +1182,21 @@ def probe_site_via_cdp(
                                         "is_encrypted": True,
                                     }
                                 )
-                            elif isinstance(data, dict) and not _is_metadata_api_url(resp.url):
-                                rp, rv = _find_detail_require_path(data)
-                                if rp and rv:
-                                    detail_candidates.append(
-                                        {
-                                            "url": resp.url,
-                                            "method": req.method.upper(),
-                                            "status": resp.status,
-                                            "req_headers": req_hdrs,
-                                            "post_data": post_data,
-                                            "require_path": rp,
-                                            "require_len": len(rv),
-                                        }
-                                    )
+                        # Always inspect single-job detail JSON even if it also contains small nested metadata arrays (e.g. Eightfold/HSBC)
+                        if isinstance(data, dict) and not _is_metadata_api_url(resp.url):
+                            rp, rv = _find_detail_require_path(data)
+                            if rp and rv and len(rv) >= 30:
+                                detail_candidates.append(
+                                    {
+                                        "url": resp.url,
+                                        "method": req.method.upper(),
+                                        "status": resp.status,
+                                        "req_headers": req_hdrs,
+                                        "post_data": post_data,
+                                        "require_path": rp,
+                                        "require_len": len(rv),
+                                    }
+                                )
                     except Exception:
                         pass
 
@@ -1230,6 +1260,24 @@ def probe_site_via_cdp(
 
                         # Interactive Page-2 click + First-Detail click XHR capture for non-MokaHR SPAs!
                         if captured_apis:
+                            # Dismiss common cookie consent banners so pagination/detail buttons aren't obstructed
+                            for csel in (
+                                "#onetrust-accept-btn-handler",
+                                "button:has-text('Accept all')",
+                                "button:has-text('Accept Cookies')",
+                                "button:has-text('Accept All')",
+                                "button:has-text('同意')",
+                                "button:has-text('接受')",
+                            ):
+                                try:
+                                    cloc = page.locator(csel).first
+                                    if cloc.count() > 0 and cloc.is_visible():
+                                        cloc.click(timeout=1500)
+                                        time.sleep(0.3)
+                                        break
+                                except Exception:
+                                    continue
+
                             ranked_p1 = sorted(captured_apis, key=_score_candidate_api, reverse=True)
                             top_list = ranked_p1[0]
                             top_path = urlsplit(top_list["url"]).path
@@ -1340,6 +1388,10 @@ def probe_site_via_cdp(
                                         pool = id_matched or new_dets
                                         detail_capture = max(pool, key=lambda d: d.get("require_len", 0))
                                         detail_probe_ok = True
+                                elif detail_candidates:
+                                    # Even if click didn't fire a new XHR, Page 1 may already have loaded a detail endpoint (e.g. Eightfold)
+                                    detail_capture = max(detail_candidates, key=lambda d: d.get("require_len", 0))
+                                    detail_probe_ok = True
 
                     # Capture CSRF cookies & header names observed on live XHRs
                     try:

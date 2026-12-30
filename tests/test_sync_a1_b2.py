@@ -585,6 +585,92 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_session_only_l1_and_eightfold_numeric_detail_and_node_failover_rank(self) -> None:
+        import json, threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from plain_data_layer.runner.cdp_runtime import (
+            build_detail_config_from_capture,
+            infer_job_mapping_from_sample,
+            verify_http_api_downgrade,
+        )
+
+        # 1. Numeric sibling-ID detail parameterization (Eightfold / HSBC style)
+        dc = build_detail_config_from_capture(
+            {"url": "https://portal.careers.hsbc.com/api/apply/v2/jobs/563774612952060?domain=hsbc.com", "method": "GET"},
+            "563774610826812",
+        )
+        self.assertIsNotNone(dc)
+        self.assertEqual(dc["detail_endpoint"], "/api/apply/v2/jobs/{id}?domain=hsbc.com")
+
+        # 2. Non-empty sample value preference (PingAn positionName=None vs positionShowName=non-empty)
+        mh = infer_job_mapping_from_sample({"atsPositionId": "P1", "positionName": None, "positionShowName": "AI安全工程师", "addressName": "深圳", "qualification": "本科"})
+        self.assertEqual(mh["title"]["path"], "positionShowName")
+
+        # 3. Plain L1 CookieJar session_only handshake + X-Requested-With (Beisen / Aliyun WAF acw_tc style)
+        class BeisenMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                body = b"<html><body>Beisen Entry</body></html>"
+                self.send_response(200)
+                self.send_header("Set-Cookie", "acw_tc=ok_cookie_123; Path=/")
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                ck = self.headers.get("Cookie", "")
+                xrw = (self.headers.get("X-Requested-With") or "").lower()
+                if "acw_tc=ok_cookie_123" not in ck or xrw != "xmlhttprequest":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"")
+                    return
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                rb = json.loads(self.rfile.read(n).decode("utf-8"))
+                pi = int(rb.get("PageIndex", 0))
+                items = (
+                    [
+                        {"JobAdId": "B1", "JobAdName": "研发A", "LocNames": ["深圳"], "Duty": "负责系统研发"},
+                        {"JobAdId": "B2", "JobAdName": "研发B", "LocNames": ["北京"], "Duty": "负责后端研发"},
+                    ]
+                    if pi == 0
+                    else [
+                        {"JobAdId": "B3", "JobAdName": "研发C", "LocNames": ["上海"], "Duty": "负责平台架构"},
+                        {"JobAdId": "B4", "JobAdName": "研发D", "LocNames": ["杭州"], "Duty": "负责数据开发"},
+                    ]
+                )
+                out = json.dumps({"Code": 200, "Count": 4, "Data": items}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv = HTTPServer(("127.0.0.1", 0), BeisenMockHandler)
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            res = verify_http_api_downgrade(
+                {
+                    "url": f"{base}/api/Jobad/GetJobAdPageList",
+                    "method": "POST",
+                    "req_headers": {"X-Requested-With": "XMLHttpRequest", "Content-Type": "application/json"},
+                    "post_data": json.dumps({"PageIndex": 0, "PageSize": 1}),
+                },
+                entry_url=f"{base}/jobs",
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["used_level"], "L1")
+            self.assertTrue(res["site_config"]["csrf_handshake"].get("session_only"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

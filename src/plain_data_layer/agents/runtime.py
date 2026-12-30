@@ -91,6 +91,33 @@ class CollaborativeOrchestrator:
                 return n.get("proxy_url") or n.get("endpoint") or None
         return None
 
+    def _list_failover_proxy_nodes(self, exclude_proxy_url: str | None = None) -> list[dict[str, Any]]:
+        """Return enabled sing-box / chain proxy nodes ordered to escape datacenter/geo IP blocks quickly."""
+        cands: list[dict[str, Any]] = []
+        for n in self.service.list_nodes():
+            if not n.get("enabled"):
+                continue
+            if n.get("mode") not in ("singbox", "chain"):
+                continue
+            pu = n.get("proxy_url") or n.get("endpoint")
+            if not pu or pu == exclude_proxy_url:
+                continue
+            cands.append({**n, "proxy_url": pu})
+
+        def _rank(node: dict[str, Any]) -> tuple[int, int, str]:
+            name = (node.get("name") or node.get("node_id") or "").lower()
+            # Prefer non-Google relays first (cloud host itself is GCP, so non-GCP IPs escape GCP-ASN blocks on hop #1)
+            is_google = 1 if "google" in name else 0
+            # Prefer Asia-Pacific (HK/TW/JP) before US for CN career boards
+            if any(k in name for k in ("hk", "tw", "jp", "sg", "taipei", "tokyo", "kowloon", "wan")):
+                region = 0
+            else:
+                region = 1
+            return (is_google, region, name)
+
+        cands.sort(key=_rank)
+        return cands
+
     def _call_llm_for_decision(
         self,
         role: str,
@@ -147,6 +174,7 @@ class CollaborativeOrchestrator:
         entry_url: str,
         use_llm: bool = False,
         proxy_url: str | None = None,
+        proxy_node_id: str | None = None,
     ) -> dict[str, Any]:
         """Actually probe an external URL over L0 HTTP and detect ATS / SPA / browser capability requirements."""
         out_dir = Path(ticket["out_dir"])
@@ -356,14 +384,61 @@ class CollaborativeOrchestrator:
             def _probe_progress(msg: str) -> None:
                 self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
 
+            active_proxy_url = proxy_url
+            active_proxy_node_id = proxy_node_id
+            node_failover_attempts: list[dict[str, Any]] = []
+
             _probe_progress(f"L0 静态响应无法直接提取（HTTP {status}），启动高配有头 Chrome CDP 并执行 L0/L1/L2 降级实测...")
             cdp_res = run_full_downgrade_probe(
                 entry_url,
                 is_mokahr=is_mokahr,
                 wait_sec=12.0,
-                proxy_url=proxy_url,
+                proxy_url=active_proxy_url,
                 progress_cb=_probe_progress,
             )
+
+            # Automatic proxy-node failover: if direct/current exit hit verification, IP block, or 0 items, rotate through enabled sing-box nodes!
+            if not cdp_res.get("ok"):
+                diag_cat = (cdp_res.get("diagnostic") or {}).get("category") or "probe_blocked"
+                node_failover_attempts.append(
+                    {
+                        "node_id": active_proxy_node_id or "cloud-direct",
+                        "proxy_url": active_proxy_url,
+                        "ok": False,
+                        "diagnostic": diag_cat,
+                        "captured_item_count": int(cdp_res.get("captured_item_count") or 0),
+                    }
+                )
+                failover_nodes = self._list_failover_proxy_nodes(exclude_proxy_url=active_proxy_url)[:4]
+                for fn in failover_nodes:
+                    fn_id = fn["node_id"]
+                    fn_name = fn.get("name") or fn_id
+                    fn_proxy = fn["proxy_url"]
+                    _probe_progress(f"当前出口受阻（{diag_cat}），自动切换云端代理节点【{fn_name}】重试探测...")
+                    alt_res = run_full_downgrade_probe(
+                        entry_url,
+                        is_mokahr=is_mokahr,
+                        wait_sec=12.0,
+                        proxy_url=fn_proxy,
+                        source_label=f"cloud_headed_chrome_via_{fn_id}",
+                        progress_cb=_probe_progress,
+                    )
+                    alt_diag = (alt_res.get("diagnostic") or {}).get("category") or ("ok" if alt_res.get("ok") else "probe_blocked")
+                    node_failover_attempts.append(
+                        {
+                            "node_id": fn_id,
+                            "node_name": fn_name,
+                            "proxy_url": fn_proxy,
+                            "ok": bool(alt_res.get("ok")),
+                            "diagnostic": alt_diag,
+                            "captured_item_count": int(alt_res.get("captured_item_count") or 0),
+                        }
+                    )
+                    if alt_res.get("ok"):
+                        cdp_res = alt_res
+                        active_proxy_url = fn_proxy
+                        active_proxy_node_id = fn_id
+                        break
 
             if cdp_res.get("ok"):
                 attempts = cdp_res.get("downgrade_attempts") or []
@@ -381,6 +456,9 @@ class CollaborativeOrchestrator:
                     req_caps = ["http", "http_session"] if lvl == "L1" else ["http"]
                     tpls = ["probe/basic/cdp_observe/v1", "probe/basic/interactive_page_detail_diff/v1"]
                     tpls.append("probe/composite/csrf_auto_downgrade/v1" if lvl == "L1" else "probe/composite/page_json_api/v1")
+                    sc_out = dict(l0_win["site_config"])
+                    if active_proxy_node_id:
+                        sc_out["preferred_proxy_node_id"] = active_proxy_node_id
                     plan = {
                         "ok": True,
                         "ready_for_build": True,
@@ -388,6 +466,9 @@ class CollaborativeOrchestrator:
                         "downgraded_to_l0": True,
                         "used_level": lvl,
                         "detail_verified": det_verified,
+                        "proxy_node_id": active_proxy_node_id,
+                        "proxy_url": active_proxy_url,
+                        "node_failover_attempts": node_failover_attempts,
                         "entry_url": entry_url,
                         "ats_detected": "xhr_downgraded_l1_csrf" if lvl == "L1" else "xhr_downgraded_l0",
                         "templates_used": tpls,
@@ -403,12 +484,13 @@ class CollaborativeOrchestrator:
                         "encrypted_apis": cdp_res.get("encrypted_apis", []),
                         "downgrade_attempts": attempts,
                         "sample_item": l0_win.get("sample_item"),
-                        "site_config": l0_win["site_config"],
+                        "site_config": sc_out,
                         "mapping_hint": l0_win.get("mapping_hint") or {},
                         "unresolved_limitations": [],
                     }
                     write_json(out_dir / "plan.json", plan)
-                    fb_dec = f"高配抓包后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
+                    node_note = f"（通过自动切换出口节点 {active_proxy_node_id}）" if active_proxy_node_id else ""
+                    fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
                     fb_bas = attempts_summary
                     dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                     rec = self.wb.record_decision(
@@ -526,11 +608,12 @@ class CollaborativeOrchestrator:
                 "entry_url": entry_url,
                 "ats_detected": "mokahr_spa" if is_mokahr else "unknown_spa",
                 "cloud_cdp_result": cdp_res,
+                "node_failover_attempts": node_failover_attempts,
                 "local_browser_request": local_req,
                 "runtime_levels": {"list": "L3_local_incognito_cdp_requested", "detail": "unverified"},
                 "required_capabilities": ["http", "headed_cdp", "local_incognito_cdp"],
                 "unresolved_limitations": [
-                    f"云端有头 Google Chrome CDP 无法获取有效数据：{fail_reason}。",
+                    f"云端直连及 {max(0, len(node_failover_attempts) - 1)} 个自动切换的代理节点均未能通过有头 Google Chrome CDP 获取有效数据：{fail_reason}。",
                     "已请求接入用户本地 Google Chrome（无痕模式 --incognito）继续探测。",
                 ],
             }
@@ -1303,9 +1386,18 @@ class CollaborativeOrchestrator:
             if use_mock and base_url_override:
                 probe_res = self.run_probe_ticket(sid, t_probe, base_url=base_url_override, use_llm=use_llm)
             else:
-                probe_res = self.run_real_site_probe(sid, t_probe, entry_url=url, use_llm=use_llm, proxy_url=effective_proxy)
+                probe_res = self.run_real_site_probe(
+                    sid,
+                    t_probe,
+                    entry_url=url,
+                    use_llm=use_llm,
+                    proxy_url=effective_proxy,
+                    proxy_node_id=proxy_node_id,
+                )
 
             plan = probe_res["plan"]
+            if plan.get("proxy_url"):
+                effective_proxy = plan["proxy_url"]
 
             # STRICT GATE 1: If probe requested local incognito Chrome, pause cleanly in waiting_local_browser!
             if plan.get("needs_local_browser"):

@@ -205,8 +205,21 @@ class PlatformService:
                 baseline_dir = bmeta["batch_dir"]
 
         cfg = dict(run_cfg or {})
+        enabled_nodes = [n for n in st_snap.get("nodes", []) if n.get("enabled")]
+        if "proxy_url" not in cfg:
+            site_json = Path(handle["package_dir"]) / "config" / "site.json"
+            if site_json.exists():
+                try:
+                    sc_data = read_json(site_json)
+                    pref_nid = sc_data.get("preferred_proxy_node_id")
+                    if pref_nid:
+                        for n in enabled_nodes:
+                            if n.get("node_id") == pref_nid and (n.get("proxy_url") or n.get("endpoint")):
+                                cfg["proxy_url"] = n.get("proxy_url") or n.get("endpoint")
+                                break
+                except Exception:
+                    pass
         if "nodes" not in cfg:
-            enabled_nodes = [n for n in st_snap.get("nodes", []) if n.get("enabled")]
             if enabled_nodes:
                 cfg["nodes"] = enabled_nodes
                 caps = set()
