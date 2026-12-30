@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import http.client
 import http.cookiejar
 import json
 import math
@@ -67,7 +68,7 @@ def _http_fetch(
         if exc.code == 504 or exc.code == 408:
             raise TimeoutError(f"HTTP {exc.code} timeout") from exc
         return exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", body
-    except (socket.timeout, TimeoutError) as exc:
+    except (socket.timeout, TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected) as exc:
         raise TimeoutError(str(exc) or "request timed out") from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, (socket.timeout, TimeoutError)):

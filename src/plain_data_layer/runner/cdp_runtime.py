@@ -427,7 +427,7 @@ def _http_request_raw(
     method: str = "GET",
     headers: dict[str, str] | None = None,
     body_bytes: bytes | None = None,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = 20.0,
     proxy_url: str | None = None,
     cookie_jar: http.cookiejar.CookieJar | None = None,
 ) -> tuple[int, str, str]:
@@ -436,26 +436,40 @@ def _http_request_raw(
         "Accept": "application/json, text/plain, */*",
         **(headers or {}),
     }
-    req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method.upper())
     handlers: list[Any] = []
     if cookie_jar is not None:
         handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
     if proxy_url and "127.0.0.1" not in url and "localhost" not in url:
         handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
     opener = urllib.request.build_opener(*handlers)
-    try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            return (
-                getattr(resp, "status", 200),
-                resp.headers.get("Content-Type", ""),
-                resp.read().decode("utf-8", errors="replace"),
-            )
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-        ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
-        return exc.code, ctype, body
-    except Exception as exc:
-        return 0, "", f"NETWORK_ERROR: {exc}"
+    last_res: tuple[int, str, str] = (0, "", "NETWORK_ERROR: unknown")
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method.upper())
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = resp.headers.get("Content-Type", "")
+                text = resp.read().decode("utf-8", errors="replace")
+                # Retry once on transient cross-border mid-stream truncation of JSON responses
+                if attempt == 0 and status == 200 and "json" in ctype.lower():
+                    try:
+                        json.loads(text)
+                    except Exception:
+                        time.sleep(0.4)
+                        last_res = (status, ctype, text)
+                        continue
+                return status, ctype, text
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+            ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
+            return exc.code, ctype, body
+        except Exception as exc:
+            last_res = (0, "", f"NETWORK_ERROR: {exc}")
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            return last_res
+    return last_res
 
 
 _DETAIL_REQUIRE_KEYS = (
