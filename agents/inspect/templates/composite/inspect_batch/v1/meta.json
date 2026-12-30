@@ -1,0 +1,16 @@
+{
+  "role": "inspect",
+  "kind": "composite",
+  "name": "inspect_batch",
+  "version": "v1",
+  "depends_on": [
+    "basic/compare_keys/v1",
+    "basic/check_fields/v1",
+    "basic/diff_batches/v1"
+  ],
+  "admitted_at": "2026-12-30T09:30:39.628Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:39.628Z"
+  }
+}

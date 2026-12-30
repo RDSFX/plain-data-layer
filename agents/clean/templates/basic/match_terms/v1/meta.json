@@ -1,0 +1,12 @@
+{
+  "role": "clean",
+  "kind": "basic",
+  "name": "match_terms",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T09:30:38.166Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:38.166Z"
+  }
+}

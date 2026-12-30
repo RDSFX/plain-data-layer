@@ -1,0 +1,68 @@
+# Agent 模型渠道配置模板（请复制为 config/agents/llm.yaml 并填入真实参数）
+# 每个角色必填：base_url、api_key（或 api_key_env）、model
+# 可选：reasoning_effort（未设置时请求中省略）、timeout_sec、max_steps
+
+agents:
+  controller:
+    name: "主控 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_CONTROLLER_API_KEY"
+    model: ""
+    reasoning_effort: "high"
+    timeout_sec: 120
+    max_steps: 32
+
+  probe:
+    name: "站点探测 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_PROBE_API_KEY"
+    model: ""
+    timeout_sec: 120
+    max_steps: 24
+
+  build:
+    name: "采集开发 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_BUILD_API_KEY"
+    model: ""
+    timeout_sec: 120
+    max_steps: 24
+
+  schedule:
+    name: "串并决策 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_SCHEDULE_API_KEY"
+    model: ""
+    timeout_sec: 120
+    max_steps: 16
+
+  execute:
+    name: "采集实施 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_EXECUTE_API_KEY"
+    model: ""
+    timeout_sec: 120
+    max_steps: 16
+
+  clean:
+    name: "清洗处理 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_CLEAN_API_KEY"
+    model: ""
+    timeout_sec: 120
+    max_steps: 24
+
+  inspect:
+    name: "数据体检 Agent"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_INSPECT_API_KEY"
+    model: ""
+    timeout_sec: 120
+    max_steps: 16

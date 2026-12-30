@@ -1,0 +1,80 @@
+{
+  "role": "build",
+  "updated_at": "2026-12-30T09:30:39.631Z",
+  "basic": [
+    {
+      "name": "detail_task",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/build/templates/basic/detail_task/v1",
+          "summary": "按业务主键去重派生详情任务并保留全部发现父节点。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:36.063Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "next_cursor",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/build/templates/basic/next_cursor/v1",
+          "summary": "依据已校验列表响应生成下一个游标任务，检测重复游标和缺游标。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:35.965Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "seed_list",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/build/templates/basic/seed_list/v1",
+          "summary": "生成首批列表任务（游标链仅生成 L1，独立页码生成 P1..Pn）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:35.912Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "list_with_details",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/build/templates/composite/list_with_details/v1",
+          "summary": "标准 `seed` / `parse` / `expand` 组合任务生成器（支持幂等展开与多处发现关系，A05/A17）。",
+          "depends_on": [
+            "basic/seed_list/v1",
+            "basic/next_cursor/v1",
+            "basic/detail_task/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:36.161Z"
+          }
+        }
+      ]
+    }
+  ]
+}

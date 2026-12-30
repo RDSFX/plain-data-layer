@@ -1,0 +1,17 @@
+{
+  "version": "inspect-v1",
+  "scope": {
+    "mode": "window",
+    "channel": "demo",
+    "pages": 2
+  },
+  "coverage": {
+    "basis": "pages",
+    "required": 2
+  },
+  "max_missing": {
+    "news_id": 0,
+    "title": 0
+  },
+  "sample_ref": null
+}

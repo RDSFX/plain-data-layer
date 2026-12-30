@@ -1,0 +1,80 @@
+{
+  "role": "clean",
+  "updated_at": "2026-12-30T09:30:39.635Z",
+  "basic": [
+    {
+      "name": "map_field",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/basic/map_field/v1",
+          "summary": "按路径从原始载荷读取字段并区分路径未匹配与原值为空。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:37.967Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "match_terms",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/basic/match_terms/v1",
+          "summary": "按版本化词表或正则提取关键词并记录命中字段与原文片段。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:38.166Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "normalize_value",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/basic/normalize_value/v1",
+          "summary": "按字段类型规范化字符串、数组与数值，保留有效的 0 与 false。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:38.066Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "clean_record",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/composite/clean_record/v1",
+          "summary": "离线重放原始批次并输出标准业务记录、原始引用与四类缺失标记。",
+          "depends_on": [
+            "basic/map_field/v1",
+            "basic/normalize_value/v1",
+            "basic/match_terms/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:38.817Z"
+          }
+        }
+      ]
+    }
+  ]
+}

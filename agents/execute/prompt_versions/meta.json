@@ -1,0 +1,14 @@
+{
+  "role": "execute",
+  "active_version": "v1",
+  "versions": [
+    {
+      "version": "v1",
+      "file": "v1.md",
+      "sha256": "5649a0388b459426e309019d1c4eaeb026ed9fb71a5b0cbacf24954cc8039a90",
+      "updated_by": "designer",
+      "updated_at": "2026-12-30T09:30:18.938Z",
+      "note": "Initial v0.5 design handoff prompt"
+    }
+  ]
+}

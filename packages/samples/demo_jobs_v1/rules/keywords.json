@@ -1,0 +1,10 @@
+{
+  "rule_version": "jobs-kw-v1",
+  "terms": [
+    "SQL"
+  ],
+  "fields": [
+    "require",
+    "title"
+  ]
+}

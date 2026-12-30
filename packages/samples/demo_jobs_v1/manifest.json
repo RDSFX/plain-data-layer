@@ -1,0 +1,57 @@
+{
+  "source_id": "demo_jobs",
+  "flow_version": "v1",
+  "target_version": 1,
+  "runner_version": "0.5.0",
+  "created_at": "2026-12-30T09:27:53.559Z",
+  "template_versions": {
+    "probe": "jobs_cursor/v1",
+    "build": "list_with_details/v1",
+    "schedule": "compare_dispatch/v1",
+    "execute": "run_batch/v1",
+    "clean": "clean_record/v1",
+    "inspect": "inspect_batch/v1"
+  },
+  "entry": {
+    "python_module": "runner.cli",
+    "posix": "bin/flow",
+    "windows": "bin/flow.cmd"
+  },
+  "required_capabilities": [
+    "http"
+  ],
+  "checksums": {
+    "bin/flow": "eadca26887f0e636cb1c99a6ae6daf4bd5f5f6f1d6635077e927900fcdb220b9",
+    "bin/flow.cmd": "1fc56c893963d3430bfcff388ce55837b69dfd07882cf71e061535dadfe1537a",
+    "config/dispatch.json": "a14af8d9bae78e83987c8835aa3f9cba692653bb6ff773f07af2440cf7e52bec",
+    "config/local.example.json": "ea2f04d63c3f7c2c15b56ed99f4e5dadcf722530c1bababe6cfef5270f39d383",
+    "config/site.json": "585a11fcbce1961048feab67f9d3175db3f213fff9fdb6c4d9320b752ab00eaf",
+    "deps.lock": "68b77cee27a5dfd9d258800599c9685b1d695fb7cbf2d7aabd0c64d55543f9f1",
+    "fixtures/assertions.json": "765474fea3cbe134915f28cca513220415a7addc5c7736fa0dc22ac3683d342a",
+    "fixtures/dispatch_trials.json": "f7c21e85e5136d90e6ce6908c0f99d9a1ecb6681b0e0141e51ddfca971c9316a",
+    "fixtures/expected.jsonl": "843f68494756d7fec36c3414815e613790b65a9d45408873d98388f4f019b5f1",
+    "fixtures/input.json": "873a0cc7d695c3cc29e2a988eae5d95e11b356051f99ce237b50bfde0667a906",
+    "fixtures/raw/D01.json": "4eba217b9ea1226aa1f2268ea89eb11ed17bc4b658abb4b174fb686d4a0d6485",
+    "fixtures/raw/D02.json": "0693ebd76ee083efd9f67cbb908e7f40e2f88cd8cac8b840a7fb5e18651b2930",
+    "fixtures/raw/D03.json": "6ae29faed1605621de330f2841f357d63fb67aa134f1967b1e11610f8fc7f23e",
+    "fixtures/raw/L1.html": "18020d7a6ce90b5607c7cd614c596259199024e720e0ea9f9e93fc09a1c68b10",
+    "fixtures/raw/L2.json": "59c1ebdf8724bf518d4035b863d32862c936e74da05a0a2793a3c02458ff90a0",
+    "fixtures/responses.json": "33a4d8feab3e49d39aef1e8e7ece0bf18256c0e798b7e803608bfb69179b13d0",
+    "fixtures/target.json": "400da73e3433e3a1ef538819f3eb463d9f37cfe26c5fc01932056181040462d6",
+    "fixtures/variants.json": "e34cc5d5edd896060cc0438c7423f2203bbadd0204a62e769a5ad8c6e25b1e2a",
+    "README.md": "ca3b0152f783839551842ecb750843bf71e5b7bb2a40c2c2daeabd480a4825c3",
+    "rules/inspect/rules.json": "2e13a77d38c7061c93bd637f772c8bd0992f2b635fa04a575ec0713423b773cd",
+    "rules/keywords.json": "b9e963c48721a1b0740c8b6ae8cc5c506ad4603896c904866eacd9419e5b0bed",
+    "rules/mapping.json": "1adc2b5dab356e2e8fd409570f5bfa7050fd02a230484ded9fae62ef328d2b36",
+    "src/clean/README.md": "de2b3e978149c83435a5dd81e14410df48adf1462a6c87f0992c109f57cceb41",
+    "src/collect/README.md": "f0d833f547250865dff4356309b14801ea99bf1d87d4500b7dfa0bfa382f4e7d",
+    "src/runner/__init__.py": "0f354c403edad258ab02e4d82f6d6023839a1d2092dd50c7722eff8e651f77dc",
+    "src/runner/clean.py": "07c752a06bd0c283143ce2af8ef494a06534ce70f199839779af44ab470d5474",
+    "src/runner/cli.py": "ca72f6ecd35d8d04ff2f3ea5801483cb3527557fac3bbd6ea097c67c5e5508f2",
+    "src/runner/collect.py": "ad452cb6c69c6a8b1e0cef3f3ce4762bf1651d74e4a13b337e518d6fa9366406",
+    "src/runner/engine.py": "3c1d794e70f6deac796532b1a0ed1a106fff5e50f392d23ac74fa61a2b993360",
+    "src/runner/inspect.py": "229d9435303e687d647232caa44c6a945c999a87ff4b982f8fe5f37eb9c947c0",
+    "src/runner/utils.py": "f681a62d1b9b7490f694322439e6e0fc58e8d2b42422d1695177a6682e6e7286",
+    "target.json": "60594765524445e1ada5b14cf46005dd16837c71367f77c906d1b0ddd629145a"
+  }
+}

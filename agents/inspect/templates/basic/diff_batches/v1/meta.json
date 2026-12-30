@@ -1,0 +1,12 @@
+{
+  "role": "inspect",
+  "kind": "basic",
+  "name": "diff_batches",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T09:30:38.978Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:38.978Z"
+  }
+}

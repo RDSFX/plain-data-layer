@@ -1,0 +1,40 @@
+{
+  "nodes": [
+    {
+      "node_id": "local-direct",
+      "name": "本地直连节点",
+      "mode": "direct",
+      "enabled": true,
+      "capabilities": ["http", "http_session"],
+      "max_concurrency": 4,
+      "rate_limit_rps": 10
+    },
+    {
+      "node_id": "http-pool-1",
+      "name": "HTTP 代理节点 1",
+      "mode": "proxy",
+      "enabled": true,
+      "capabilities": ["http", "http_session"],
+      "max_concurrency": 8,
+      "rate_limit_rps": 20
+    },
+    {
+      "node_id": "browser-headless-1",
+      "name": "无头浏览器节点",
+      "mode": "browser",
+      "enabled": true,
+      "capabilities": ["http", "http_session", "headless_browser"],
+      "max_concurrency": 2,
+      "rate_limit_rps": 4
+    },
+    {
+      "node_id": "browser-cdp-1",
+      "name": "有头 CDP 浏览器节点",
+      "mode": "cdp",
+      "enabled": false,
+      "capabilities": ["http", "http_session", "headless_browser", "headed_cdp"],
+      "max_concurrency": 1,
+      "rate_limit_rps": 2
+    }
+  ]
+}

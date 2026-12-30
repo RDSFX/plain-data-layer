@@ -1,0 +1,16 @@
+{
+  "url": "https://jobs.example.org/open",
+  "request": "采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。",
+  "fixture_constraints": {
+    "details_required": true,
+    "max_missing_require": 0.05,
+    "terms": [
+      "SQL"
+    ],
+    "retry_timeout": 1,
+    "record_key": [
+      "source_id",
+      "job_id"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "role": "probe",
+  "active_version": "v1",
+  "versions": [
+    {
+      "version": "v1",
+      "file": "v1.md",
+      "sha256": "37e22a0540c4f4842545db082d61d5d6ae3985e5486ff7da7c63d43725693744",
+      "updated_by": "designer",
+      "updated_at": "2026-12-30T09:30:18.933Z",
+      "note": "Initial v0.5 design handoff prompt"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "base_url": "http://127.0.0.1:18765",
+  "first_page_format": "embedded_json",
+  "selector": "script#jobs",
+  "start_endpoint": "/open",
+  "cursor_endpoint": "/api/list",
+  "cursor_param": "cursor",
+  "detail_endpoint": "/api/detail/{id}",
+  "items_path": "items",
+  "total_path": "total",
+  "has_next_path": "has_next",
+  "next_path": "next",
+  "item_id_field": "id",
+  "details_required": true,
+  "detail_task_prefix": "D",
+  "pagination": {
+    "mode": "cursor",
+    "max_pages": 20
+  },
+  "retry_timeout": 1
+}

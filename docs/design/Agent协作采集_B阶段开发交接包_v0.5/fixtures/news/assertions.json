@@ -1,0 +1,52 @@
+[
+  {
+    "batch": "N01",
+    "exit_code": 0,
+    "completed_pages": 2,
+    "ids": [
+      "N4",
+      "N3",
+      "N2",
+      "N1"
+    ],
+    "global_coverage": null,
+    "baseline": null,
+    "changes": null,
+    "active": "N01"
+  },
+  {
+    "batch": "N02",
+    "exit_code": 0,
+    "completed_pages": 2,
+    "ids": [
+      "N5",
+      "N4",
+      "N3",
+      "N2"
+    ],
+    "global_coverage": null,
+    "baseline": "N01",
+    "changes": {
+      "entered": [
+        "N5"
+      ],
+      "slid_out": [
+        "N1"
+      ],
+      "confirmed_deleted": []
+    },
+    "active": "N02"
+  },
+  {
+    "batch": "N03",
+    "exit_code": 3,
+    "completed_pages": 1,
+    "logical_tasks": 2,
+    "attempts": 3,
+    "invalid_responses": 2,
+    "global_coverage": null,
+    "baseline": "N02",
+    "changes": null,
+    "active": "N02"
+  }
+]

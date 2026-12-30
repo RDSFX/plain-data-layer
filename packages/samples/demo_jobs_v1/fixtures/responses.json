@@ -1,0 +1,80 @@
+{
+  "reset_before_run": true,
+  "selector": "script#jobs",
+  "list_filter": "在招",
+  "tasks": [
+    {
+      "task_id": "L1",
+      "input": {
+        "start": true
+      },
+      "attempts": [
+        {
+          "http": 200,
+          "file": "raw/L1.html"
+        }
+      ]
+    },
+    {
+      "task_id": "L2",
+      "input": {
+        "cursor": "c1"
+      },
+      "attempts": [
+        {
+          "http": 200,
+          "file": "raw/L2.json"
+        }
+      ]
+    },
+    {
+      "task_id": "D01",
+      "input": {
+        "id": "J01"
+      },
+      "attempts": [
+        {
+          "http": 200,
+          "file": "raw/D01.json"
+        }
+      ]
+    },
+    {
+      "task_id": "D02",
+      "input": {
+        "id": "J02"
+      },
+      "attempts": [
+        {
+          "error": "timeout"
+        },
+        {
+          "http": 200,
+          "file": "raw/D02.json"
+        }
+      ]
+    },
+    {
+      "task_id": "D03",
+      "input": {
+        "id": "J03"
+      },
+      "attempts": [
+        {
+          "http": 200,
+          "file": "raw/D03.json"
+        }
+      ]
+    }
+  ],
+  "probe_only": [
+    {
+      "input": {
+        "page": 2
+      },
+      "http": 200,
+      "file": "raw/L1.html",
+      "note": "错误分页方式会重复第一页。仅供探测对照，不计入正式试跑。"
+    }
+  ]
+}

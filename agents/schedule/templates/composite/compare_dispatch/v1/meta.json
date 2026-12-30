@@ -1,0 +1,15 @@
+{
+  "role": "schedule",
+  "kind": "composite",
+  "name": "compare_dispatch",
+  "version": "v1",
+  "depends_on": [
+    "basic/trial_run/v1",
+    "basic/compare_ids/v1"
+  ],
+  "admitted_at": "2026-12-30T09:30:36.949Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:36.949Z"
+  }
+}

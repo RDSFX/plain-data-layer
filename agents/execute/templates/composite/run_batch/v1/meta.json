@@ -1,0 +1,16 @@
+{
+  "role": "execute",
+  "kind": "composite",
+  "name": "run_batch",
+  "version": "v1",
+  "depends_on": [
+    "basic/run_task/v1",
+    "basic/save_response/v1",
+    "basic/record_attempt/v1"
+  ],
+  "admitted_at": "2026-12-30T09:30:37.869Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:37.869Z"
+  }
+}

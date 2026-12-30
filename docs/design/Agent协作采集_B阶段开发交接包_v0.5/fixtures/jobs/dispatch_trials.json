@@ -1,0 +1,41 @@
+{
+  "kind": "illustration",
+  "same_input": true,
+  "list_mode": "serial",
+  "runs": [
+    {
+      "details_parallelism": 1,
+      "complete_ids": [
+        "J01",
+        "J02",
+        "J03"
+      ],
+      "seconds": 9
+    },
+    {
+      "details_parallelism": 2,
+      "complete_ids": [
+        "J01",
+        "J02",
+        "J03"
+      ],
+      "seconds": 6
+    },
+    {
+      "details_parallelism": 4,
+      "complete_ids": [
+        "J01",
+        "J02"
+      ],
+      "missing_detail": [
+        "J03"
+      ],
+      "seconds": 4
+    }
+  ],
+  "example_selection": {
+    "details_parallelism": 2,
+    "local_fallback": 1,
+    "detail_timeout_retries": 1
+  }
+}

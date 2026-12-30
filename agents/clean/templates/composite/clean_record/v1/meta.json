@@ -1,0 +1,16 @@
+{
+  "role": "clean",
+  "kind": "composite",
+  "name": "clean_record",
+  "version": "v1",
+  "depends_on": [
+    "basic/map_field/v1",
+    "basic/normalize_value/v1",
+    "basic/match_terms/v1"
+  ],
+  "admitted_at": "2026-12-30T09:30:38.817Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:38.817Z"
+  }
+}

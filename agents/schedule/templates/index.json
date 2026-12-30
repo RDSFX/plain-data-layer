@@ -1,0 +1,62 @@
+{
+  "role": "schedule",
+  "updated_at": "2026-12-30T09:30:39.632Z",
+  "basic": [
+    {
+      "name": "compare_ids",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/schedule/templates/basic/compare_ids/v1",
+          "summary": "比较候选并发方案与串行基线的唯一业务 ID 完整性。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:36.890Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "trial_run",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/schedule/templates/basic/trial_run/v1",
+          "summary": "使用同一流程包与固定范围执行单次并发对照试跑并返回指标。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:36.836Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "compare_dispatch",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/schedule/templates/composite/compare_dispatch/v1",
+          "summary": "先比较业务完整性（ID/字段/终点），再比较效率；严禁采用任何漏项配置（A06）。",
+          "depends_on": [
+            "basic/trial_run/v1",
+            "basic/compare_ids/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:36.949Z"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "role": "probe",
+  "kind": "composite",
+  "name": "jobs_cursor",
+  "version": "v1",
+  "depends_on": [
+    "basic/http_get/v1",
+    "basic/embedded_json/v1",
+    "basic/read_cursor/v1"
+  ],
+  "admitted_at": "2026-12-30T09:30:35.814Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:35.814Z"
+  }
+}

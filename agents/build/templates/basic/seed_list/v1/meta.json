@@ -1,0 +1,12 @@
+{
+  "role": "build",
+  "kind": "basic",
+  "name": "seed_list",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T09:30:35.912Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:35.912Z"
+  }
+}

@@ -1,0 +1,55 @@
+"""Start the plain-data-layer platform HTTP server and Web Console."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from plain_data_layer.platform.server import create_server
+from plain_data_layer.testkit import FixtureMockServer, build_demo_jobs_package, build_demo_news_package
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Start plain-data-layer platform server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+    parser.add_argument("--with-mock", action="store_true", help="Also start built-in fixture mock server & register sample sources")
+    args = parser.parse_args()
+
+    mock_srv = None
+    mock_url = None
+    if args.with_mock:
+        mock_srv = FixtureMockServer()
+        mock_url = mock_srv.start()
+        print(f"Fixture mock server listening on {mock_url}")
+
+    srv, service = create_server(ROOT, host=args.host, port=args.port, default_mock_base_url=mock_url)
+
+    # Ensure demo packages exist and are registered if store is empty
+    if not service.store.read().get("sources"):
+        jobs_pkg = ROOT / "packages" / "samples" / "demo_jobs_v1"
+        news_pkg = ROOT / "packages" / "samples" / "demo_news_v1"
+        if not (jobs_pkg / "manifest.json").exists():
+            build_demo_jobs_package(jobs_pkg, base_url=mock_url or "http://127.0.0.1:18765")
+        if not (news_pkg / "manifest.json").exists():
+            build_demo_news_package(news_pkg, base_url=mock_url or "http://127.0.0.1:18765")
+        service.register_package_version(jobs_pkg, activate=True, note="Initial B1 jobs sample")
+        service.register_package_version(news_pkg, activate=True, note="Initial B4 news sample")
+
+    print(f"plain-data-layer console running at http://{args.host}:{args.port}/")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        srv.shutdown()
+        if mock_srv:
+            mock_srv.stop()
+
+
+if __name__ == "__main__":
+    main()

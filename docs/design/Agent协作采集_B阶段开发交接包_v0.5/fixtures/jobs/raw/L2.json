@@ -1,0 +1,17 @@
+{
+  "total": 3,
+  "items": [
+    {
+      "id": "J02",
+      "name": "数据分析师",
+      "city": "北京"
+    },
+    {
+      "id": "J03",
+      "name": "数据工程师",
+      "city": "深圳"
+    }
+  ],
+  "has_next": false,
+  "next": null
+}

@@ -1,0 +1,13 @@
+{
+  "rule_version": "news-map-v1",
+  "fields": {
+    "news_id": {
+      "source": "list",
+      "path": "id"
+    },
+    "title": {
+      "source": "list",
+      "path": "title"
+    }
+  }
+}

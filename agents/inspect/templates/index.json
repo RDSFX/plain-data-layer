@@ -1,0 +1,80 @@
+{
+  "role": "inspect",
+  "updated_at": "2026-12-30T09:30:39.637Z",
+  "basic": [
+    {
+      "name": "check_fields",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/inspect/templates/basic/check_fields/v1",
+          "summary": "按原始适用分母计算字段缺失率并区分原始缺失与清洗新增缺失。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:38.924Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "compare_keys",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/inspect/templates/basic/compare_keys/v1",
+          "summary": "按业务主键对齐原始记录与清洗记录，分别列出漏行与额外行（A18）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:38.870Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "diff_batches",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/inspect/templates/basic/diff_batches/v1",
+          "summary": "按快照/窗口口径比较可比批次差异，窗口滑出绝不判作删除（A08/A19）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:38.978Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "inspect_batch",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/inspect/templates/composite/inspect_batch/v1",
+          "summary": "独立核验批次覆盖率、字段缺失、独立预期与历史基线差异并给出放行建议。",
+          "depends_on": [
+            "basic/compare_keys/v1",
+            "basic/check_fields/v1",
+            "basic/diff_batches/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:39.628Z"
+          }
+        }
+      ]
+    }
+  ]
+}

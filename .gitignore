@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets & local environment
+docs/env.json
+config/agents/llm.yaml
+.env
+
+# Runtime outputs & temporary work
+data/
+agents/*/work/*
+!agents/*/work/.gitkeep
+*.zip
+.pytest_cache/

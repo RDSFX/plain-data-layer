@@ -1,0 +1,6 @@
+{
+  "list_mode": "serial",
+  "details_parallelism": 2,
+  "local_fallback": 1,
+  "detail_timeout_retries": 1
+}

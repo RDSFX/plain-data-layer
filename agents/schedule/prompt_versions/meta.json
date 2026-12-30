@@ -1,0 +1,14 @@
+{
+  "role": "schedule",
+  "active_version": "v1",
+  "versions": [
+    {
+      "version": "v1",
+      "file": "v1.md",
+      "sha256": "df599e3f7fe5445b4af9501334ee52a24e9ec6f836db147c688441acdc8e433f",
+      "updated_by": "designer",
+      "updated_at": "2026-12-30T09:30:18.936Z",
+      "note": "Initial v0.5 design handoff prompt"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "source_id": "demo_jobs",
+  "target_version": 1,
+  "url": "https://jobs.example.org/open",
+  "domain": "recruitment",
+  "grain": "每个在招职位一条",
+  "key": [
+    "source_id",
+    "job_id"
+  ],
+  "scope": {
+    "mode": "snapshot",
+    "filter": "在招"
+  },
+  "fields": {
+    "job_id": "string",
+    "title": "string",
+    "cities": "string[]",
+    "require": "string"
+  },
+  "max_missing": {
+    "job_id": 0,
+    "title": 0,
+    "cities": 0,
+    "require": 0.05
+  },
+  "coverage": {
+    "basis": "declared_total",
+    "max_gap": 0
+  },
+  "sample_ref": "fixtures/expected.jsonl"
+}

@@ -1,0 +1,16 @@
+{
+  "role": "build",
+  "kind": "composite",
+  "name": "list_with_details",
+  "version": "v1",
+  "depends_on": [
+    "basic/seed_list/v1",
+    "basic/next_cursor/v1",
+    "basic/detail_task/v1"
+  ],
+  "admitted_at": "2026-12-30T09:30:36.161Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:36.161Z"
+  }
+}

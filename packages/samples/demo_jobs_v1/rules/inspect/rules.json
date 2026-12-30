@@ -1,0 +1,18 @@
+{
+  "version": "inspect-v1",
+  "scope": {
+    "mode": "snapshot",
+    "filter": "在招"
+  },
+  "coverage": {
+    "basis": "declared_total",
+    "max_gap": 0
+  },
+  "max_missing": {
+    "job_id": 0,
+    "title": 0,
+    "cities": 0,
+    "require": 0.05
+  },
+  "sample_ref": "fixtures/expected.jsonl"
+}

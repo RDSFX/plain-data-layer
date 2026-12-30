@@ -1,0 +1,80 @@
+{
+  "role": "execute",
+  "updated_at": "2026-12-30T09:30:39.634Z",
+  "basic": [
+    {
+      "name": "record_attempt",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/execute/templates/basic/record_attempt/v1",
+          "summary": "向 `attempts.jsonl` 追加脱敏后的请求尝试记录。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:37.209Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "run_task",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/execute/templates/basic/run_task/v1",
+          "summary": "执行单次 HTTP 采集请求并返回状态码与正文。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:37.047Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "save_response",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/execute/templates/basic/save_response/v1",
+          "summary": "以 UTF-8 保存原始响应文件至批次 `raw/` 目录。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:37.109Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "run_batch",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/execute/templates/composite/run_batch/v1",
+          "summary": "执行候选流程包并产出完整可追溯批次（`tasks.jsonl`, `attempts.jsonl`, `raw/`, `records.jsonl`）。",
+          "depends_on": [
+            "basic/run_task/v1",
+            "basic/save_response/v1",
+            "basic/record_attempt/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:37.869Z"
+          }
+        }
+      ]
+    }
+  ]
+}

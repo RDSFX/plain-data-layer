@@ -1,0 +1,80 @@
+{
+  "role": "probe",
+  "updated_at": "2026-12-30T09:30:39.630Z",
+  "basic": [
+    {
+      "name": "embedded_json",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/embedded_json/v1",
+          "summary": "从静态 HTML 的指定 `<script id=\"...\">` 块中提取并解析内嵌 JSON 数据。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:35.099Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "http_get",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/http_get/v1",
+          "summary": "发送普通 HTTP GET 请求并返回状态码、Content-Type 与 UTF-8 正文（L0 最小依赖）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:34.999Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "read_cursor",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/read_cursor/v1",
+          "summary": "按配置路径读取分页游标与是否还有下一页的判断依据。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:35.198Z"
+          }
+        }
+      ]
+    }
+  ],
+  "composite": [
+    {
+      "name": "jobs_cursor",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/jobs_cursor/v1",
+          "summary": "静态首屏内嵌 JSON 与游标续页探测组合模板，自动验证两页记录、检测重复首屏与缺游标问题（支持 A14/A15）。",
+          "depends_on": [
+            "basic/http_get/v1",
+            "basic/embedded_json/v1",
+            "basic/read_cursor/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:30:35.814Z"
+          }
+        }
+      ]
+    }
+  ]
+}

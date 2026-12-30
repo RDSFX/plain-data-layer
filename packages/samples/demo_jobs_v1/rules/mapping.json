@@ -1,0 +1,21 @@
+{
+  "rule_version": "jobs-map-v1",
+  "fields": {
+    "job_id": {
+      "source": "list",
+      "path": "id"
+    },
+    "title": {
+      "source": "list",
+      "path": "name"
+    },
+    "cities": {
+      "source": "list",
+      "path": "city"
+    },
+    "require": {
+      "source": "detail",
+      "path": "requirement"
+    }
+  }
+}

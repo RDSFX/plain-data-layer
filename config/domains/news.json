@@ -1,0 +1,14 @@
+{
+  "domain": "news",
+  "name": "新闻快讯",
+  "description": "指定频道最新时间窗口快讯采集",
+  "default_grain": "指定频道的每条快讯一行",
+  "default_key": ["source_id", "news_id"],
+  "default_scope": {"mode": "window", "channel": "default", "pages": 2},
+  "fields": {
+    "news_id": {"type": "string", "required": true, "aliases": ["id", "article_id"]},
+    "title": {"type": "string", "required": true, "aliases": ["headline", "标题"]}
+  },
+  "default_coverage": {"basis": "pages", "required": 2},
+  "default_keywords": []
+}

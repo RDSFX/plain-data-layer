@@ -1,0 +1,16 @@
+{
+  "domain": "recruitment",
+  "name": "招聘职位",
+  "description": "企业在招职位快照与详情采集",
+  "default_grain": "每个在招职位一条",
+  "default_key": ["source_id", "job_id"],
+  "default_scope": {"mode": "snapshot", "filter": "在招"},
+  "fields": {
+    "job_id": {"type": "string", "required": true, "aliases": ["id", "jobId", "position_id"]},
+    "title": {"type": "string", "required": true, "aliases": ["name", "job_title", "职位名", "岗位名称"]},
+    "cities": {"type": "string[]", "required": true, "aliases": ["city", "location", "work_cities", "工作地点"]},
+    "require": {"type": "string", "required": false, "default_max_missing": 0.05, "aliases": ["requirement", "requirements", "任职要求"]}
+  },
+  "default_coverage": {"basis": "declared_total", "max_gap": 0},
+  "default_keywords": ["SQL"]
+}

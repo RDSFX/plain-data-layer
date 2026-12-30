@@ -1,0 +1,46 @@
+{
+  "exit_code": 0,
+  "raw_list_rows": 4,
+  "duplicate_list_rows": 1,
+  "unique_jobs": 3,
+  "logical_tasks": 5,
+  "attempts": 6,
+  "successes": 5,
+  "recovered_timeouts": 1,
+  "gap": 0,
+  "keyword_hits": [
+    {
+      "id": "J02",
+      "keyword": "SQL",
+      "field": "require",
+      "fragment": "熟悉 SQL"
+    }
+  ],
+  "evidence_J02": [
+    "L1:row2",
+    "L2:row1",
+    "D02:attempt2"
+  ],
+  "edges": [
+    [
+      "L1",
+      "L2"
+    ],
+    [
+      "L1",
+      "D01"
+    ],
+    [
+      "L1",
+      "D02"
+    ],
+    [
+      "L2",
+      "D02"
+    ],
+    [
+      "L2",
+      "D03"
+    ]
+  ]
+}

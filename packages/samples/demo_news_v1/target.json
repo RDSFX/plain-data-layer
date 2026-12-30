@@ -1,0 +1,29 @@
+{
+  "source_id": "demo_news",
+  "target_version": 1,
+  "url": "https://news.example.org/latest",
+  "domain": "news",
+  "grain": "指定频道的每条快讯一行",
+  "key": [
+    "source_id",
+    "news_id"
+  ],
+  "scope": {
+    "mode": "window",
+    "channel": "demo",
+    "pages": 2
+  },
+  "fields": {
+    "news_id": "string",
+    "title": "string"
+  },
+  "max_missing": {
+    "news_id": 0,
+    "title": 0
+  },
+  "coverage": {
+    "basis": "pages",
+    "required": 2
+  },
+  "retry_invalid_response": 1
+}

@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+PKG_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+PYTHONPATH="$PKG_DIR/src" exec python3 -m runner.cli "$@" --package "$PKG_DIR"

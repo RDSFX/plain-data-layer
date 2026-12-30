@@ -1,0 +1,12 @@
+{
+  "role": "inspect",
+  "kind": "basic",
+  "name": "compare_keys",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T09:30:38.870Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:30:38.870Z"
+  }
+}

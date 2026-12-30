@@ -1,0 +1,18 @@
+{
+  "base_url": "http://127.0.0.1:18765",
+  "first_page_format": "json",
+  "start_endpoint": "/latest",
+  "cursor_endpoint": "/api/news",
+  "cursor_param": "cursor",
+  "items_path": "items",
+  "total_path": "total",
+  "has_next_path": "has_next",
+  "next_path": "next",
+  "item_id_field": "id",
+  "details_required": false,
+  "pagination": {
+    "mode": "cursor",
+    "max_pages": 2
+  },
+  "retry_timeout": 1
+}

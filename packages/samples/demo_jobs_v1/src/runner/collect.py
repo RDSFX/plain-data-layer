@@ -1,0 +1,683 @@
+"""Pure-stdlib collection engine: seed, parse, idempotent expand, retry, cursor-loop guard."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+from .utils import (
+    extract_embedded_json,
+    read_dotted_path,
+    redact_dict,
+    redact_url,
+    utc_now_iso,
+    write_jsonl,
+)
+
+
+class CollectorError(Exception):
+    def __init__(self, category: str, message: str):
+        super().__init__(message)
+        self.category = category
+        self.message = message
+
+
+def _http_fetch(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout_sec: float = 10.0,
+) -> tuple[int, str, str]:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = getattr(resp, "status", 200)
+            content_type = resp.headers.get("Content-Type", "")
+            body = resp.read().decode("utf-8", errors="replace")
+            return status, content_type, body
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        if exc.code == 504 or exc.code == 408:
+            raise TimeoutError(f"HTTP {exc.code} timeout") from exc
+        return exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", body
+    except (socket.timeout, TimeoutError) as exc:
+        raise TimeoutError(str(exc) or "request timed out") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            raise TimeoutError(str(exc.reason)) from exc
+        raise CollectorError("network_error", f"URLError: {exc.reason}") from exc
+
+
+def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[str, Any]]:
+    """Generate initial logical tasks (L1 for cursor chain, or P1..Pn for independent page mode)."""
+    pagination = site_cfg.get("pagination", {})
+    mode = pagination.get("mode", "cursor")
+    if mode == "page":
+        pages = pagination.get("pages") or list(range(1, int(target.get("scope", {}).get("pages", 1)) + 1))
+        tasks = []
+        for idx, page_no in enumerate(pages, start=1):
+            tasks.append(
+                {
+                    "task_id": f"P{idx}",
+                    "task_type": "list",
+                    "page_index": idx,
+                    "input": {"page": page_no},
+                    "parents": [],
+                    "discovery_refs": [],
+                }
+            )
+        return tasks
+
+    # Default cursor chain: only L1 initially (never guess future cursors)
+    return [
+        {
+            "task_id": "L1",
+            "task_type": "list",
+            "page_index": 1,
+            "input": {"start": True},
+            "parents": [],
+            "discovery_refs": [],
+        }
+    ]
+
+
+def parse_list_response(
+    task: dict[str, Any],
+    raw_text: str,
+    site_cfg: dict[str, Any],
+    http_status: int,
+) -> dict[str, Any]:
+    """Parse list page response into items, total, pagination info, or raise structured parse error."""
+    if http_status != 200:
+        raise CollectorError("request_error", f"Unexpected HTTP status {http_status}")
+
+    is_first = bool(task.get("input", {}).get("start"))
+    first_format = site_cfg.get("first_page_format", "json")
+    selector = site_cfg.get("selector", "script#jobs")
+
+    try:
+        if is_first and first_format == "embedded_json":
+            data = extract_embedded_json(raw_text, selector)
+        else:
+            data = json.loads(raw_text)
+    except Exception as exc:
+        raise CollectorError("parse_error", f"Failed to parse response body: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise CollectorError("parse_error", "Parsed payload must be a JSON object")
+
+    items_path = site_cfg.get("items_path", "items")
+    found_items, items = read_dotted_path(data, items_path)
+    if not found_items or not isinstance(items, list):
+        raise CollectorError("parse_error", f"Missing required items array at '{items_path}'")
+
+    total_path = site_cfg.get("total_path", "total")
+    found_total, total_val = read_dotted_path(data, total_path)
+    declared_total = int(total_val) if (found_total and total_val is not None) else None
+
+    has_next_path = site_cfg.get("has_next_path", "has_next")
+    next_path = site_cfg.get("next_path", "next")
+    found_has_next, has_next_val = read_dotted_path(data, has_next_path)
+    _, next_cursor = read_dotted_path(data, next_path)
+
+    if found_has_next:
+        has_next = bool(has_next_val)
+    else:
+        has_next = next_cursor is not None and str(next_cursor).strip() != ""
+
+    return {
+        "items": items,
+        "declared_total": declared_total,
+        "has_next": has_next,
+        "next_cursor": next_cursor,
+        "raw_data": data,
+    }
+
+
+def parse_detail_response(raw_text: str, http_status: int) -> dict[str, Any]:
+    if http_status != 200:
+        raise CollectorError("request_error", f"Unexpected detail HTTP status {http_status}")
+    try:
+        data = json.loads(raw_text)
+    except Exception as exc:
+        raise CollectorError("parse_error", f"Failed to parse detail JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CollectorError("parse_error", "Detail payload must be a JSON object")
+    return data
+
+
+class TaskLedger:
+    """Idempotent task & discovery graph manager (satisfies A17 multi-parent & no duplicate tasks)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.task_order: list[str] = []
+        self.expanded_keys: set[tuple[str, str]] = set()
+        self.edges: list[list[str]] = []
+        self._edge_set: set[tuple[str, str]] = set()
+        self.attempts: list[dict[str, Any]] = []
+        self.records: list[dict[str, Any]] = []
+
+    def register_task(
+        self,
+        task_id: str,
+        task_type: str,
+        task_input: dict[str, Any],
+        parent_id: str | None = None,
+        discovery_ref: str | None = None,
+        page_index: int | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Register or merge a logical task. Returns (task, is_new)."""
+        with self._lock:
+            is_new = task_id not in self.tasks
+            if is_new:
+                task = {
+                    "task_id": task_id,
+                    "task_type": task_type,
+                    "page_index": page_index,
+                    "input": task_input,
+                    "parents": [],
+                    "discovery_refs": [],
+                    "status": "pending",
+                    "selected_attempt_id": None,
+                    "attempt_count": 0,
+                    "error_category": None,
+                    "error_message": None,
+                }
+                self.tasks[task_id] = task
+                self.task_order.append(task_id)
+            else:
+                task = self.tasks[task_id]
+
+            if parent_id:
+                if parent_id not in task["parents"]:
+                    task["parents"].append(parent_id)
+                edge = (parent_id, task_id)
+                if edge not in self._edge_set:
+                    self._edge_set.add(edge)
+                    self.edges.append([parent_id, task_id])
+            if discovery_ref and discovery_ref not in task["discovery_refs"]:
+                task["discovery_refs"].append(discovery_ref)
+            return task, is_new
+
+    def expand_list_result(
+        self,
+        parent_task: dict[str, Any],
+        attempt_id: str,
+        parsed: dict[str, Any],
+        site_cfg: dict[str, Any],
+        target: dict[str, Any],
+        visited_cursors: set[str],
+    ) -> dict[str, Any]:
+        """Idempotently expand a verified list task response into next-page & detail tasks."""
+        parent_id = parent_task["task_id"]
+        expand_key = (parent_id, attempt_id)
+        with self._lock:
+            already_expanded = expand_key in self.expanded_keys
+            if already_expanded:
+                return {"skipped_duplicate_expand": True, "next_task": None, "new_detail_tasks": [], "pagination_error": None}
+            self.expanded_keys.add(expand_key)
+
+        source_id = target["source_id"]
+        id_field = site_cfg.get("item_id_field", "id")
+        details_required = bool(site_cfg.get("details_required", False))
+        detail_prefix = site_cfg.get("detail_task_prefix", "D")
+        collected_at = utc_now_iso()
+
+        new_detail_tasks: list[dict[str, Any]] = []
+        for row_idx, item in enumerate(parsed["items"], start=1):
+            raw_id = item.get(id_field) if isinstance(item, dict) else None
+            location = f"{parent_id}:row{row_idx}"
+            rec_id = f"{source_id}:{raw_id}" if (raw_id is not None and str(raw_id).strip()) else None
+            with self._lock:
+                self.records.append(
+                    {
+                        "record_id": rec_id,
+                        "source_id": source_id,
+                        "business_id": str(raw_id).strip() if raw_id is not None else None,
+                        "kind": "list",
+                        "task_id": parent_id,
+                        "attempt_id": attempt_id,
+                        "location": location,
+                        "collected_at": collected_at,
+                        "payload": item,
+                    }
+                )
+            if details_required and raw_id is not None and str(raw_id).strip():
+                job_id = str(raw_id).strip()
+                # Stable detail task ID: D01 for J01 when Jxx pattern, else D_<id>
+                if job_id.startswith("J") and job_id[1:].isdigit():
+                    detail_task_id = f"{detail_prefix}{job_id[1:]}"
+                else:
+                    detail_task_id = f"{detail_prefix}_{job_id}"
+                d_task, is_new = self.register_task(
+                    task_id=detail_task_id,
+                    task_type="detail",
+                    task_input={"id": job_id},
+                    parent_id=parent_id,
+                    discovery_ref=location,
+                )
+                if is_new:
+                    new_detail_tasks.append(d_task)
+
+        # Pagination expansion
+        pagination_mode = site_cfg.get("pagination", {}).get("mode", "cursor")
+        scope = target.get("scope", {})
+        max_pages = scope.get("pages") if scope.get("mode") == "window" else site_cfg.get("pagination", {}).get("max_pages", 100)
+        cur_page = parent_task.get("page_index") or 1
+        next_task = None
+        pagination_error = None
+
+        if pagination_mode == "cursor":
+            if scope.get("mode") == "window" and max_pages is not None and cur_page >= int(max_pages):
+                # Reached target window page bound cleanly; stop even if next cursor exists
+                pass
+            elif parsed["has_next"]:
+                cursor = parsed["next_cursor"]
+                if cursor is None or str(cursor).strip() == "":
+                    pagination_error = {
+                        "category": "pagination_error",
+                        "message": "分页声明仍有下一页但缺少游标。",
+                    }
+                else:
+                    cursor_str = str(cursor)
+                    if cursor_str in visited_cursors:
+                        pagination_error = {
+                            "category": "pagination_error",
+                            "message": "游标重复，不能证明到达终点。",
+                        }
+                    elif max_pages is not None and cur_page >= int(max_pages):
+                        pagination_error = {
+                            "category": "pagination_error",
+                            "message": f"达到安全页数上限 ({max_pages}) 但未到达终点。",
+                        }
+                    else:
+                        visited_cursors.add(cursor_str)
+                        next_page_idx = cur_page + 1
+                        next_task_id = f"L{next_page_idx}"
+                        next_task, _ = self.register_task(
+                            task_id=next_task_id,
+                            task_type="list",
+                            task_input={"cursor": cursor_str},
+                            parent_id=parent_id,
+                            discovery_ref=f"{parent_id}:next",
+                            page_index=next_page_idx,
+                        )
+
+        return {
+            "skipped_duplicate_expand": False,
+            "next_task": next_task,
+            "new_detail_tasks": new_detail_tasks,
+            "pagination_error": pagination_error,
+        }
+
+
+def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dict[str, Any]) -> str:
+    base_url = (run_cfg.get("base_url_override") or site_cfg.get("base_url") or "").rstrip("/")
+    t_type = task["task_type"]
+    t_in = task["input"]
+    if t_type == "list":
+        if t_in.get("start"):
+            ep = site_cfg.get("start_endpoint", "/open")
+            return f"{base_url}{ep}"
+        if "cursor" in t_in:
+            ep = site_cfg.get("cursor_endpoint", "/api/list")
+            param = site_cfg.get("cursor_param", "cursor")
+            sep = "&" if "?" in ep else "?"
+            return f"{base_url}{ep}{sep}{urlencode({param: t_in['cursor']})}"
+        if "page" in t_in:
+            ep = site_cfg.get("page_endpoint", "/api/list")
+            param = site_cfg.get("page_param", "page")
+            sep = "&" if "?" in ep else "?"
+            return f"{base_url}{ep}{sep}{urlencode({param: t_in['page']})}"
+    elif t_type == "detail":
+        ep_tpl = site_cfg.get("detail_endpoint", "/api/detail/{id}")
+        ep = ep_tpl.format(id=t_in["id"])
+        return f"{base_url}{ep}"
+    raise CollectorError("config_error", f"Cannot build URL for task {task['task_id']}")
+
+
+def run_collection(
+    package_dir: Path,
+    target: dict[str, Any],
+    site_cfg: dict[str, Any],
+    dispatch_cfg: dict[str, Any],
+    run_cfg: dict[str, Any],
+    batch_dir: Path,
+) -> dict[str, Any]:
+    """Execute full collection for a batch and persist tasks, attempts, raw files, records."""
+    manifest = json.loads((package_dir / "manifest.json").read_text(encoding="utf-8"))
+    required_caps = set(manifest.get("required_capabilities", ["http"]))
+    provided_caps = set(run_cfg.get("capabilities", ["http"]))
+    missing_caps = sorted(required_caps - provided_caps)
+
+    raw_dir = batch_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    ledger = TaskLedger()
+
+    if missing_caps:
+        err_msg = f"Missing required runtime capabilities before requests: {missing_caps}"
+        write_jsonl(batch_dir / "tasks.jsonl", [])
+        write_jsonl(batch_dir / "attempts.jsonl", [])
+        write_jsonl(batch_dir / "records.jsonl", [])
+        return {
+            "completed": False,
+            "execution_error": {"category": "environment_error", "message": err_msg},
+            "declared_total": None,
+            "completed_pages": 0,
+            "site_requests": 0,
+            "recovered_timeouts": 0,
+            "invalid_responses": 0,
+            "edges": [],
+            "actual_dispatch": {},
+        }
+
+    # Resolve effective dispatch config (with local fallback if no node pool)
+    nodes = run_cfg.get("nodes") or []
+    if nodes:
+        details_parallelism = int(run_cfg.get("details_parallelism", dispatch_cfg.get("details_parallelism", 1)))
+        list_parallelism = int(run_cfg.get("list_parallelism", dispatch_cfg.get("list_parallelism", 1)))
+        node_ids = [n["node_id"] if isinstance(n, dict) else str(n) for n in nodes]
+        fallback_used = False
+    else:
+        details_parallelism = int(
+            run_cfg.get(
+                "details_parallelism",
+                dispatch_cfg.get("local_fallback", dispatch_cfg.get("details_parallelism", 1)),
+            )
+        )
+        list_parallelism = int(run_cfg.get("list_parallelism", 1))
+        node_ids = [run_cfg.get("local_node_id", "local-direct")]
+        fallback_used = True
+
+    timeout_retries = int(
+        run_cfg.get(
+            "detail_timeout_retries",
+            dispatch_cfg.get("detail_timeout_retries", site_cfg.get("retry_timeout", 1)),
+        )
+    )
+    invalid_retries = int(
+        run_cfg.get(
+            "retry_invalid_response",
+            target.get("retry_invalid_response", dispatch_cfg.get("retry_invalid_response", 0)),
+        )
+    )
+    timeout_sec = float(run_cfg.get("timeout_sec", 10.0))
+    headers = dict(run_cfg.get("headers", {}))
+    # Inject credentials from env only at runtime (never stored in package)
+    if run_cfg.get("auth_header_value"):
+        headers["Authorization"] = run_cfg["auth_header_value"]
+
+    actual_dispatch = {
+        "list_mode": site_cfg.get("pagination", {}).get("mode", "cursor"),
+        "list_parallelism": 1 if site_cfg.get("pagination", {}).get("mode", "cursor") == "cursor" else list_parallelism,
+        "details_parallelism": max(1, details_parallelism),
+        "nodes": node_ids,
+        "fallback_to_local": fallback_used,
+        "detail_timeout_retries": timeout_retries,
+        "retry_invalid_response": invalid_retries,
+    }
+
+    # Optional reset signal for mock test station
+    if run_cfg.get("reset_mock_server") and run_cfg.get("base_url_override"):
+        try:
+            reset_url = run_cfg["base_url_override"].rstrip("/") + "/__reset"
+            req = urllib.request.Request(reset_url, data=b"{}", method="POST")
+            urllib.request.urlopen(req, timeout=5.0).read()
+        except Exception:
+            pass
+
+    stats_lock = threading.Lock()
+    stats = {
+        "site_requests": 0,
+        "recovered_timeouts": 0,
+        "invalid_responses": 0,
+        "declared_total": None,
+        "completed_pages": 0,
+    }
+    node_rr = {"i": 0}
+
+    def pick_node() -> str:
+        with stats_lock:
+            nid = node_ids[node_rr["i"] % len(node_ids)]
+            node_rr["i"] += 1
+            return nid
+
+    def execute_single_task(task: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+        """Run one logical task with configured retries. Returns (ok, parsed_result)."""
+        t_id = task["task_id"]
+        t_type = task["task_type"]
+        url = _build_task_url(task, site_cfg, run_cfg)
+        max_timeout_tries = timeout_retries + 1
+        max_invalid_tries = invalid_retries + 1
+        timeout_seen = 0
+        invalid_seen = 0
+        attempt_no = 0
+        last_err_cat = None
+        last_err_msg = None
+
+        while True:
+            attempt_no += 1
+            attempt_id = f"{t_id}:attempt{attempt_no}"
+            node_id = pick_node()
+            started_at = utc_now_iso()
+            t0 = time.monotonic()
+            http_status = None
+            raw_rel_path = None
+            status = "error"
+            err_cat = None
+            err_msg = None
+            parsed_out = None
+
+            with stats_lock:
+                stats["site_requests"] += 1
+
+            try:
+                http_status, content_type, body = _http_fetch(url, headers=headers, timeout_sec=timeout_sec)
+                ext = "html" if ("html" in content_type.lower() or body.lstrip().startswith("<!doctype") or body.lstrip().startswith("<html")) else "json"
+                raw_filename = f"{t_id}_a{attempt_no}.{ext}"
+                (raw_dir / raw_filename).write_text(body, encoding="utf-8")
+                raw_rel_path = f"raw/{raw_filename}"
+
+                if t_type == "list":
+                    parsed_out = parse_list_response(task, body, site_cfg, http_status)
+                else:
+                    parsed_out = parse_detail_response(body, http_status)
+                status = "ok"
+            except TimeoutError as exc:
+                status = "timeout"
+                err_cat = "timeout"
+                err_msg = str(exc) or "timeout"
+                timeout_seen += 1
+            except CollectorError as exc:
+                status = "invalid_response" if exc.category == "parse_error" else "error"
+                err_cat = exc.category
+                err_msg = exc.message
+                if exc.category == "parse_error":
+                    invalid_seen += 1
+                    with stats_lock:
+                        stats["invalid_responses"] += 1
+            except Exception as exc:
+                status = "error"
+                err_cat = "executor_error"
+                err_msg = str(exc)
+
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            finished_at = utc_now_iso()
+            attempt_rec = {
+                "attempt_id": attempt_id,
+                "task_id": t_id,
+                "attempt_no": attempt_no,
+                "node_id": node_id,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "duration_ms": duration_ms,
+                "http_status": http_status,
+                "status": status,
+                "error_category": err_cat,
+                "error_message": err_msg,
+                "raw_file": raw_rel_path,
+                "redacted_request": {
+                    "url": redact_url(url),
+                    "headers": redact_dict(headers),
+                },
+            }
+            with ledger._lock:
+                ledger.attempts.append(attempt_rec)
+                task["attempt_count"] = attempt_no
+
+            if status == "ok":
+                with ledger._lock:
+                    task["status"] = "completed"
+                    task["selected_attempt_id"] = attempt_id
+                    task["error_category"] = None
+                    task["error_message"] = None
+                if timeout_seen > 0:
+                    with stats_lock:
+                        stats["recovered_timeouts"] += 1
+                if t_type == "detail":
+                    job_id = str(task["input"]["id"])
+                    with ledger._lock:
+                        ledger.records.append(
+                            {
+                                "record_id": f"{target['source_id']}:{job_id}",
+                                "source_id": target["source_id"],
+                                "business_id": job_id,
+                                "kind": "detail",
+                                "task_id": t_id,
+                                "attempt_id": attempt_id,
+                                "location": attempt_id,
+                                "collected_at": finished_at,
+                                "payload": parsed_out,
+                            }
+                        )
+                return True, parsed_out
+
+            last_err_cat = err_cat
+            last_err_msg = err_msg
+            if status == "timeout" and timeout_seen < max_timeout_tries:
+                continue
+            if status == "invalid_response" and invalid_seen < max_invalid_tries:
+                continue
+            break
+
+        with ledger._lock:
+            task["status"] = "failed"
+            task["error_category"] = last_err_cat
+            task["error_message"] = last_err_msg
+        return False, None
+
+    # Register seed tasks
+    initial_tasks = seed_tasks(site_cfg, target)
+    registered_seeds = []
+    for st in initial_tasks:
+        t, _ = ledger.register_task(
+            task_id=st["task_id"],
+            task_type=st["task_type"],
+            task_input=st["input"],
+            page_index=st.get("page_index"),
+        )
+        registered_seeds.append(t)
+
+    visited_cursors: set[str] = set()
+    execution_error: dict[str, Any] | None = None
+    detail_queue: list[dict[str, Any]] = []
+
+    pagination_mode = site_cfg.get("pagination", {}).get("mode", "cursor")
+    if pagination_mode == "page" and actual_dispatch["list_parallelism"] > 1:
+        # Independent pages executed concurrently
+        def run_list_page(t: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
+            ok, parsed = execute_single_task(t)
+            return t, ok, parsed
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=actual_dispatch["list_parallelism"]) as pool:
+            futs = [pool.submit(run_list_page, t) for t in registered_seeds]
+            for fut in concurrent.futures.as_completed(futs):
+                t, ok, parsed = fut.result()
+                if not ok or parsed is None:
+                    execution_error = {
+                        "category": t["error_category"] or "request_error",
+                        "message": t["error_message"] or f"List task {t['task_id']} failed",
+                    }
+                    continue
+                with stats_lock:
+                    stats["completed_pages"] += 1
+                    if parsed.get("declared_total") is not None:
+                        stats["declared_total"] = parsed["declared_total"]
+                exp = ledger.expand_list_result(
+                    t, t["selected_attempt_id"], parsed, site_cfg, target, visited_cursors
+                )
+                detail_queue.extend(exp["new_detail_tasks"])
+    else:
+        # Serial cursor chain (or serial page list)
+        queue = list(registered_seeds)
+        while queue:
+            cur_task = queue.pop(0)
+            ok, parsed = execute_single_task(cur_task)
+            if not ok or parsed is None:
+                execution_error = {
+                    "category": cur_task["error_category"] or "request_error",
+                    "message": cur_task["error_message"] or f"List task {cur_task['task_id']} failed",
+                }
+                break
+            stats["completed_pages"] += 1
+            if parsed.get("declared_total") is not None:
+                stats["declared_total"] = parsed["declared_total"]
+            exp = ledger.expand_list_result(
+                cur_task, cur_task["selected_attempt_id"], parsed, site_cfg, target, visited_cursors
+            )
+            detail_queue.extend(exp["new_detail_tasks"])
+            if exp["pagination_error"]:
+                execution_error = exp["pagination_error"]
+                break
+            if exp["next_task"] is not None:
+                queue.append(exp["next_task"])
+
+    # Execute detail tasks (only unique logical detail tasks)
+    if detail_queue:
+        workers = actual_dispatch["details_parallelism"]
+        if workers <= 1:
+            for d_task in detail_queue:
+                ok, _ = execute_single_task(d_task)
+                if not ok and execution_error is None:
+                    execution_error = {
+                        "category": d_task["error_category"] or "request_error",
+                        "message": d_task["error_message"] or f"Detail task {d_task['task_id']} failed",
+                    }
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(execute_single_task, d_task): d_task for d_task in detail_queue}
+                for fut in concurrent.futures.as_completed(futs):
+                    d_task = futs[fut]
+                    ok, _ = fut.result()
+                    if not ok and execution_error is None:
+                        execution_error = {
+                            "category": d_task["error_category"] or "request_error",
+                            "message": d_task["error_message"] or f"Detail task {d_task['task_id']} failed",
+                        }
+
+    ordered_tasks = [ledger.tasks[tid] for tid in ledger.task_order]
+    write_jsonl(batch_dir / "tasks.jsonl", ordered_tasks)
+    write_jsonl(batch_dir / "attempts.jsonl", ledger.attempts)
+    write_jsonl(batch_dir / "records.jsonl", ledger.records)
+
+    all_tasks_ok = all(t["status"] == "completed" for t in ordered_tasks) and execution_error is None
+    return {
+        "completed": all_tasks_ok,
+        "execution_error": execution_error,
+        "declared_total": stats["declared_total"],
+        "completed_pages": stats["completed_pages"],
+        "site_requests": stats["site_requests"],
+        "recovered_timeouts": stats["recovered_timeouts"],
+        "invalid_responses": stats["invalid_responses"],
+        "edges": ledger.edges,
+        "actual_dispatch": actual_dispatch,
+    }

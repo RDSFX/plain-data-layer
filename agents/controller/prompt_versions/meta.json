@@ -1,0 +1,14 @@
+{
+  "role": "controller",
+  "active_version": "v1",
+  "versions": [
+    {
+      "version": "v1",
+      "file": "v1.md",
+      "sha256": "5f05aadf87b1babe8b36f177773ed1076678aa439aa4bf665055a27c671640ac",
+      "updated_by": "designer",
+      "updated_at": "2026-12-30T09:30:18.932Z",
+      "note": "Initial v0.5 design handoff prompt"
+    }
+  ]
+}

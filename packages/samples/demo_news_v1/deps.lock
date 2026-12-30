@@ -1,0 +1,2 @@
+# Pure Python standard library runtime (>=3.10). No external packages required for L0/L1 HTTP flows.
+python>=3.10
