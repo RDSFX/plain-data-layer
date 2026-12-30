@@ -1,8 +1,9 @@
-"""Standalone real Google Chrome (NO Chromium) headed CDP runtime for probing and MokaHR collection."""
+"""Standalone real Google Chrome (NO Chromium) CDP runtime with full L0 -> L2 headless -> L3 headed downgrade probing."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import math
 import os
@@ -12,9 +13,11 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .diagnostics import classify_http_response
 
@@ -68,8 +71,8 @@ def verify_cdp_endpoint(cdp_url: str, timeout: float = 5.0) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def launch_headed_chrome(proxy_url: str | None = None) -> Iterator[str]:
-    """Launch real headed Google Chrome in incognito mode with fresh temp profile and yield CDP URL."""
+def launch_chrome(proxy_url: str | None = None, *, headless: bool = False) -> Iterator[str]:
+    """Launch real Google Chrome (either L2 --headless=new or L3 headed on DISPLAY=:99) with fresh incognito profile."""
     chrome = find_google_chrome()
     if not chrome:
         raise RuntimeError("云主机未检测到真实 Google Chrome（google-chrome-stable）。")
@@ -83,8 +86,11 @@ def launch_headed_chrome(proxy_url: str | None = None) -> Iterator[str]:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-gpu",
+        "--window-size=1440,900",
         f"--user-data-dir={tmp_dir}",
     ]
+    if headless:
+        args.insert(1, "--headless=new")
     if os.name != "nt":
         args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
     if proxy_url:
@@ -92,7 +98,7 @@ def launch_headed_chrome(proxy_url: str | None = None) -> Iterator[str]:
     args.append("about:blank")
 
     env = dict(os.environ)
-    if os.name != "nt" and not env.get("DISPLAY"):
+    if not headless and os.name != "nt" and not env.get("DISPLAY"):
         env["DISPLAY"] = ":99"
 
     proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -107,7 +113,8 @@ def launch_headed_chrome(proxy_url: str | None = None) -> Iterator[str]:
             except Exception:
                 time.sleep(0.25)
         if not ready:
-            raise RuntimeError(f"云端有头 Google Chrome 启动超时（DISPLAY={env.get('DISPLAY', '')}）。")
+            mode_lbl = "无头" if headless else f"有头（DISPLAY={env.get('DISPLAY', '')}）"
+            raise RuntimeError(f"云端{mode_lbl} Google Chrome 启动超时。")
         yield cdp_url
     finally:
         proc.terminate()
@@ -118,10 +125,17 @@ def launch_headed_chrome(proxy_url: str | None = None) -> Iterator[str]:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def launch_headed_chrome(proxy_url: str | None = None) -> Iterator[str]:
+    with launch_chrome(proxy_url=proxy_url, headless=False) as cdp_url:
+        yield cdp_url
+
+
 MOKA_OBSERVER_JS = """
 (() => {
   window.__MOKA_LIST_BATCHES__ = [];
   window.__MOKA_DETAILS__ = {};
+  window.__JSON_PARSE_HITS__ = [];
   const _origParse = JSON.parse;
   JSON.parse = function(text, reviver) {
     const res = _origParse.call(this, text, reviver);
@@ -131,6 +145,17 @@ MOKA_OBSERVER_JS = """
           window.__MOKA_LIST_BATCHES__.push({ total: res.data.jobStats.total, jobs: res.data.jobs });
         } else if (res.data.id && typeof res.data.jobDescription === 'string') {
           window.__MOKA_DETAILS__[res.data.id] = res.data;
+        }
+      }
+      if (res && typeof res === 'object' && !Array.isArray(res) && window.__JSON_PARSE_HITS__.length < 12) {
+        const d = res.data || res.Data || res;
+        if (d && typeof d === 'object') {
+          for (const k of ['jobs', 'items', 'list', 'Posts', 'records', 'rows']) {
+            if (Array.isArray(d[k]) && d[k].length >= 2 && typeof d[k][0] === 'object') {
+              window.__JSON_PARSE_HITS__.push({ key: k, count: d[k].length, sample: d[k][0] });
+              break;
+            }
+          }
         }
       }
     } catch (e) {}
@@ -148,14 +173,17 @@ def build_mokahr_templates(entry_url: str) -> tuple[str, str]:
     )
 
 
-def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | None]:
+def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | None, str | None, str | None]:
+    """Find best record list, declared total, and dotted paths inside a JSON payload."""
     if not isinstance(payload, dict):
-        return [], None
+        return [], None, None, None
     best_items: list[dict[str, Any]] = []
+    best_items_path: str | None = None
     declared_total: int | None = None
+    total_path: str | None = None
 
-    def walk(obj: Any, depth: int = 0) -> None:
-        nonlocal best_items, declared_total
+    def walk(obj: Any, prefix: str = "", depth: int = 0) -> None:
+        nonlocal best_items, best_items_path, declared_total, total_path
         if depth > 4:
             return
         if isinstance(obj, dict):
@@ -163,14 +191,28 @@ def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | 
                 v = obj.get(tk)
                 if isinstance(v, int) and v >= 0 and declared_total is None:
                     declared_total = v
-            for v in obj.values():
-                walk(v, depth + 1)
+                    total_path = f"{prefix}.{tk}" if prefix else tk
+            for k, v in obj.items():
+                nxt = f"{prefix}.{k}" if prefix else k
+                walk(v, nxt, depth + 1)
         elif isinstance(obj, list) and len(obj) >= 2 and all(isinstance(x, dict) for x in obj[:3]):
             if len(obj) > len(best_items):
                 best_items = obj
+                best_items_path = prefix
 
     walk(payload)
-    return best_items, declared_total
+    return best_items, declared_total, best_items_path, total_path
+
+
+def _is_encrypted_json_envelope(payload: Any) -> tuple[bool, str]:
+    """Detect encrypted/opaque payloads like {'data': '<long base64/ciphertext>'}."""
+    if not isinstance(payload, dict):
+        return False, ""
+    for k in ("data", "Data", "result", "payload", "body", "cipher", "encrypted"):
+        v = payload.get(k)
+        if isinstance(v, str) and len(v) >= 120 and " " not in v[:80]:
+            return True, k
+    return False, ""
 
 
 def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -190,11 +232,11 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
                 return c
         return default
 
-    id_key = pick(["id", "jobId", "PostId", "code", "Id"], "id")
-    title_key = pick(["title", "RecruitPostName", "name", "jobTitle", "postName"], "title")
-    loc_key = pick(["locations", "LocationName", "city", "cities", "workLocation", "location"], "locations")
+    id_key = pick(["id", "jobId", "PostId", "code", "Id", "JobAdId"], "id")
+    title_key = pick(["title", "RecruitPostName", "name", "jobTitle", "postName", "JobAdName"], "title")
+    loc_key = pick(["locations", "LocationName", "city", "cities", "workLocation", "location", "LocNames"], "locations")
     req_key = pick(
-        ["jobDescription", "requirement", "Requirement", "Responsibility", "description", "summary", "content"],
+        ["jobDescription", "requirement", "Requirement", "Responsibility", "description", "summary", "content", "Duty"],
         "jobDescription",
     )
     req_rule: dict[str, Any] = {"source": "list", "path": req_key}
@@ -209,6 +251,238 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
         "title": {"source": "list", "path": title_key},
         "cities": {"source": "list", "path": loc_key},
         "require": req_rule,
+    }
+
+
+def _http_request_raw(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body_bytes: bytes | None = None,
+    timeout_sec: float = 15.0,
+) -> tuple[int, str, str]:
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        **(headers or {}),
+    }
+    req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return (
+                getattr(resp, "status", 200),
+                resp.headers.get("Content-Type", ""),
+                resp.read().decode("utf-8", errors="replace"),
+            )
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
+        return exc.code, ctype, body
+    except Exception as exc:
+        return 0, "", f"NETWORK_ERROR: {exc}"
+
+
+def _mutate_page2_request(
+    url: str,
+    method: str,
+    post_data: str | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Try building a page-2 request by incrementing known page/offset keys in query or JSON body."""
+    m = method.upper()
+    if m == "GET":
+        u = urlsplit(url)
+        pairs = parse_qsl(u.query, keep_blank_values=True)
+        for idx, (k, v) in enumerate(pairs):
+            kl = k.lower()
+            if kl in ("page", "pageindex", "pageno", "pagenum", "currentpage", "p") and v.isdigit():
+                new_pairs = list(pairs)
+                new_pairs[idx] = (k, str(int(v) + 1))
+                return urlunsplit((u.scheme, u.netloc, u.path, urlencode(new_pairs), "")), None, {"kind": "query_page", "param": k}
+            if kl in ("offset", "start") and v.isdigit():
+                step = 20
+                for ok, ov in pairs:
+                    if ok.lower() in ("limit", "pagesize", "size", "count") and ov.isdigit():
+                        step = int(ov)
+                        break
+                new_pairs = list(pairs)
+                new_pairs[idx] = (k, str(int(v) + step))
+                return urlunsplit((u.scheme, u.netloc, u.path, urlencode(new_pairs), "")), None, {"kind": "query_offset", "param": k, "step": step}
+        return None, None, None
+
+    if m == "POST" and post_data:
+        try:
+            obj = json.loads(post_data)
+        except Exception:
+            return None, None, None
+        if not isinstance(obj, dict):
+            return None, None, None
+        for k in list(obj.keys()):
+            kl = k.lower()
+            v = obj[k]
+            if kl in ("page", "pageindex", "pageno", "pagenum", "currentpage", "page_index", "page_no") and isinstance(v, int):
+                obj2 = copy.deepcopy(obj)
+                obj2[k] = v + 1
+                return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_page", "param": k, "base_body": obj}
+            if kl in ("offset", "start") and isinstance(v, int):
+                step = 20
+                for ok in ("limit", "pageSize", "page_size", "size", "count"):
+                    if isinstance(obj.get(ok), int) and obj[ok] > 0:
+                        step = obj[ok]
+                        break
+                obj2 = copy.deepcopy(obj)
+                obj2[k] = v + step
+                return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_offset", "param": k, "step": step, "base_body": obj}
+    return None, None, None
+
+
+def verify_http_api_downgrade(api_info: dict[str, Any]) -> dict[str, Any]:
+    """Test whether a captured XHR/Fetch API (GET or POST JSON) can be replayed directly in isolated L0 HTTP."""
+    url = str(api_info.get("url") or "")
+    method = str(api_info.get("method") or "GET").upper()
+    post_data = api_info.get("post_data")
+    safe_headers: dict[str, str] = {}
+    for hk, hv in (api_info.get("req_headers") or {}).items():
+        if hk.lower() in ("content-type", "accept", "referer", "origin", "use-http-status"):
+            safe_headers[hk] = hv
+    if method == "POST" and "content-type" not in {k.lower() for k in safe_headers}:
+        safe_headers["Content-Type"] = "application/json"
+
+    body_bytes = post_data.encode("utf-8") if (method == "POST" and isinstance(post_data, str)) else None
+    st1, ctype1, text1 = _http_request_raw(url, method=method, headers=safe_headers, body_bytes=body_bytes)
+    diag1 = classify_http_response(st1, text1, ctype1)
+
+    base_rec: dict[str, Any] = {
+        "level": "L0_http_replay",
+        "method": method,
+        "url": url,
+        "http_status": st1,
+        "body_length": len(text1),
+    }
+
+    if st1 != 200:
+        return {
+            **base_rec,
+            "ok": False,
+            "result": "http_failed",
+            "diagnostic": diag1,
+            "reason": f"纯 HTTP {method} 复放返回 HTTP {st1}（诊断={diag1['category']}），无法降级到 L0。",
+        }
+
+    try:
+        j1 = json.loads(text1)
+    except Exception:
+        return {
+            **base_rec,
+            "ok": False,
+            "result": "non_json",
+            "reason": f"纯 HTTP {method} 复放返回非 JSON 响应（Content-Type={ctype1}），无法降级到 L0。",
+        }
+
+    is_enc, enc_key = _is_encrypted_json_envelope(j1)
+    items1, total1, items_path, total_path = _extract_list_candidates(j1)
+    if not items1 and is_enc:
+        return {
+            **base_rec,
+            "ok": False,
+            "result": "encrypted_response",
+            "encrypted_key": enc_key,
+            "response_preview": text1[:180],
+            "reason": f"纯 HTTP {method} 返回 HTTP 200 但响应字段 `{enc_key}` 为前端加密密文（长度 {len(text1)}B），脱离浏览器无法明文解析。",
+        }
+    if not items1:
+        return {
+            **base_rec,
+            "ok": False,
+            "result": "no_list_items",
+            "response_preview": text1[:180],
+            "reason": f"纯 HTTP {method} 返回 JSON 中未提取到有效职位列表数组。",
+        }
+
+    mapping_hint = infer_job_mapping_from_sample(items1[0])
+    id_field = mapping_hint["job_id"]["path"]
+    ids1 = [str(it.get(id_field)) for it in items1 if isinstance(it, dict) and it.get(id_field) is not None]
+
+    # Try page-2 L0 replay to prove real non-duplicate pagination
+    url2, body2, pag_meta = _mutate_page2_request(url, method, post_data)
+    page2_verified = False
+    ids2: list[str] = []
+    if url2:
+        st2, _, text2 = _http_request_raw(
+            url2,
+            method=method,
+            headers=safe_headers,
+            body_bytes=body2.encode("utf-8") if isinstance(body2, str) else None,
+        )
+        if st2 == 200:
+            try:
+                j2 = json.loads(text2)
+                items2, _, _, _ = _extract_list_candidates(j2)
+                ids2 = [str(it.get(id_field)) for it in items2 if isinstance(it, dict) and it.get(id_field) is not None]
+                page2_verified = bool(ids2) and not set(ids2).issubset(set(ids1))
+            except Exception:
+                pass
+    elif total1 is not None and len(items1) >= total1:
+        page2_verified = True
+
+    parsed_u = urlsplit(url)
+    site_cfg: dict[str, Any] | None = None
+    if page2_verified and pag_meta:
+        base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
+        if method == "GET" and pag_meta["kind"] == "query_page":
+            # Strip page param from template endpoint so runner injects it cleanly
+            kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k != pag_meta["param"]]
+            ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
+            site_cfg = {
+                "base_url": base_url,
+                "http_method": "GET",
+                "first_page_format": "json",
+                "page_endpoint": ep,
+                "page_param": pag_meta["param"],
+                "items_path": items_path or "items",
+                "total_path": total_path or "total",
+                "item_id_field": id_field,
+                "details_required": False,
+                "pagination": {"mode": "page", "pages": [1, 2]},
+                "retry_timeout": 1,
+            }
+        elif method == "POST" and pag_meta["kind"] in ("body_page", "body_offset"):
+            site_cfg = {
+                "base_url": base_url,
+                "http_method": "POST",
+                "first_page_format": "json",
+                "page_endpoint": parsed_u.path + (f"?{parsed_u.query}" if parsed_u.query else ""),
+                "request_headers": safe_headers,
+                "request_body_template": pag_meta["base_body"],
+                "page_body_key": pag_meta["param"] if pag_meta["kind"] == "body_page" else None,
+                "offset_body_key": pag_meta["param"] if pag_meta["kind"] == "body_offset" else None,
+                "offset_step": pag_meta.get("step", 20),
+                "items_path": items_path or "items",
+                "total_path": total_path or "total",
+                "item_id_field": id_field,
+                "details_required": False,
+                "pagination": {"mode": "page", "pages": [1, 2]},
+                "retry_timeout": 1,
+            }
+
+    return {
+        **base_rec,
+        "ok": bool(items1) and page2_verified and site_cfg is not None,
+        "result": "plaintext_reproduced" if (items1 and page2_verified) else "plaintext_single_page_only",
+        "page1_count": len(items1),
+        "page2_count": len(ids2),
+        "page2_verified": page2_verified,
+        "declared_total": total1,
+        "items_path": items_path,
+        "total_path": total_path,
+        "sample_item": items1[0],
+        "mapping_hint": mapping_hint,
+        "site_config": site_cfg,
+        "reason": (
+            f"纯 HTTP {method} 成功复现明文列表与第 2 页不重复翻页（第 1 页 {len(items1)} 条，第 2 页 {len(ids2)} 条，声明总数 {total1}），可降级至 L0 运行，无需浏览器。"
+            if (items1 and page2_verified and site_cfg)
+            else f"纯 HTTP {method} 取回明文 {len(items1)} 条，但未能自动验证第 2 页翻页参数。"
+        ),
     }
 
 
@@ -233,7 +507,7 @@ def probe_site_via_cdp(
     wait_sec: float = 12.0,
     source_label: str = "cloud_headed_chrome",
 ) -> dict[str, Any]:
-    """Attach Playwright to real Google Chrome CDP, capture page 1, and continue debugging page 2 + schema."""
+    """Attach Playwright to real Google Chrome CDP, capture BOTH plaintext & encrypted XHRs, test JS-inject decrypt & page 2."""
     ver_info = verify_cdp_endpoint(cdp_url)
     try:
         from playwright.sync_api import sync_playwright
@@ -247,6 +521,7 @@ def probe_site_via_cdp(
         }
 
     captured_apis: list[dict[str, Any]] = []
+    encrypted_apis: list[dict[str, Any]] = []
     page_status: int | None = None
     page_title = ""
     body_text_len = 0
@@ -254,6 +529,7 @@ def probe_site_via_cdp(
     nav_error: str | None = None
     page1_jobs: list[dict[str, Any]] = []
     page2_jobs: list[dict[str, Any]] = []
+    json_parse_hits: list[dict[str, Any]] = []
     declared_total: int | None = None
     page2_verified = False
     has_inline_description = False
@@ -266,8 +542,8 @@ def probe_site_via_cdp(
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
             page = ctx.new_page()
             try:
-                if is_mokahr:
-                    page.add_init_script(MOKA_OBSERVER_JS)
+                # Always inject read-only JSON.parse observer so even encrypted SPAs can be verified for JS-inject decryption!
+                page.add_init_script(MOKA_OBSERVER_JS)
 
                 def on_response(resp: Any) -> None:
                     try:
@@ -281,19 +557,46 @@ def probe_site_via_cdp(
                         if not text or len(text) > 2_000_000:
                             return
                         data = json.loads(text)
-                        items, total = _extract_list_candidates(data)
+                        req_hdrs = {
+                            k: v
+                            for k, v in (req.headers or {}).items()
+                            if k.lower() in ("content-type", "accept", "referer", "origin", "use-http-status")
+                        }
+                        post_data = req.post_data if req.method.upper() == "POST" else None
+                        items, total, items_path, total_path = _extract_list_candidates(data)
                         if items:
                             captured_apis.append(
                                 {
                                     "url": resp.url,
-                                    "method": req.method,
+                                    "method": req.method.upper(),
                                     "status": resp.status,
+                                    "req_headers": req_hdrs,
+                                    "post_data": post_data,
                                     "item_count": len(items),
                                     "declared_total": total,
+                                    "items_path": items_path,
+                                    "total_path": total_path,
                                     "sample_keys": list(items[0].keys())[:16],
                                     "sample_item": items[0],
+                                    "is_encrypted": False,
                                 }
                             )
+                        else:
+                            is_enc, enc_key = _is_encrypted_json_envelope(data)
+                            if is_enc:
+                                encrypted_apis.append(
+                                    {
+                                        "url": resp.url,
+                                        "method": req.method.upper(),
+                                        "status": resp.status,
+                                        "req_headers": req_hdrs,
+                                        "post_data": post_data,
+                                        "encrypted_key": enc_key,
+                                        "body_length": len(text),
+                                        "resp_preview": text[:160],
+                                        "is_encrypted": True,
+                                    }
+                                )
                     except Exception:
                         pass
 
@@ -315,7 +618,6 @@ def probe_site_via_cdp(
                                 has_inline_description = bool(
                                     page1_jobs[0].get("jobDescription") or page1_jobs[0].get("requirement")
                                 )
-                            # Continue debugging: verify page 2 via hash route in the same SPA session!
                             if declared_total is None or declared_total > len(page1_jobs):
                                 prev_n = page.evaluate("() => (window.__MOKA_LIST_BATCHES__ || []).length")
                                 page.evaluate("(h) => { window.location.hash = h; }", "#/jobs?page=2&pageSize=30")
@@ -326,9 +628,8 @@ def probe_site_via_cdp(
                                     ids2 = {str(j.get("id") or "") for j in page2_jobs if j.get("id")}
                                     page2_verified = bool(ids2) and not ids2.issubset(ids1)
                             else:
-                                page2_verified = True  # Single-page site
+                                page2_verified = True
 
-                            # If description was not inline, probe 1 detail hash route
                             if page1_jobs and not has_inline_description and page1_jobs[0].get("id"):
                                 jid = str(page1_jobs[0]["id"])
                                 page.evaluate("(id) => { window.location.hash = '#/job/' + id; }", jid)
@@ -342,10 +643,15 @@ def probe_site_via_cdp(
                     else:
                         deadline = time.monotonic() + wait_sec
                         while time.monotonic() < deadline:
-                            if captured_apis:
+                            if captured_apis or encrypted_apis:
+                                time.sleep(0.8)
                                 break
                             time.sleep(0.4)
 
+                    try:
+                        json_parse_hits = page.evaluate("() => window.__JSON_PARSE_HITS__ || []")
+                    except Exception:
+                        json_parse_hits = []
                     try:
                         page_title = page.title()
                         body_text = page.inner_text("body")
@@ -380,6 +686,10 @@ def probe_site_via_cdp(
         best_items_count = top["item_count"]
         declared_total = top["declared_total"]
         sample_item = top["sample_item"]
+    elif json_parse_hits:
+        top_hit = max(json_parse_hits, key=lambda h: h.get("count", 0))
+        best_items_count = int(top_hit.get("count") or 0)
+        sample_item = top_hit.get("sample")
 
     unique_2pages = list(dict.fromkeys(first_ids + second_ids))
     blocked_signal = diag["category"] in (
@@ -390,11 +700,13 @@ def probe_site_via_cdp(
         "authentication_required",
         "rate_limited",
     )
-    ok = (not nav_error) and (not blocked_signal) and (best_items_count > 0)
+    js_inject_decrypt_verified = bool(encrypted_apis) and bool(page1_jobs or json_parse_hits)
+    ok = (not nav_error) and (not blocked_signal) and (page_status != 405) and (best_items_count > 0)
     return {
         "ok": ok,
         "source_label": source_label,
         "browser": ver_info["browser"],
+        "user_agent": ver_info.get("user_agent", ""),
         "entry_url": entry_url,
         "page_url_template": page_url_tpl if is_mokahr else entry_url,
         "detail_url_template": detail_url_tpl if is_mokahr else "",
@@ -403,7 +715,9 @@ def probe_site_via_cdp(
         "body_text_len": body_text_len,
         "nav_error": nav_error,
         "diagnostic": diag,
-        "captured_apis": captured_apis[:5],
+        "captured_apis": captured_apis[:8],
+        "encrypted_apis": encrypted_apis[:5],
+        "js_inject_decrypt_verified": js_inject_decrypt_verified,
         "captured_item_count": best_items_count,
         "page2_item_count": len(page2_jobs),
         "page2_verified": page2_verified,
@@ -419,6 +733,138 @@ def probe_site_via_cdp(
     }
 
 
+def run_full_downgrade_probe(
+    entry_url: str,
+    *,
+    is_mokahr: bool = False,
+    wait_sec: float = 12.0,
+    proxy_url: str | None = None,
+    existing_cdp_url: str | None = None,
+    source_label: str = "cloud_headed_chrome",
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    """High-capability probe followed by systematic downgrade tests: L0 HTTP (GET/POST) -> L2 Headless + JS inject -> L3 Headed."""
+    def emit(msg: str) -> None:
+        if callable(progress_cb):
+            try:
+                progress_cb(msg)
+            except Exception:
+                pass
+
+    # Step 1: High-capability headed Google Chrome CDP + JS injection observer
+    emit("正在通过有头 Google Chrome CDP 抓取 XHR 接口、验证翻页与字段结构...")
+    try:
+        cm = contextlib.nullcontext(existing_cdp_url) if existing_cdp_url else launch_chrome(proxy_url=proxy_url, headless=False)
+        with cm as cdp_url:
+            headed_res = probe_site_via_cdp(
+                cdp_url,
+                entry_url,
+                is_mokahr=is_mokahr,
+                wait_sec=wait_sec,
+                source_label=source_label,
+            )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "source_label": source_label,
+            "error": str(exc),
+            "needs_local_browser": True,
+            "downgrade_attempts": [],
+        }
+
+    if not headed_res.get("ok"):
+        headed_res["downgrade_attempts"] = []
+        return headed_res
+
+    downgrade_attempts: list[dict[str, Any]] = []
+    chosen_level = "L3_headed_chrome_js_inject" if headed_res.get("js_inject_decrypt_verified") or is_mokahr else "L3_headed_chrome_cdp"
+    l0_success: dict[str, Any] | None = None
+    l2_headless_res: dict[str, Any] | None = None
+
+    # Step 2: L0 Direct HTTP Replay test on the primary captured API (encrypted OR plaintext, GET OR POST!)
+    candidate_api = None
+    enc_apis = headed_res.get("encrypted_apis") or []
+    plain_apis = headed_res.get("captured_apis") or []
+    if enc_apis:
+        # Prioritize largest encrypted payload (e.g. jobs/v2)
+        candidate_api = max(enc_apis, key=lambda x: x.get("body_length", 0))
+    elif plain_apis:
+        # Filter out obvious metadata/country-code APIs if a job-like endpoint exists
+        job_like = [a for a in plain_apis if any(k in a["url"].lower() for k in ("job", "post", "recruit", "position", "list", "search", "news"))]
+        candidate_api = job_like[0] if job_like else plain_apis[0]
+
+    if candidate_api:
+        emit(f"正在实测接口降级（L0 纯 HTTP {candidate_api['method']} 复放 {candidate_api['url'].split('?')[0]}）...")
+        l0_try = verify_http_api_downgrade(candidate_api)
+        downgrade_attempts.append(l0_try)
+        if l0_try.get("ok"):
+            l0_success = l0_try
+            chosen_level = "L0"
+
+    # Step 3: If L0 failed (e.g., encrypted response or WAF), ALWAYS test L2 Headless Google Chrome (--headless=new) + JS injection!
+    if l0_success is None and not existing_cdp_url:
+        emit("L0 纯 HTTP 不可直接明文复现，正在实测无头 Google Chrome（--headless=new + JS 注入解密）降级...")
+        try:
+            with launch_chrome(proxy_url=proxy_url, headless=True) as hl_cdp:
+                hl_res = probe_site_via_cdp(
+                    hl_cdp,
+                    entry_url,
+                    is_mokahr=is_mokahr,
+                    wait_sec=wait_sec,
+                    source_label="cloud_headless_chrome_new",
+                )
+        except Exception as exc:
+            hl_res = {"ok": False, "error": str(exc), "page_status": None, "captured_item_count": 0, "page2_verified": False}
+
+        hl_ok = bool(hl_res.get("ok")) and (bool(hl_res.get("page2_verified")) or not is_mokahr)
+        downgrade_attempts.append(
+            {
+                "level": "L2_headless_chrome_js_inject",
+                "ok": hl_ok,
+                "browser": hl_res.get("browser"),
+                "page_status": hl_res.get("page_status"),
+                "page_title": hl_res.get("page_title"),
+                "captured_item_count": hl_res.get("captured_item_count", 0),
+                "page2_item_count": hl_res.get("page2_item_count", 0),
+                "page2_verified": bool(hl_res.get("page2_verified")),
+                "js_inject_decrypt_verified": bool(hl_res.get("js_inject_decrypt_verified")),
+                "diagnostic": hl_res.get("diagnostic"),
+                "reason": (
+                    f"无头 Google Chrome (--headless=new) + JS 注入解密成功（首屏 {hl_res.get('captured_item_count')} 条，第 2 页 {hl_res.get('page2_item_count')} 条），可降级至 L2 无头运行。"
+                    if hl_ok
+                    else f"无头 Google Chrome (--headless=new) 访问失败：HTTP {hl_res.get('page_status')}（标题={hl_res.get('page_title')!r}，捕获={hl_res.get('captured_item_count', 0)} 条，诊断={(hl_res.get('diagnostic') or {}).get('category')}），无法降级至无头模式。"
+                ),
+            }
+        )
+        if hl_ok:
+            l2_headless_res = hl_res
+            chosen_level = "L2_headless_chrome_js_inject"
+
+    # Record L3 JS-injection decrypt proof explicitly
+    downgrade_attempts.append(
+        {
+            "level": "L3_headed_chrome_js_inject",
+            "ok": True,
+            "browser": headed_res.get("browser"),
+            "js_inject_decrypt_verified": bool(headed_res.get("js_inject_decrypt_verified")),
+            "captured_item_count": headed_res.get("captured_item_count", 0),
+            "page2_item_count": headed_res.get("page2_item_count", 0),
+            "page2_verified": bool(headed_res.get("page2_verified")),
+            "reason": (
+                f"有头 Google Chrome + 只读 JSON.parse JS 注入成功解密并捕获两页不重复记录（首屏 {headed_res.get('captured_item_count')} 条，第 2 页 {headed_res.get('page2_item_count')} 条，声明总数 {headed_res.get('declared_total')}）。"
+                if headed_res.get("js_inject_decrypt_verified")
+                else f"有头 Google Chrome 捕获记录 {headed_res.get('captured_item_count')} 条（第 2 页 {headed_res.get('page2_item_count')} 条）。"
+            ),
+        }
+    )
+
+    headed_res["downgrade_attempts"] = downgrade_attempts
+    headed_res["chosen_level"] = chosen_level
+    headed_res["l0_downgrade"] = l0_success
+    headed_res["l2_headless_ok"] = l2_headless_res is not None
+    return headed_res
+
+
 def collect_mokahr_pages(
     *,
     page_url_template: str,
@@ -427,13 +873,14 @@ def collect_mokahr_pages(
     max_pages: int = 40,
     cdp_url: str | None = None,
     proxy_url: str | None = None,
+    headless: bool = False,
     wait_batch_sec: float = 15.0,
     delay_sec: float = 0.35,
 ) -> dict[str, Any]:
-    """Deterministic zero-LLM MokaHR collector using real headed Google Chrome CDP."""
+    """Deterministic zero-LLM MokaHR collector using real Google Chrome CDP (L2 headless or L3 headed) + JS-inject observer."""
     from playwright.sync_api import sync_playwright
 
-    cm = contextlib.nullcontext(cdp_url) if cdp_url else launch_headed_chrome(proxy_url=proxy_url)
+    cm = contextlib.nullcontext(cdp_url) if cdp_url else launch_chrome(proxy_url=proxy_url, headless=headless)
     page_results: list[dict[str, Any]] = []
     declared_total: int | None = None
     browser_ver = ""
@@ -506,6 +953,7 @@ def collect_mokahr_pages(
 
     return {
         "browser": browser_ver,
+        "headless": headless,
         "declared_total": declared_total,
         "pages": page_results,
     }

@@ -8,9 +8,12 @@ from ..runner.cdp_runtime import (
     MOKA_OBSERVER_JS,
     find_free_port,
     find_google_chrome,
+    launch_chrome,
     launch_headed_chrome,
     probe_site_via_cdp,
+    run_full_downgrade_probe,
     verify_cdp_endpoint,
+    verify_http_api_downgrade,
 )
 
 __all__ = [
@@ -18,9 +21,12 @@ __all__ = [
     "build_local_incognito_instructions",
     "find_free_port",
     "find_google_chrome",
+    "launch_chrome",
     "probe_via_existing_cdp",
     "probe_with_cloud_headed_chrome",
+    "run_full_downgrade_probe",
     "verify_cdp_endpoint",
+    "verify_http_api_downgrade",
 ]
 
 

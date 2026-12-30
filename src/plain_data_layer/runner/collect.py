@@ -38,8 +38,10 @@ def _http_fetch(
     headers: dict[str, str] | None = None,
     timeout_sec: float = 10.0,
     proxy_url: str | None = None,
+    method: str = "GET",
+    body_bytes: bytes | None = None,
 ) -> tuple[int, str, str]:
-    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    req = urllib.request.Request(url, data=body_bytes, headers=headers or {}, method=method.upper())
     opener = (
         urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         if proxy_url
@@ -354,6 +356,8 @@ def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dic
             return f"{base_url}{ep}{sep}{urlencode({param: t_in['cursor']})}"
         if "page" in t_in:
             ep = site_cfg.get("page_endpoint", "/api/list")
+            if str(site_cfg.get("http_method", "GET")).upper() == "POST":
+                return f"{base_url}{ep}"
             param = site_cfg.get("page_param", "page")
             sep = "&" if "?" in ep else "?"
             return f"{base_url}{ep}{sep}{urlencode({param: t_in['page']})}"
@@ -465,10 +469,11 @@ def run_collection(
         except Exception:
             pass
 
-    # Dedicated real headed Google Chrome CDP path for MokaHR SPAs (zero LLM, full batch provenance)
+    # Dedicated real Google Chrome CDP path for MokaHR SPAs (L2 headless or L3 headed, zero LLM, full batch provenance)
     if site_cfg.get("collection_mode") == "mokahr_cdp":
         page_url_tpl = site_cfg["page_url_template"]
         page_size = int(site_cfg.get("page_size", 30))
+        headless_mode = bool(site_cfg.get("headless", False))
         scope = target.get("scope", {})
         pag = site_cfg.get("pagination", {})
         pages_list = pag.get("pages")
@@ -490,6 +495,7 @@ def run_collection(
                 max_pages=max_pages,
                 cdp_url=cdp_url,
                 proxy_url=proxy_url,
+                headless=headless_mode,
                 wait_batch_sec=float(site_cfg.get("wait_batch_sec", 15.0)),
                 delay_sec=float(site_cfg.get("delay_sec", 0.35)),
             )
@@ -627,8 +633,27 @@ def run_collection(
                 # Never proxy loopback mock test server URLs through external proxy nodes
                 if proxy_url and ("127.0.0.1" in url or "localhost" in url):
                     proxy_url = None
+                req_method = str(site_cfg.get("http_method", "GET")).upper() if t_type == "list" else "GET"
+                req_headers = {**(site_cfg.get("request_headers") or {}), **headers}
+                req_body_bytes = None
+                if req_method == "POST" and t_type == "list":
+                    body_tpl = dict(site_cfg.get("request_body_template") or {})
+                    pno = task.get("input", {}).get("page", 1)
+                    if site_cfg.get("page_body_key"):
+                        body_tpl[site_cfg["page_body_key"]] = pno
+                    elif site_cfg.get("offset_body_key"):
+                        step = int(site_cfg.get("offset_step", 20))
+                        body_tpl[site_cfg["offset_body_key"]] = (int(pno) - 1) * step
+                    req_body_bytes = json.dumps(body_tpl, ensure_ascii=False).encode("utf-8")
+                    if "content-type" not in {k.lower() for k in req_headers}:
+                        req_headers["Content-Type"] = "application/json"
                 http_status, content_type, body = _http_fetch(
-                    url, headers=headers, timeout_sec=timeout_sec, proxy_url=proxy_url
+                    url,
+                    headers=req_headers,
+                    timeout_sec=timeout_sec,
+                    proxy_url=proxy_url,
+                    method=req_method,
+                    body_bytes=req_body_bytes,
                 )
                 ext = "html" if ("html" in content_type.lower() or body.lstrip().startswith("<!doctype") or body.lstrip().startswith("<html")) else "json"
                 raw_filename = f"{t_id}_a{attempt_no}.{ext}"

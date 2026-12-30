@@ -20,10 +20,10 @@
     },
     {
       "node_id": "browser-cdp-1",
-      "name": "云端有头 Google Chrome CDP",
+      "name": "云端 Google Chrome CDP（有头/无头）",
       "mode": "cdp",
       "enabled": true,
-      "capabilities": ["http", "http_session", "headed_cdp"],
+      "capabilities": ["http", "http_session", "headless_browser", "headed_cdp"],
       "max_concurrency": 1,
       "rate_limit_rps": 2
     },

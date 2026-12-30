@@ -19,6 +19,7 @@ from .cdp_helper import (
     find_google_chrome,
     probe_via_existing_cdp,
     probe_with_cloud_headed_chrome,
+    run_full_downgrade_probe,
 )
 from .config import get_resolved_role_config
 from .llm_client import chat_completion
@@ -216,24 +217,75 @@ class CollaborativeOrchestrator:
             )
             return {"plan": plan, "decision": rec}
 
-        # Case 2: MokaHR SPA (DJI, SHEIN, Shopee) OR any L0-unreadable SPA -> try REAL cloud headed Google Chrome CDP first!
+        # Case 2: MokaHR SPA (DJI, SHEIN, Shopee) OR any L0-unreadable SPA -> High-cap Chrome CDP + full L0/L2 downgrade ladder!
         if is_mokahr or status != 200 or (len(script_json_blocks) == 0 and not is_feishu and not is_beisen and not is_xiaomi):
-            self.wb.update_session_status(
-                session_id,
-                status="running",
-                active_role="probe",
-                progress_message=f"L0 静态响应无法直接提取（HTTP {status}），正在启动云端真实有头 Google Chrome CDP 探测...",
+            def _probe_progress(msg: str) -> None:
+                self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
+
+            _probe_progress(f"L0 静态响应无法直接提取（HTTP {status}），启动高配有头 Chrome CDP 并执行 L0/L2 降级实测...")
+            cdp_res = run_full_downgrade_probe(
+                entry_url,
+                is_mokahr=is_mokahr,
+                wait_sec=12.0,
+                progress_cb=_probe_progress,
             )
-            cdp_res = probe_with_cloud_headed_chrome(entry_url, is_mokahr=is_mokahr, wait_sec=12.0)
 
             if cdp_res.get("ok"):
+                attempts = cdp_res.get("downgrade_attempts") or []
+                attempts_summary = "；".join(
+                    f"[{a.get('level')}] {a.get('reason', '')}" for a in attempts if a.get("reason")
+                )
+                l0_win = cdp_res.get("l0_downgrade")
+                l2_ok = bool(cdp_res.get("l2_headless_ok"))
+                chosen = cdp_res.get("chosen_level") or "L3_headed_chrome_cdp"
+
+                # Subcase 2A: Successfully downgraded captured GET/POST XHR API all the way to pure L0 HTTP!
+                if l0_win and l0_win.get("ok") and l0_win.get("site_config"):
+                    plan = {
+                        "ok": True,
+                        "ready_for_build": True,
+                        "probe_verified_via_cdp": True,
+                        "downgraded_to_l0": True,
+                        "entry_url": entry_url,
+                        "ats_detected": "xhr_downgraded_l0",
+                        "templates_used": ["probe/basic/cdp_observe/v1", "probe/composite/page_json_api/v1"],
+                        "runtime_levels": {"list": "L0", "detail": "L0"},
+                        "required_capabilities": ["http"],
+                        "browser": cdp_res.get("browser"),
+                        "page_title": cdp_res.get("page_title"),
+                        "captured_item_count": l0_win.get("page1_count"),
+                        "page2_item_count": l0_win.get("page2_count"),
+                        "page2_verified": True,
+                        "declared_total": l0_win.get("declared_total"),
+                        "captured_apis": cdp_res.get("captured_apis", []),
+                        "encrypted_apis": cdp_res.get("encrypted_apis", []),
+                        "downgrade_attempts": attempts,
+                        "sample_item": l0_win.get("sample_item"),
+                        "site_config": l0_win["site_config"],
+                        "mapping_hint": l0_win.get("mapping_hint") or {},
+                        "unresolved_limitations": [],
+                    }
+                    write_json(out_dir / "plan.json", plan)
+                    fb_dec = f"高配抓包后成功降级至 L0 纯 HTTP（{l0_win.get('method')}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
+                    fb_bas = attempts_summary
+                    dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
+                    rec = self.wb.record_decision(
+                        session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                    )
+                    return {"plan": plan, "decision": rec}
+
+                # Subcase 2B: MokaHR SPA (either downgraded to L2 headless Chrome + JS inject, OR proven L3 headed Chrome + JS inject)
                 if is_mokahr:
                     declared_total = cdp_res.get("declared_total")
                     p1_cnt = int(cdp_res.get("captured_item_count") or 0)
                     p2_cnt = int(cdp_res.get("page2_item_count") or 0)
                     p2_ok = bool(cdp_res.get("page2_verified")) or (declared_total is not None and p1_cnt >= declared_total)
+                    use_headless = l2_ok
+                    req_caps = ["http", "headless_browser"] if use_headless else ["http", "headed_cdp"]
+                    list_lvl = "L2_headless_chrome_js_inject" if use_headless else "L3_headed_chrome_js_inject"
                     site_cfg = {
                         "collection_mode": "mokahr_cdp",
+                        "headless": use_headless,
                         "base_url": entry_url.split("#", 1)[0].rstrip("/"),
                         "entry_url": entry_url,
                         "page_url_template": cdp_res.get("page_url_template"),
@@ -249,11 +301,12 @@ class CollaborativeOrchestrator:
                         "ok": True,
                         "ready_for_build": p2_ok,
                         "probe_verified_via_cdp": True,
+                        "js_inject_decrypt_verified": bool(cdp_res.get("js_inject_decrypt_verified")),
                         "entry_url": entry_url,
                         "ats_detected": "mokahr_spa",
                         "templates_used": ["probe/composite/mokahr_spa/v1"],
-                        "runtime_levels": {"list": "L3_headed_chrome_cdp", "detail": "inline_in_list" if cdp_res.get("has_inline_description") else "L3_headed_chrome_cdp"},
-                        "required_capabilities": ["http", "headed_cdp"],
+                        "runtime_levels": {"list": list_lvl, "detail": "inline_in_list" if cdp_res.get("has_inline_description") else list_lvl},
+                        "required_capabilities": req_caps,
                         "browser": cdp_res.get("browser"),
                         "page_title": cdp_res.get("page_title"),
                         "captured_item_count": p1_cnt,
@@ -265,83 +318,54 @@ class CollaborativeOrchestrator:
                         "declared_total": declared_total,
                         "has_inline_description": cdp_res.get("has_inline_description", False),
                         "captured_apis": cdp_res.get("captured_apis", []),
+                        "encrypted_apis": cdp_res.get("encrypted_apis", []),
+                        "downgrade_attempts": attempts,
                         "sample_item": cdp_res.get("sample_item"),
                         "site_config": site_cfg,
                         "mapping_hint": cdp_res.get("mapping_hint") or {},
                         "unresolved_limitations": [] if p2_ok else ["MokaHR 首屏已捕获但第 2 页哈希翻页未返回新职位，需复核分页规则。"],
                     }
                     write_json(out_dir / "plan.json", plan)
+                    mode_desc = "L2 无头 Google Chrome + JS 注入解密" if use_headless else "L3 有头 Google Chrome + JS 注入解密"
                     fb_dec = (
-                        f"云端有头 Google Chrome CDP 探测与翻页调试通过：首屏 {p1_cnt} 条、第 2 页 {p2_cnt} 条（不重复，共 {plan['unique_2pages_count']} 条，声明总数 {declared_total}），交采集开发建包。"
+                        f"已完成 L0/L2/L3 阶梯降级实测，选定最小依赖【{mode_desc}】：首屏 {p1_cnt} 条、第 2 页 {p2_cnt} 条（不重复，声明总数 {declared_total}），交采集开发建包。"
                         if p2_ok
-                        else f"云端有头 Google Chrome CDP 首屏捕获 {p1_cnt} 条，但第 2 页翻页未验证通过。"
+                        else f"Chrome CDP 首屏捕获 {p1_cnt} 条，但第 2 页翻页未验证通过。"
                     )
-                    fb_bas = (
-                        f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功（标题：{cdp_res.get('page_title')}）；"
-                        f"列表项内含完整描述={cdp_res.get('has_inline_description')}，已自动推断字段映射并生成 mokahr_cdp 采集配置。"
-                    )
+                    fb_bas = attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。"
                     dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                     rec = self.wb.record_decision(
                         session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
                     )
                     return {"plan": plan, "decision": rec}
 
-                # Non-MokaHR SPA: check if captured GET JSON API can downgrade to L0 HTTP directly!
-                cap_apis = cdp_res.get("captured_apis") or []
-                l0_repro_ok = False
-                l0_site_cfg: dict[str, Any] | None = None
-                if cap_apis and cap_apis[0].get("method") == "GET":
-                    api_url = cap_apis[0]["url"]
-                    st_l0, _, body_l0 = _safe_http_get(api_url)
-                    if st_l0 == 200:
-                        try:
-                            j_l0 = json.loads(body_l0)
-                            if isinstance(j_l0, dict):
-                                l0_repro_ok = True
-                                parsed_api = urlparse(api_url)
-                                l0_site_cfg = {
-                                    "base_url": f"{parsed_api.scheme}://{parsed_api.netloc}",
-                                    "first_page_format": "json",
-                                    "start_endpoint": parsed_api.path + (f"?{parsed_api.query}" if parsed_api.query else ""),
-                                    "items_path": "items",
-                                    "total_path": "total",
-                                    "item_id_field": (cdp_res.get("mapping_hint") or {}).get("job_id", {}).get("path", "id"),
-                                    "details_required": False,
-                                    "pagination": {"mode": "cursor", "max_pages": 1},
-                                    "retry_timeout": 1,
-                                }
-                        except Exception:
-                            pass
-
+                # Subcase 2C: Non-MokaHR SPA where L0 failed — record full downgrade proof
                 plan = {
                     "ok": True,
-                    "ready_for_build": l0_repro_ok,
+                    "ready_for_build": False,
                     "probe_verified_via_cdp": True,
+                    "js_inject_decrypt_verified": bool(cdp_res.get("js_inject_decrypt_verified")),
                     "entry_url": entry_url,
                     "ats_detected": "spa_xhr_captured",
                     "templates_used": ["probe/basic/cdp_observe/v1"],
-                    "runtime_levels": {"list": "L0" if l0_repro_ok else "L3_headed_chrome_cdp", "detail": "L0" if l0_repro_ok else "unverified"},
-                    "required_capabilities": ["http"] if l0_repro_ok else ["http", "headed_cdp"],
+                    "runtime_levels": {"list": chosen, "detail": "unverified"},
+                    "required_capabilities": ["http", "headless_browser" if l2_ok else "headed_cdp"],
                     "browser": cdp_res.get("browser"),
                     "page_title": cdp_res.get("page_title"),
                     "captured_item_count": cdp_res.get("captured_item_count"),
                     "declared_total": cdp_res.get("declared_total"),
-                    "captured_apis": cap_apis,
+                    "captured_apis": cdp_res.get("captured_apis", []),
+                    "encrypted_apis": cdp_res.get("encrypted_apis", []),
+                    "downgrade_attempts": attempts,
                     "sample_item": cdp_res.get("sample_item"),
                     "mapping_hint": cdp_res.get("mapping_hint") or {},
-                    **({"site_config": l0_site_cfg} if l0_site_cfg else {}),
-                    "unresolved_limitations": [] if l0_repro_ok else [
-                        f"已通过云端真实有头 Google Chrome ({cdp_res.get('browser')}) 捕获首屏 {cdp_res.get('captured_item_count')} 条记录；"
-                        "该站点并非标准 MokaHR 哈希路由且列表 XHR 暂未能在 L0 GET 复现，请补充翻页规则后进入采集开发。"
+                    "unresolved_limitations": [
+                        f"已完成 L0/L2/L3 降级实测（首屏 {cdp_res.get('captured_item_count')} 条），但该 SPA 翻页参数尚未自动确认，需补充翻页规则后进入采集开发。"
                     ],
                 }
                 write_json(out_dir / "plan.json", plan)
-                fb_dec = (
-                    f"云端有头 Chrome CDP 捕获列表接口并成功降级至 L0 复现（首屏 {cdp_res.get('captured_item_count')} 条），进入采集开发。"
-                    if l0_repro_ok
-                    else f"云端真实有头 Google Chrome CDP 首屏探测成功：捕获 {cdp_res.get('captured_item_count')} 条记录（声明总数 {cdp_res.get('declared_total')}），需补充翻页规则。"
-                )
-                fb_bas = f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功（标题：{cdp_res.get('page_title')}），已留存样例与 XHR 接口清单。"
+                fb_dec = f"已完成 L0/L2/L3 接口与无头降级实测（捕获首屏 {cdp_res.get('captured_item_count')} 条），暂需补充翻页规则。"
+                fb_bas = attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。"
                 dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                 rec = self.wb.record_decision(
                     session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]

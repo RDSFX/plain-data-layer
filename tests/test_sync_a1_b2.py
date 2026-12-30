@@ -186,6 +186,89 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
         self.assertIn("熟悉 Python & SQL", req_text)
         self.assertNotIn("<p>", req_text)
 
+    def test_l0_post_json_downgrade_and_encrypted_detection(self) -> None:
+        import json, threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from plain_data_layer.runner.cdp_runtime import verify_http_api_downgrade
+        from plain_data_layer.runner.collect import run_collection
+        from plain_data_layer.runner.packager import build_package
+
+        class ApiHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/api/encrypted":
+                    resp = {"data": "A" * 240}
+                else:
+                    pg = int(body.get("pageIndex", 1))
+                    items = [
+                        {"id": f"P{pg}_1", "title": f"工程师{pg}A", "city": "深圳", "requirement": "Python"},
+                        {"id": f"P{pg}_2", "title": f"工程师{pg}B", "city": "上海", "requirement": "SQL"},
+                    ]
+                    resp = {"code": 0, "data": {"total": 4, "list": items}}
+                raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = HTTPServer(("127.0.0.1", 0), ApiHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # 1. Encrypted POST API must be identified as encrypted_response
+            enc_res = verify_http_api_downgrade({
+                "url": f"http://127.0.0.1:{port}/api/encrypted",
+                "method": "POST",
+                "post_data": json.dumps({"offset": 0, "limit": 30}),
+            })
+            self.assertFalse(enc_res["ok"])
+            self.assertEqual(enc_res["result"], "encrypted_response")
+
+            # 2. Plaintext POST JSON API must downgrade to L0 with page2_verified=True & runnable site_config
+            plain_res = verify_http_api_downgrade({
+                "url": f"http://127.0.0.1:{port}/api/jobs",
+                "method": "POST",
+                "post_data": json.dumps({"pageIndex": 1, "pageSize": 2}),
+            })
+            self.assertTrue(plain_res["ok"])
+            self.assertTrue(plain_res["page2_verified"])
+            self.assertEqual(plain_res["site_config"]["http_method"], "POST")
+            self.assertEqual(plain_res["site_config"]["page_body_key"], "pageIndex")
+
+            # 3. Verify runner executes the downgraded POST JSON site_config with 0 browser!
+            with tempfile.TemporaryDirectory(prefix="pdl_post_") as tmp:
+                pkg = Path(tmp) / "pkg"
+                target = {
+                    "source_id": "post_demo_jobs",
+                    "domain": "recruitment",
+                    "target_version": 1,
+                    "url": f"http://127.0.0.1:{port}/api/jobs",
+                    "key": ["source_id", "job_id"],
+                    "scope": {"mode": "window", "pages": 2},
+                    "fields": {"job_id": "string", "title": "string", "cities": "string[]", "require": "string"},
+                }
+                build_package(
+                    pkg,
+                    target=target,
+                    site_cfg=plain_res["site_config"],
+                    dispatch_cfg={"list_mode": "parallel", "details_parallelism": 1, "local_fallback": 1},
+                    mapping_cfg={"rule_version": "v1", "fields": plain_res["mapping_hint"]},
+                    required_capabilities=["http"],
+                )
+                bdir = Path(tmp) / "batch"
+                bdir.mkdir()
+                col = run_collection(pkg, target, plain_res["site_config"], {"details_parallelism": 1}, {"capabilities": ["http"]}, bdir)
+                self.assertTrue(col["completed"])
+                self.assertEqual(col["completed_pages"], 2)
+                self.assertEqual(col["declared_total"], 4)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
