@@ -227,29 +227,121 @@ class CollaborativeOrchestrator:
             cdp_res = probe_with_cloud_headed_chrome(entry_url, is_mokahr=is_mokahr, wait_sec=12.0)
 
             if cdp_res.get("ok"):
+                if is_mokahr:
+                    declared_total = cdp_res.get("declared_total")
+                    p1_cnt = int(cdp_res.get("captured_item_count") or 0)
+                    p2_cnt = int(cdp_res.get("page2_item_count") or 0)
+                    p2_ok = bool(cdp_res.get("page2_verified")) or (declared_total is not None and p1_cnt >= declared_total)
+                    site_cfg = {
+                        "collection_mode": "mokahr_cdp",
+                        "base_url": entry_url.split("#", 1)[0].rstrip("/"),
+                        "entry_url": entry_url,
+                        "page_url_template": cdp_res.get("page_url_template"),
+                        "detail_url_template": cdp_res.get("detail_url_template", ""),
+                        "page_size": 30,
+                        "item_id_field": "id",
+                        "details_required": False,
+                        "pagination": {"mode": "hash_route_page", "max_pages": 40},
+                        "wait_batch_sec": 15.0,
+                        "delay_sec": 0.35,
+                    }
+                    plan = {
+                        "ok": True,
+                        "ready_for_build": p2_ok,
+                        "probe_verified_via_cdp": True,
+                        "entry_url": entry_url,
+                        "ats_detected": "mokahr_spa",
+                        "templates_used": ["probe/composite/mokahr_spa/v1"],
+                        "runtime_levels": {"list": "L3_headed_chrome_cdp", "detail": "inline_in_list" if cdp_res.get("has_inline_description") else "L3_headed_chrome_cdp"},
+                        "required_capabilities": ["http", "headed_cdp"],
+                        "browser": cdp_res.get("browser"),
+                        "page_title": cdp_res.get("page_title"),
+                        "captured_item_count": p1_cnt,
+                        "page2_item_count": p2_cnt,
+                        "page2_verified": p2_ok,
+                        "first_ids": cdp_res.get("first_ids", []),
+                        "second_ids": cdp_res.get("second_ids", []),
+                        "unique_2pages_count": cdp_res.get("unique_2pages_count", p1_cnt),
+                        "declared_total": declared_total,
+                        "has_inline_description": cdp_res.get("has_inline_description", False),
+                        "captured_apis": cdp_res.get("captured_apis", []),
+                        "sample_item": cdp_res.get("sample_item"),
+                        "site_config": site_cfg,
+                        "mapping_hint": cdp_res.get("mapping_hint") or {},
+                        "unresolved_limitations": [] if p2_ok else ["MokaHR 首屏已捕获但第 2 页哈希翻页未返回新职位，需复核分页规则。"],
+                    }
+                    write_json(out_dir / "plan.json", plan)
+                    fb_dec = (
+                        f"云端有头 Google Chrome CDP 探测与翻页调试通过：首屏 {p1_cnt} 条、第 2 页 {p2_cnt} 条（不重复，共 {plan['unique_2pages_count']} 条，声明总数 {declared_total}），交采集开发建包。"
+                        if p2_ok
+                        else f"云端有头 Google Chrome CDP 首屏捕获 {p1_cnt} 条，但第 2 页翻页未验证通过。"
+                    )
+                    fb_bas = (
+                        f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功（标题：{cdp_res.get('page_title')}）；"
+                        f"列表项内含完整描述={cdp_res.get('has_inline_description')}，已自动推断字段映射并生成 mokahr_cdp 采集配置。"
+                    )
+                    dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
+                    rec = self.wb.record_decision(
+                        session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                    )
+                    return {"plan": plan, "decision": rec}
+
+                # Non-MokaHR SPA: check if captured GET JSON API can downgrade to L0 HTTP directly!
+                cap_apis = cdp_res.get("captured_apis") or []
+                l0_repro_ok = False
+                l0_site_cfg: dict[str, Any] | None = None
+                if cap_apis and cap_apis[0].get("method") == "GET":
+                    api_url = cap_apis[0]["url"]
+                    st_l0, _, body_l0 = _safe_http_get(api_url)
+                    if st_l0 == 200:
+                        try:
+                            j_l0 = json.loads(body_l0)
+                            if isinstance(j_l0, dict):
+                                l0_repro_ok = True
+                                parsed_api = urlparse(api_url)
+                                l0_site_cfg = {
+                                    "base_url": f"{parsed_api.scheme}://{parsed_api.netloc}",
+                                    "first_page_format": "json",
+                                    "start_endpoint": parsed_api.path + (f"?{parsed_api.query}" if parsed_api.query else ""),
+                                    "items_path": "items",
+                                    "total_path": "total",
+                                    "item_id_field": (cdp_res.get("mapping_hint") or {}).get("job_id", {}).get("path", "id"),
+                                    "details_required": False,
+                                    "pagination": {"mode": "cursor", "max_pages": 1},
+                                    "retry_timeout": 1,
+                                }
+                        except Exception:
+                            pass
+
                 plan = {
                     "ok": True,
-                    "ready_for_build": False,  # Requires user/controller confirmation of field mapping & pagination before auto-publish
+                    "ready_for_build": l0_repro_ok,
                     "probe_verified_via_cdp": True,
                     "entry_url": entry_url,
-                    "ats_detected": "mokahr_spa" if is_mokahr else "spa_xhr_captured",
-                    "templates_used": ["probe/composite/mokahr_spa/v1" if is_mokahr else "probe/basic/cdp_observe/v1"],
-                    "runtime_levels": {"list": "L3_headed_chrome_cdp", "detail": "L3_headed_chrome_cdp"},
-                    "required_capabilities": ["http", "headed_cdp"],
+                    "ats_detected": "spa_xhr_captured",
+                    "templates_used": ["probe/basic/cdp_observe/v1"],
+                    "runtime_levels": {"list": "L0" if l0_repro_ok else "L3_headed_chrome_cdp", "detail": "L0" if l0_repro_ok else "unverified"},
+                    "required_capabilities": ["http"] if l0_repro_ok else ["http", "headed_cdp"],
                     "browser": cdp_res.get("browser"),
                     "page_title": cdp_res.get("page_title"),
                     "captured_item_count": cdp_res.get("captured_item_count"),
                     "declared_total": cdp_res.get("declared_total"),
-                    "captured_apis": cdp_res.get("captured_apis", []),
+                    "captured_apis": cap_apis,
                     "sample_item": cdp_res.get("sample_item"),
-                    "unresolved_limitations": [
-                        f"已通过云端真实有头 Google Chrome ({cdp_res.get('browser')}) 捕获首屏 {cdp_res.get('captured_item_count')} 条真实记录（声明总数 {cdp_res.get('declared_total')}）；"
-                        "完整翻页/详情采集规则需进一步核对字段与分页终点后进入采集开发。"
+                    "mapping_hint": cdp_res.get("mapping_hint") or {},
+                    **({"site_config": l0_site_cfg} if l0_site_cfg else {}),
+                    "unresolved_limitations": [] if l0_repro_ok else [
+                        f"已通过云端真实有头 Google Chrome ({cdp_res.get('browser')}) 捕获首屏 {cdp_res.get('captured_item_count')} 条记录；"
+                        "该站点并非标准 MokaHR 哈希路由且列表 XHR 暂未能在 L0 GET 复现，请补充翻页规则后进入采集开发。"
                     ],
                 }
                 write_json(out_dir / "plan.json", plan)
-                fb_dec = f"云端真实有头 Google Chrome CDP 首屏探测成功：捕获 {cdp_res.get('captured_item_count')} 条记录（声明总数 {cdp_res.get('declared_total')}）。"
-                fb_bas = f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功（标题：{cdp_res.get('page_title')}），已留存样例与 XHR 接口清单；待补齐续页与字段映射后交采集开发。"
+                fb_dec = (
+                    f"云端有头 Chrome CDP 捕获列表接口并成功降级至 L0 复现（首屏 {cdp_res.get('captured_item_count')} 条），进入采集开发。"
+                    if l0_repro_ok
+                    else f"云端真实有头 Google Chrome CDP 首屏探测成功：捕获 {cdp_res.get('captured_item_count')} 条记录（声明总数 {cdp_res.get('declared_total')}），需补充翻页规则。"
+                )
+                fb_bas = f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功（标题：{cdp_res.get('page_title')}），已留存样例与 XHR 接口清单。"
                 dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                 rec = self.wb.record_decision(
                     session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
@@ -597,7 +689,7 @@ class CollaborativeOrchestrator:
             "detail": self.wb.get_session_detail(sid),
         }
 
-    # ---------------- B5 End-to-End Collaborative Intake (Supports Sync & Async Pre-created Session) ----------------
+    # ---------------- B5 End-to-End Collaborative Intake (Supports Sync, Async, Reuse Session & Probe-Only) ----------------
     def prepare_intake_session(
         self,
         *,
@@ -606,22 +698,50 @@ class CollaborativeOrchestrator:
         structured_sample: dict[str, Any] | None = None,
         constraints: dict[str, Any] | None = None,
         expected_jsonl_path: str | Path | None = None,
+        session_id: str | None = None,
+        probe_only: bool = False,
+        source_id_override: str | None = None,
+        user_message: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         norm = normalize_target(
             url=url,
             goal_text=goal_text,
             structured_sample=structured_sample,
+            source_id=source_id_override or None,
             constraints=constraints,
             domains_dir=self.root / "config" / "domains",
         )
         target = norm["target"]
         if expected_jsonl_path:
             target["sample_ref"] = "fixtures/expected.jsonl"
-        session = self.wb.create_session(
-            title=f"新源接入 · {target['source_id']}",
-            target=target,
-            raw_input=norm["raw_input"],
-            kind="intake",
+
+        kind = "probe" if probe_only else "intake"
+        title_prefix = "单独探测" if probe_only else "新源接入"
+        if session_id:
+            session = self.wb.update_session_target(
+                session_id,
+                title=f"{title_prefix} · {target['source_id']}",
+                target=target,
+                raw_input=norm["raw_input"],
+                kind=kind,
+            )
+        else:
+            session = self.wb.create_session(
+                title=f"{title_prefix} · {target['source_id']}",
+                target=target,
+                raw_input=norm["raw_input"],
+                kind=kind,
+            )
+        msg_text = user_message or (
+            f"请{'单独探测' if probe_only else '接入'}数据源 `{target['source_id']}`\n"
+            f"- 入口 URL：{url}\n"
+            + (f"- 数据目标：{goal_text}" if goal_text else "")
+        )
+        self.wb.record_user_message(
+            session["session_id"],
+            msg_text,
+            task_kind="probe" if probe_only else "onboard",
+            meta={"url": url, "source_id": target["source_id"], "probe_only": probe_only},
         )
         self.wb.update_session_status(
             session["session_id"],
@@ -630,6 +750,230 @@ class CollaborativeOrchestrator:
             progress_message="主控已解析目标，准备派发站点探测",
         )
         return session, target
+
+    def _continue_from_verified_plan(
+        self,
+        *,
+        sid: str,
+        target: dict[str, Any],
+        plan: dict[str, Any],
+        probe_out_dir: Path,
+        use_mock: bool,
+        base_url_override: str | None = None,
+        cdp_url_override: str | None = None,
+        constraints: dict[str, Any] | None = None,
+        expected_jsonl_path: str | Path | None = None,
+        fixtures_dir: str | Path | None = None,
+        flow_version: str = "v1",
+        use_llm: bool = False,
+        activate: bool = True,
+    ) -> dict[str, Any]:
+        """Execute stages 2..6 (build -> schedule -> clean -> package -> dual-entry execute -> inspect -> register)."""
+        # 2. Build
+        self.wb.update_session_status(sid, status="running", active_role="build", progress_message="采集开发 Agent 正在生成任务生成器与配置")
+        t_build = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="build",
+            purpose="按探测方案生成采集配置与幂等任务生成器",
+            authorized_inputs=[str(probe_out_dir / "plan.json")],
+        )
+        build_out = Path(t_build["out_dir"])
+        site_cfg = dict(plan["site_config"])
+        write_json(build_out / "site.json", site_cfg)
+        tpl_build = "probe/composite/mokahr_spa/v1" if site_cfg.get("collection_mode") == "mokahr_cdp" else "build/composite/list_with_details/v1"
+        b_dec, b_bas = self._call_llm_for_decision(
+            "build",
+            self.wb.get_ticket_prompt("build", t_build["ticket_id"])[1],
+            {
+                "site_cfg": site_cfg,
+                "probe_plan": {k: plan.get(k) for k in ("first_ids", "second_ids", "unique_ids", "unique_2pages_count", "declared_total", "cursor", "stop_condition", "list_samples", "detail_probe", "sample_item") if k in plan},
+                "template_used": tpl_build,
+            },
+            f"交付基于 {tpl_build} 的采集配置与幂等任务生成器。",
+            "按已验证的列表/分页结构分离站点参数与通用逻辑，保留完整批次与原始响应证据。",
+            use_llm,
+        )
+        self.wb.record_decision(sid, role="build", ticket_id=t_build["ticket_id"], decision=b_dec, basis=b_bas, artifact_refs=[str(build_out / "site.json")])
+
+        # 3. Schedule
+        self.wb.update_session_status(sid, status="running", active_role="schedule", progress_message="串并决策 Agent 正在评估分发配置")
+        t_sched = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="schedule",
+            purpose="对照串行基线与并发配置，选定完整且高效的分发策略",
+            authorized_inputs=[str(build_out / "site.json")],
+        )
+        sched_out = Path(t_sched["out_dir"])
+        is_cdp_flow = site_cfg.get("collection_mode") == "mokahr_cdp"
+        dispatch_cfg = {
+            "list_mode": "mokahr_cdp_serial" if is_cdp_flow else ("serial" if site_cfg.get("pagination", {}).get("mode", "cursor") == "cursor" else "parallel"),
+            "details_parallelism": 1 if is_cdp_flow else (2 if site_cfg.get("details_required") else 1),
+            "local_fallback": 1,
+            "detail_timeout_retries": int((constraints or {}).get("retry_timeout", 1)),
+        }
+        write_json(sched_out / "dispatch.json", dispatch_cfg)
+        s_dec, s_bas = self._call_llm_for_decision(
+            "schedule",
+            self.wb.get_ticket_prompt("schedule", t_sched["ticket_id"])[1],
+            {"dispatch_cfg": dispatch_cfg, "pagination_mode": site_cfg.get("pagination", {}).get("mode")},
+            "单有头 Chrome 会话内串行哈希翻页，避免重复拉起浏览器与触发风控。" if is_cdp_flow else "列表游标链保持串行，详情采用并发 2，无节点池时本地降级为串行 1。",
+            "满足完整性优先原则，保留超时重试与本地降级路径。",
+            use_llm,
+        )
+        self.wb.record_decision(sid, role="schedule", ticket_id=t_sched["ticket_id"], decision=s_dec, basis=s_bas, artifact_refs=[str(sched_out / "dispatch.json")])
+
+        # 4. Clean
+        self.wb.update_session_status(sid, status="running", active_role="clean", progress_message="清洗处理 Agent 正在生成字段映射与词表规则")
+        t_clean = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="clean",
+            purpose="建立字段映射、类型规范化与关键词规则",
+            authorized_inputs=[str(probe_out_dir / "plan.json")],
+        )
+        clean_out = Path(t_clean["out_dir"])
+        mapping_fields = plan.get("mapping_hint") or {
+            "job_id": {"source": "list", "path": "id"},
+            "title": {"source": "list", "path": "name"},
+            "cities": {"source": "list", "path": "city"},
+            "require": {"source": "detail", "path": "requirement"},
+        }
+        mapping_cfg = {"rule_version": f"{target['source_id']}-map-{flow_version}", "fields": mapping_fields}
+        keywords_cfg = {
+            "rule_version": f"{target['source_id']}-kw-{flow_version}",
+            "terms": list((constraints or {}).get("terms", ["SQL"])),
+            "fields": ["require", "title"],
+        }
+        write_json(clean_out / "mapping.json", mapping_cfg)
+        write_json(clean_out / "keywords.json", keywords_cfg)
+        cl_dec, cl_bas = self._call_llm_for_decision(
+            "clean",
+            self.wb.get_ticket_prompt("clean", t_clean["ticket_id"])[1],
+            {"mapping": mapping_cfg, "keywords": keywords_cfg, "sample": plan.get("list_samples") or plan.get("sample_item")},
+            "交付可离线重放的字段映射与词表匹配规则。",
+            "按主键关联原始记录，支持城市对象归一化与 HTML 清洗，保留全部原始引用与四类缺失标记。",
+            use_llm,
+        )
+        self.wb.record_decision(sid, role="clean", ticket_id=t_clean["ticket_id"], decision=cl_dec, basis=cl_bas, artifact_refs=[str(clean_out / "mapping.json")])
+
+        # Adjust live external scope/coverage appropriately
+        if not use_mock and plan.get("ats_detected") == "tencent_career_api":
+            target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
+            target["coverage"] = {"basis": "pages", "required": 2}
+        elif not use_mock and plan.get("ats_detected") == "mokahr_spa":
+            dec_total = plan.get("declared_total")
+            if dec_total is not None and int(dec_total) > 600:
+                target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
+                target["coverage"] = {"basis": "pages", "required": 2}
+            else:
+                target["scope"] = {"mode": "snapshot", "channel": "social"}
+                target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
+
+        # 5. Assemble candidate package
+        cand_pkg_dir = self.service.data_dir / "candidates" / f"{target['source_id']}_{flow_version}_{sid}"
+        manifest = build_package(
+            cand_pkg_dir,
+            target=target,
+            site_cfg=site_cfg,
+            dispatch_cfg=dispatch_cfg,
+            mapping_cfg=mapping_cfg,
+            keywords_cfg=keywords_cfg,
+            flow_version=flow_version,
+            template_versions={
+                "probe": (plan.get("templates_used") or ["jobs_cursor/v1"])[0],
+                "build": tpl_build,
+                "schedule": "compare_dispatch/v1",
+                "execute": "run_batch/v1",
+                "clean": "clean_record/v1",
+                "inspect": "inspect_batch/v1",
+            },
+            required_capabilities=plan["required_capabilities"],
+            fixtures_dir=fixtures_dir,
+            expected_jsonl_path=expected_jsonl_path,
+        )
+
+        # 6. Execute + Inspect via Dual-Entry Verification (model & controller OFF!)
+        self.wb.update_session_status(sid, status="running", active_role="execute", progress_message="采集实施 Agent 正在执行双端（平台 + 独立 CLI）复验")
+        t_exec = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="execute",
+            purpose="试运行候选包并生成可追溯批次",
+            authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
+        )
+        verify_cfg: dict[str, Any] = {
+            "capabilities": plan["required_capabilities"],
+            "details_parallelism": dispatch_cfg["details_parallelism"],
+            "check_expected": bool(expected_jsonl_path),
+        }
+        if use_mock and base_url_override:
+            verify_cfg["base_url_override"] = base_url_override
+            verify_cfg["reset_mock_server"] = True
+        if cdp_url_override:
+            verify_cfg["cdp_url"] = cdp_url_override
+
+        verify_report = self.service.dual_entry_verify(cand_pkg_dir, verify_cfg, repeat=2 if use_mock else 1)
+        self.wb.record_decision(
+            sid,
+            role="execute",
+            ticket_id=t_exec["ticket_id"],
+            decision="候选包已完成双端试跑，批次与尝试证据齐全。",
+            basis=f"平台与命令行复验完成，唯一记录数 {verify_report['unique_records']}，退出码 {verify_report['exit_code']}，模型调用 0 次。",
+            artifact_refs=[str(cand_pkg_dir / "manifest.json")],
+        )
+
+        self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率与质量报告")
+        t_insp = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="inspect",
+            purpose="独立核验双端试跑覆盖率、字段质量与预期回归",
+            authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
+        )
+        self.wb.record_decision(
+            sid,
+            role="inspect",
+            ticket_id=t_insp["ticket_id"],
+            decision="双端校验全部通过，建议放行交付。" if verify_report["passed"] else "候选包未通过双端校验，建议阻断。",
+            basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。",
+        )
+
+        registered = None
+        if verify_report["passed"]:
+            registered = self.service.register_package_version(
+                cand_pkg_dir,
+                activate=activate,
+                dual_verify_report=verify_report,
+                note=f"Agent collaborative intake {sid}",
+            )
+            self.wb.record_decision(
+                sid,
+                role="controller",
+                decision=f"验收通过并交付 {target['source_id']} {flow_version}。",
+                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。",
+                artifact_refs=[str(cand_pkg_dir / "manifest.json")],
+            )
+            self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report})
+        else:
+            self.wb.record_decision(
+                sid,
+                role="controller",
+                decision="候选包双端校验未通过，不启用新版本。",
+                basis=f"verify_report={verify_report}",
+            )
+            self.wb.close_session(sid, status="blocked", summary={"verify": verify_report})
+
+        return {
+            "session_id": sid,
+            "status": "completed" if verify_report["passed"] else "blocked",
+            "target": target,
+            "manifest": manifest,
+            "candidate_dir": str(cand_pkg_dir),
+            "dual_verify": verify_report,
+            "registered": registered,
+        }
 
     def run_intake_pipeline(
         self,
@@ -644,10 +988,14 @@ class CollaborativeOrchestrator:
         flow_version: str = "v1",
         use_llm: bool = False,
         activate: bool = True,
+        probe_only: bool = False,
+        session_id: str | None = None,
+        source_id_override: str | None = None,
+        user_message: str | None = None,
         existing_session: dict[str, Any] | None = None,
         existing_target: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Full B5 collaborative flow with strict real-URL vs mock isolation and blocked-gate enforcement."""
+        """Full B5 collaborative flow with strict real-URL vs mock isolation, headed Chrome CDP & local fallback."""
         if existing_session and existing_target:
             session, target = existing_session, existing_target
         else:
@@ -657,12 +1005,16 @@ class CollaborativeOrchestrator:
                 structured_sample=structured_sample,
                 constraints=constraints,
                 expected_jsonl_path=expected_jsonl_path,
+                session_id=session_id,
+                probe_only=probe_only,
+                source_id_override=source_id_override,
+                user_message=user_message,
             )
         sid = session["session_id"]
 
         try:
             # 1. Probe (Strictly distinguish mock fixture station vs real external website!)
-            self.wb.update_session_status(sid, status="running", active_role="probe", progress_message="站点探测 Agent 正在实测入口与分页")
+            self.wb.update_session_status(sid, status="running", active_role="probe", progress_message="站点探测 Agent 正在实测入口、分页与字段结构")
             t_probe = self.wb.dispatch_ticket(
                 sid, actor_role="controller", target_role="probe", purpose=f"核实 {url} 的真实数据来源、分页方式与最小运行依赖"
             )
@@ -674,7 +1026,7 @@ class CollaborativeOrchestrator:
 
             plan = probe_res["plan"]
 
-            # STRICT GATE: If probe requested local incognito Chrome, pause cleanly in waiting_local_browser!
+            # STRICT GATE 1: If probe requested local incognito Chrome, pause cleanly in waiting_local_browser!
             if plan.get("needs_local_browser"):
                 ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
                 fb_dec = f"等待用户接入本地无痕 Google Chrome：{target['source_id']} 云端有头 CDP 探测受阻，暂不进入采集开发。"
@@ -702,7 +1054,19 @@ class CollaborativeOrchestrator:
                     "registered": None,
                 }
 
-            # STRICT GATE: If probe did NOT verify reproducible real data ready for build, STOP HERE and block!
+            # Probe-only mode completes right after probe without generating or registering a package
+            if probe_only:
+                self.wb.record_decision(
+                    sid,
+                    role="controller",
+                    decision=f"单独探测完成：{target['source_id']}（ready_for_build={bool(plan.get('ready_for_build'))}）。",
+                    basis="已按单独探测模式留存探测方案与真实样本，不生成业务包或注册数据源。",
+                    artifact_refs=[str(Path(t_probe["out_dir"]) / "plan.json")],
+                )
+                self.wb.close_session(sid, status="completed", summary={"probe_only": True, "probe_plan": plan})
+                return {"session_id": sid, "status": "completed", "target": target, "probe_plan": plan, "registered": None}
+
+            # STRICT GATE 2: If probe did NOT verify reproducible real data ready for build, STOP HERE and block!
             if not plan.get("ready_for_build"):
                 ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
                 fb_dec = f"接入暂停：{target['source_id']} 已留存探测证据，但尚未满足自动建包交付条件，不发布候选流程包。"
@@ -729,180 +1093,20 @@ class CollaborativeOrchestrator:
                     "registered": None,
                 }
 
-            # 2. Build
-            self.wb.update_session_status(sid, status="running", active_role="build", progress_message="采集开发 Agent 正在生成任务生成器与配置")
-            t_build = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="build",
-                purpose="按探测方案生成采集配置与幂等任务生成器",
-                authorized_inputs=[str(Path(t_probe["out_dir"]) / "plan.json")],
-            )
-            build_out = Path(t_build["out_dir"])
-            site_cfg = dict(plan["site_config"])
-            write_json(build_out / "site.json", site_cfg)
-            b_dec, b_bas = self._call_llm_for_decision(
-                "build",
-                self.wb.get_ticket_prompt("build", t_build["ticket_id"])[1],
-                {
-                    "site_cfg": site_cfg,
-                    "probe_plan": {k: plan.get(k) for k in ("first_ids", "second_ids", "unique_ids", "cursor", "stop_condition", "list_samples", "detail_probe", "sample_item") if k in plan},
-                    "template_used": "build/composite/list_with_details/v1",
-                },
-                "交付基于 list_with_details/v1 的采集配置与幂等任务生成器。",
-                "按已验证的列表/详情结构分离站点参数与通用逻辑，重复游标有界停止。",
-                use_llm,
-            )
-            self.wb.record_decision(sid, role="build", ticket_id=t_build["ticket_id"], decision=b_dec, basis=b_bas, artifact_refs=[str(build_out / "site.json")])
-
-            # 3. Schedule
-            self.wb.update_session_status(sid, status="running", active_role="schedule", progress_message="串并决策 Agent 正在评估分发配置")
-            t_sched = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="schedule",
-                purpose="对照串行基线与并发配置，选定完整且高效的分发策略",
-                authorized_inputs=[str(build_out / "site.json")],
-            )
-            sched_out = Path(t_sched["out_dir"])
-            dispatch_cfg = {
-                "list_mode": "serial" if site_cfg.get("pagination", {}).get("mode", "cursor") == "cursor" else "parallel",
-                "details_parallelism": 2 if site_cfg.get("details_required") else 1,
-                "local_fallback": 1,
-                "detail_timeout_retries": int((constraints or {}).get("retry_timeout", 1)),
-            }
-            write_json(sched_out / "dispatch.json", dispatch_cfg)
-            s_dec, s_bas = self._call_llm_for_decision(
-                "schedule",
-                self.wb.get_ticket_prompt("schedule", t_sched["ticket_id"])[1],
-                {"dispatch_cfg": dispatch_cfg, "pagination_mode": site_cfg.get("pagination", {}).get("mode")},
-                "列表游标链保持串行，详情采用并发 2，无节点池时本地降级为串行 1。",
-                "满足完整性优先原则，保留超时重试与本地降级路径。",
-                use_llm,
-            )
-            self.wb.record_decision(sid, role="schedule", ticket_id=t_sched["ticket_id"], decision=s_dec, basis=s_bas, artifact_refs=[str(sched_out / "dispatch.json")])
-
-            # 4. Clean
-            self.wb.update_session_status(sid, status="running", active_role="clean", progress_message="清洗处理 Agent 正在生成字段映射与词表规则")
-            t_clean = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="clean", purpose="建立字段映射、类型规范化与关键词规则")
-            clean_out = Path(t_clean["out_dir"])
-            mapping_fields = plan.get("mapping_hint") or {
-                "job_id": {"source": "list", "path": "id"},
-                "title": {"source": "list", "path": "name"},
-                "cities": {"source": "list", "path": "city"},
-                "require": {"source": "detail", "path": "requirement"},
-            }
-            mapping_cfg = {"rule_version": f"{target['source_id']}-map-{flow_version}", "fields": mapping_fields}
-            keywords_cfg = {
-                "rule_version": f"{target['source_id']}-kw-{flow_version}",
-                "terms": list((constraints or {}).get("terms", ["SQL"])),
-                "fields": ["require", "title"],
-            }
-            write_json(clean_out / "mapping.json", mapping_cfg)
-            write_json(clean_out / "keywords.json", keywords_cfg)
-            cl_dec, cl_bas = self._call_llm_for_decision(
-                "clean",
-                self.wb.get_ticket_prompt("clean", t_clean["ticket_id"])[1],
-                {"mapping": mapping_cfg, "keywords": keywords_cfg, "sample": plan.get("list_samples") or plan.get("sample_item")},
-                "交付可离线重放的字段映射与词表匹配规则。",
-                "按主键关联列表与详情，保留全部原始引用与四类缺失标记。",
-                use_llm,
-            )
-            self.wb.record_decision(sid, role="clean", ticket_id=t_clean["ticket_id"], decision=cl_dec, basis=cl_bas, artifact_refs=[str(clean_out / "mapping.json")])
-
-            # Adjust real-site window scope if probing 2 pages of a large live site
-            if not use_mock and plan.get("ats_detected") == "tencent_career_api":
-                target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
-                target["coverage"] = {"basis": "pages", "required": 2}
-
-            # 5. Assemble candidate package
-            cand_pkg_dir = self.service.data_dir / "candidates" / f"{target['source_id']}_{flow_version}_{sid}"
-            manifest = build_package(
-                cand_pkg_dir,
+            return self._continue_from_verified_plan(
+                sid=sid,
                 target=target,
-                site_cfg=site_cfg,
-                dispatch_cfg=dispatch_cfg,
-                mapping_cfg=mapping_cfg,
-                keywords_cfg=keywords_cfg,
-                flow_version=flow_version,
-                template_versions={
-                    "probe": (plan.get("templates_used") or ["jobs_cursor/v1"])[0],
-                    "build": "list_with_details/v1",
-                    "schedule": "compare_dispatch/v1",
-                    "execute": "run_batch/v1",
-                    "clean": "clean_record/v1",
-                    "inspect": "inspect_batch/v1",
-                },
-                required_capabilities=plan["required_capabilities"],
-                fixtures_dir=fixtures_dir,
+                plan=plan,
+                probe_out_dir=Path(t_probe["out_dir"]),
+                use_mock=use_mock,
+                base_url_override=base_url_override,
+                constraints=constraints,
                 expected_jsonl_path=expected_jsonl_path,
+                fixtures_dir=fixtures_dir,
+                flow_version=flow_version,
+                use_llm=use_llm,
+                activate=activate,
             )
-
-            # 6. Execute + Inspect via Dual-Entry Verification (model & controller OFF!)
-            self.wb.update_session_status(sid, status="running", active_role="execute", progress_message="采集实施 Agent 正在执行双端（平台 + 独立 CLI）复验")
-            t_exec = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="execute", purpose="试运行候选包并生成可追溯批次")
-            verify_cfg: dict[str, Any] = {
-                "capabilities": plan["required_capabilities"],
-                "details_parallelism": dispatch_cfg["details_parallelism"],
-                "check_expected": bool(expected_jsonl_path),
-            }
-            if use_mock and base_url_override:
-                verify_cfg["base_url_override"] = base_url_override
-                verify_cfg["reset_mock_server"] = True
-
-            verify_report = self.service.dual_entry_verify(cand_pkg_dir, verify_cfg, repeat=2 if use_mock else 1)
-            self.wb.record_decision(
-                sid,
-                role="execute",
-                ticket_id=t_exec["ticket_id"],
-                decision="候选包已完成双端试跑，批次与尝试证据齐全。",
-                basis=f"平台与命令行复验完成，唯一记录数 {verify_report['unique_records']}，退出码 {verify_report['exit_code']}，模型调用 0 次。",
-            )
-
-            self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率与质量报告")
-            t_insp = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="inspect", purpose="独立核验双端试跑覆盖率、字段质量与预期回归")
-            self.wb.record_decision(
-                sid,
-                role="inspect",
-                ticket_id=t_insp["ticket_id"],
-                decision="双端校验全部通过，建议放行交付。" if verify_report["passed"] else "候选包未通过双端校验，建议阻断。",
-                basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}。",
-            )
-
-            registered = None
-            if verify_report["passed"]:
-                registered = self.service.register_package_version(
-                    cand_pkg_dir,
-                    activate=activate,
-                    dual_verify_report=verify_report,
-                    note=f"Agent collaborative intake {sid}",
-                )
-                self.wb.record_decision(
-                    sid,
-                    role="controller",
-                    decision=f"验收通过并交付 {target['source_id']} {flow_version}。",
-                    basis=f"双端一致性={verify_report['consistent_across_entries']}，模型调用=0，校验和={verify_report['package_checksum'][:12]}。",
-                    artifact_refs=[str(cand_pkg_dir / "manifest.json")],
-                )
-                self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report})
-            else:
-                self.wb.record_decision(
-                    sid,
-                    role="controller",
-                    decision="候选包双端校验未通过，不启用新版本。",
-                    basis=f"verify_report={verify_report}",
-                )
-                self.wb.close_session(sid, status="blocked", summary={"verify": verify_report})
-
-            return {
-                "session_id": sid,
-                "status": "completed" if verify_report["passed"] else "blocked",
-                "target": target,
-                "manifest": manifest,
-                "candidate_dir": str(cand_pkg_dir),
-                "dual_verify": verify_report,
-                "registered": registered,
-            }
         except Exception as exc:
             self.wb.record_decision(
                 sid,
@@ -912,6 +1116,25 @@ class CollaborativeOrchestrator:
             )
             self.wb.close_session(sid, status="error", summary={"error": str(exc)})
             return {"session_id": sid, "status": "error", "error": str(exc), "dual_verify": {"passed": False}}
+
+    def handle_followup_message(self, session_id: str, content: str, *, use_llm: bool = True) -> dict[str, Any]:
+        """Handle a follow-up / Q&A message in an existing session via controller."""
+        detail = self.wb.get_session_detail(session_id)
+        self.wb.record_user_message(session_id, content, task_kind="follow")
+        self.wb.update_session_status(session_id, status="running", active_role="controller", progress_message="主控正在结合当前会话证据回复...")
+        ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
+        ctx = {
+            "session": detail["session"],
+            "target": detail["target"],
+            "recent_decisions": detail["decisions"][-6:],
+            "user_followup": content,
+        }
+        fb_dec = "已记录补充说明。"
+        fb_bas = f"当前会话目标为 {detail['target'].get('source_id') or '未指定'}，如需重新探测或接入新源请选择对应任务模板提交。"
+        dec, bas = self._call_llm_for_decision("controller", ctrl_prompt, ctx, fb_dec, fb_bas, use_llm)
+        rec = self.wb.record_decision(session_id, role="controller", decision=dec, basis=bas)
+        self.wb.close_session(session_id, status="completed", summary={"followup": True})
+        return {"session_id": session_id, "decision": rec}
 
     def resume_with_local_incognito_browser(
         self,
@@ -929,6 +1152,7 @@ class CollaborativeOrchestrator:
         target = detail["target"]
         entry_url = target.get("url", "")
         is_mokahr = "mokahr" in entry_url.lower() or "dji.com" in entry_url.lower()
+        probe_only = detail["session"].get("kind") == "probe"
 
         self.wb.update_session_status(
             session_id,
@@ -940,7 +1164,7 @@ class CollaborativeOrchestrator:
             session_id,
             actor_role="controller",
             target_role="probe",
-            purpose=f"接入用户本地无痕 Chrome ({cdp_url}) 复核 {entry_url} 的真实数据来源与接口",
+            purpose=f"接入用户本地无痕 Chrome ({cdp_url}) 复核 {entry_url} 的真实数据来源、分页与字段结构",
         )
         out_dir = Path(t_local["out_dir"])
         _pver, prompt_text = self.wb.get_ticket_prompt("probe", t_local["ticket_id"])
@@ -956,33 +1180,75 @@ class CollaborativeOrchestrator:
         except Exception as exc:
             cdp_res = {"ok": False, "error": f"连接本地无痕 Chrome CDP ({cdp_url}) 失败：{exc}", "needs_local_browser": True}
 
-        plan = {
-            "ok": bool(cdp_res.get("ok")),
-            "source_label": "user_local_incognito_chrome",
-            "incognito_confirmed": True,
-            "cdp_url": cdp_url,
-            "entry_url": entry_url,
-            "result": cdp_res,
-        }
-        write_json(out_dir / "plan_local_cdp.json", plan)
-
         if cdp_res.get("ok"):
-            fb_dec = f"本地无痕 Chrome CDP 探测成功：捕获 {cdp_res.get('captured_item_count')} 条记录（声明总数 {cdp_res.get('declared_total')}）。"
-            fb_bas = f"通过本地真实 Google Chrome ({cdp_res.get('browser')}) 无痕模式抓取到真实列表数据，已落盘样例与接口清单。"
+            p1_cnt = int(cdp_res.get("captured_item_count") or 0)
+            p2_cnt = int(cdp_res.get("page2_item_count") or 0)
+            p2_ok = bool(cdp_res.get("page2_verified")) or (
+                cdp_res.get("declared_total") is not None and p1_cnt >= int(cdp_res["declared_total"])
+            )
+            plan: dict[str, Any] = {
+                "ok": True,
+                "ready_for_build": is_mokahr and p2_ok,
+                "source_label": "user_local_incognito_chrome",
+                "incognito_confirmed": True,
+                "cdp_url": cdp_url,
+                "entry_url": entry_url,
+                "ats_detected": "mokahr_spa" if is_mokahr else "spa_xhr_captured",
+                "templates_used": ["probe/composite/local_incognito_cdp/v1"],
+                "required_capabilities": ["http", "headed_cdp"],
+                "declared_total": cdp_res.get("declared_total"),
+                "captured_item_count": p1_cnt,
+                "page2_item_count": p2_cnt,
+                "page2_verified": p2_ok,
+                "sample_item": cdp_res.get("sample_item"),
+                "mapping_hint": cdp_res.get("mapping_hint") or {},
+                "result": cdp_res,
+            }
+            if is_mokahr:
+                plan["site_config"] = {
+                    "collection_mode": "mokahr_cdp",
+                    "base_url": entry_url.split("#", 1)[0].rstrip("/"),
+                    "entry_url": entry_url,
+                    "page_url_template": cdp_res.get("page_url_template"),
+                    "detail_url_template": cdp_res.get("detail_url_template", ""),
+                    "page_size": 30,
+                    "item_id_field": "id",
+                    "details_required": False,
+                    "pagination": {"mode": "hash_route_page", "max_pages": 40},
+                    "wait_batch_sec": 15.0,
+                    "delay_sec": 0.35,
+                }
+            write_json(out_dir / "plan.json", plan)
+            fb_dec = f"本地无痕 Chrome CDP 探测成功：首屏 {p1_cnt} 条（第 2 页 {p2_cnt} 条，声明总数 {cdp_res.get('declared_total')}）。"
+            fb_bas = f"通过本地真实 Google Chrome ({cdp_res.get('browser')}) 无痕模式抓取到真实列表数据并验证分页。"
             dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
             self.wb.record_decision(
-                session_id, role="probe", ticket_id=t_local["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan_local_cdp.json")]
+                session_id, role="probe", ticket_id=t_local["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
             )
+
+            if plan.get("ready_for_build") and not probe_only:
+                return self._continue_from_verified_plan(
+                    sid=session_id,
+                    target=target,
+                    plan=plan,
+                    probe_out_dir=out_dir,
+                    use_mock=False,
+                    cdp_url_override=cdp_url,
+                    use_llm=use_llm,
+                    activate=True,
+                )
+
             self.wb.record_decision(
                 session_id,
                 role="controller",
-                decision="本地无痕浏览器探测已取回真实样本与接口证据，待确认字段映射与运行环境后进入采集开发。",
-                basis=f"捕获记录 {cdp_res.get('captured_item_count')} 条，声明总数 {cdp_res.get('declared_total')}，需明确后续日常运行的浏览器/代理条件。",
-                artifact_refs=[str(out_dir / "plan_local_cdp.json")],
+                decision="本地无痕浏览器探测已取回真实样本与接口证据。",
+                basis=f"捕获记录 {p1_cnt} 条，声明总数 {cdp_res.get('declared_total')}。",
+                artifact_refs=[str(out_dir / "plan.json")],
             )
             self.wb.close_session(session_id, status="completed", summary={"local_cdp": cdp_res})
             return {"session_id": session_id, "status": "completed", "plan": plan}
 
+        write_json(out_dir / "plan_local_cdp.json", {"ok": False, "cdp_url": cdp_url, "result": cdp_res})
         err_msg = cdp_res.get("error") or cdp_res.get("nav_error") or "本地无痕 Chrome 未捕获到有效职位列表数据"
         self.wb.record_decision(
             session_id,
@@ -998,4 +1264,4 @@ class CollaborativeOrchestrator:
             active_role="probe",
             progress_message=f"本地无痕 Chrome 接入未成功：{err_msg}",
         )
-        return {"session_id": session_id, "status": "waiting_local_browser", "error": err_msg, "plan": plan}
+        return {"session_id": session_id, "status": "waiting_local_browser", "error": err_msg, "plan": cdp_res}

@@ -282,12 +282,18 @@ class SingBoxManager:
             return self.status()
 
     def _stop_unlocked(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+            if self._proc.stderr is not None:
+                try:
+                    self._proc.stderr.close()
+                except Exception:
+                    pass
         self._proc = None
 
     def stop(self) -> None:

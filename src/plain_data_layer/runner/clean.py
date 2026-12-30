@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from html import unescape
 import re
 from pathlib import Path
 from typing import Any
 
 from .utils import read_dotted_path, read_json, read_jsonl, write_jsonl
+
+
+def _strip_html_text(text: str) -> str:
+    s = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", text)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = unescape(s)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
 
 
 def _is_missing_value(val: Any) -> bool:
@@ -23,15 +32,35 @@ def _is_missing_value(val: Any) -> bool:
     return False
 
 
-def _normalize_value(val: Any, field_type: str) -> tuple[bool, Any, str | None]:
+def _normalize_value(val: Any, field_type: str, *, strip_html: bool = False) -> tuple[bool, Any, str | None]:
     """Normalize a non-missing value to the target type. Returns (ok, normalized, err)."""
     if field_type == "string":
         if isinstance(val, (dict, list)):
             return False, None, f"Cannot normalize {type(val).__name__} to string"
-        return True, str(val).strip(), None
+        text = str(val).strip()
+        if strip_html or ("<" in text and ">" in text and re.search(r"<(?:/?(?:p|div|br|li|ul|ol|span|strong|b|h[1-6])\b)", text, re.I)):
+            text = _strip_html_text(text)
+        return True, text, None
     if field_type == "string[]":
         if isinstance(val, list):
-            items = [str(x).strip() for x in val if x is not None and str(x).strip()]
+            items: list[str] = []
+            for x in val:
+                if x is None:
+                    continue
+                if isinstance(x, dict):
+                    part = str(
+                        x.get("city")
+                        or x.get("name")
+                        or x.get("label")
+                        or x.get("province")
+                        or x.get("country")
+                        or x.get("address")
+                        or ""
+                    ).strip()
+                else:
+                    part = str(x).strip()
+                if part and part not in items:
+                    items.append(part)
             return True, items, None
         if isinstance(val, str):
             parts = [p.strip() for p in re.split(r"[,，;/、]+", val) if p.strip()]
@@ -291,7 +320,7 @@ def run_clean(
                 anomalies_summary.append(anom)
                 continue
 
-            ok_norm, norm_val, norm_err = _normalize_value(raw_val, field_type)
+            ok_norm, norm_val, norm_err = _normalize_value(raw_val, field_type, strip_html=bool(rule.get("strip_html", False)))
             if not ok_norm:
                 record_out[field_name] = None
                 anom = {

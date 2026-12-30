@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any
@@ -28,41 +29,133 @@ class Workbench:
     def create_session(
         self,
         *,
-        title: str,
-        target: dict[str, Any],
+        title: str = "新协作会话",
+        target: dict[str, Any] | None = None,
         raw_input: dict[str, Any] | None = None,
         kind: str = "intake",
         linked_batch_id: str | None = None,
         linked_batch_dir: str | None = None,
         base_flow_version: str | None = None,
         initiated_by: str = "user",
+        status: str | None = None,
     ) -> dict[str, Any]:
         session_id = f"sess_{uuid.uuid4().hex[:12]}"
         sdir = self._sdir(session_id)
         sdir.mkdir(parents=True, exist_ok=True)
         ctrl_prompt = self.prompts.get_active_prompt("controller")
+        tgt = dict(target or {})
+        init_status = status or ("idle" if not tgt else "active")
 
         meta = {
             "session_id": session_id,
             "title": title,
-            "kind": kind,  # intake | revision
+            "kind": kind,  # intake | probe | revision
             "initiated_by": initiated_by,
-            "source_id": target.get("source_id", ""),
-            "domain": target.get("domain", ""),
-            "target_version": target.get("target_version", 1),
+            "source_id": tgt.get("source_id", ""),
+            "domain": tgt.get("domain", ""),
+            "target_version": tgt.get("target_version", 1),
             "controller_prompt_version": ctrl_prompt["version"],
             "linked_batch_id": linked_batch_id,
             "linked_batch_dir": linked_batch_dir,
             "base_flow_version": base_flow_version,
-            "status": "active",
+            "status": init_status,
+            "active_role": "",
+            "progress_message": "",
             "created_at": utc_now_iso(),
             "updated_at": utc_now_iso(),
         }
+        write_json(sdir / "session.json", meta)
+        write_json(sdir / "target.json", tgt)
+        if raw_input is not None:
+            write_json(sdir / "user_input_raw.json", raw_input)
+        return meta
+
+    def update_session_target(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        target: dict[str, Any],
+        raw_input: dict[str, Any] | None = None,
+        kind: str | None = None,
+    ) -> dict[str, Any]:
+        sdir = self._sdir(session_id)
+        if not (sdir / "session.json").exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = read_json(sdir / "session.json")
+        if title:
+            meta["title"] = title
+        if kind:
+            meta["kind"] = kind
+        meta["source_id"] = target.get("source_id", meta.get("source_id", ""))
+        meta["domain"] = target.get("domain", meta.get("domain", ""))
+        meta["target_version"] = target.get("target_version", meta.get("target_version", 1))
+        meta["updated_at"] = utc_now_iso()
         write_json(sdir / "session.json", meta)
         write_json(sdir / "target.json", target)
         if raw_input is not None:
             write_json(sdir / "user_input_raw.json", raw_input)
         return meta
+
+    def delete_session(self, session_id: str) -> dict[str, Any]:
+        sdir = self._sdir(session_id)
+        sf = sdir / "session.json"
+        if not sf.exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = read_json(sf)
+        if meta.get("status") == "running":
+            raise ValueError("运行中的会话无法直接删除，请先停止后再删除。")
+        shutil.rmtree(sdir)
+        return {"deleted": session_id}
+
+    def cancel_session(self, session_id: str) -> dict[str, Any]:
+        sdir = self._sdir(session_id)
+        sf = sdir / "session.json"
+        if not sf.exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = read_json(sf)
+        was_running = meta.get("status") in ("running", "active", "waiting_local_browser")
+        meta["status"] = "cancelled"
+        meta["active_role"] = ""
+        meta["progress_message"] = "用户已手动停止本会话"
+        meta["updated_at"] = utc_now_iso()
+        write_json(sf, meta)
+        append_jsonl(
+            sdir / "events.jsonl",
+            {
+                "type": "status",
+                "timestamp": meta["updated_at"],
+                "data": {"status": "cancelled", "active_role": "", "progress_message": meta["progress_message"]},
+            },
+        )
+        return {"session_id": session_id, "cancelled": was_running, "status": "cancelled"}
+
+    def record_user_message(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        task_kind: str = "onboard",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sdir = self._sdir(session_id)
+        if not (sdir / "session.json").exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        ts = utc_now_iso()
+        entry = {
+            "message_id": f"msg_{uuid.uuid4().hex[:10]}",
+            "session_id": session_id,
+            "role": "user",
+            "task_kind": task_kind,
+            "content": content.strip(),
+            "meta": dict(meta or {}),
+            "timestamp": ts,
+        }
+        append_jsonl(sdir / "events.jsonl", {"type": "user_message", "timestamp": ts, "data": entry})
+        smeta = read_json(sdir / "session.json")
+        smeta["updated_at"] = ts
+        write_json(sdir / "session.json", smeta)
+        return entry
 
     def list_sessions(self) -> list[dict[str, Any]]:
         out = []
@@ -70,8 +163,11 @@ class Workbench:
             sf = sdir / "session.json"
             if sf.exists():
                 m = read_json(sf)
-                m["decision_count"] = len(read_jsonl(sdir / "decisions.jsonl"))
-                m["ticket_count"] = len(read_jsonl(sdir / "dispatches.jsonl"))
+                dispatches = read_jsonl(sdir / "dispatches.jsonl")
+                decisions = read_jsonl(sdir / "decisions.jsonl")
+                m["decision_count"] = len(decisions)
+                m["ticket_count"] = len(dispatches)
+                m["ticket_ids"] = [d.get("ticket_id") for d in dispatches if d.get("ticket_id")]
                 out.append(m)
         out.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
         return out
@@ -80,12 +176,69 @@ class Workbench:
         sdir = self._sdir(session_id)
         if not (sdir / "session.json").exists():
             raise FileNotFoundError(f"Session not found: {session_id}")
+        session = read_json(sdir / "session.json")
+        target = read_json(sdir / "target.json") if (sdir / "target.json").exists() else {}
+        decisions = read_jsonl(sdir / "decisions.jsonl")
+        dispatches = read_jsonl(sdir / "dispatches.jsonl")
+        events = read_jsonl(sdir / "events.jsonl")
+
+        # Group specialist work cleanly by ticket_id for data-flow dual-pane Sub-Session Monitor
+        subsessions: dict[str, dict[str, Any]] = {}
+        subsession_order: list[str] = []
+        for t in dispatches:
+            tid = t["ticket_id"]
+            subsession_order.append(tid)
+            subsessions[tid] = {
+                "ticket_id": tid,
+                "role": t["target_role"],
+                "prompt_version": t.get("prompt_version", ""),
+                "purpose": t.get("purpose", ""),
+                "authorized_inputs": t.get("authorized_inputs", []),
+                "out_dir": t.get("out_dir", ""),
+                "created_at": t.get("created_at", ""),
+                "status": "running",
+                "decisions": [],
+                "artifacts": [],
+                "local_browser_requests": [],
+            }
+
+        for dec in decisions:
+            tid = dec.get("ticket_id")
+            if tid and tid in subsessions:
+                sub = subsessions[tid]
+                sub["decisions"].append(dec)
+                for ref in dec.get("artifact_refs") or []:
+                    if ref not in sub["artifacts"]:
+                        sub["artifacts"].append(ref)
+                text = (dec.get("body") or {}).get("decision", "")
+                if "等待" in text or "本地无痕" in text:
+                    sub["status"] = "waiting_local_browser"
+                elif any(k in text for k in ("阻断", "暂不", "未通过", "失败", "受限", "暂未通过")):
+                    sub["status"] = "blocked"
+                else:
+                    sub["status"] = "ok"
+
+        for ev in events:
+            if ev.get("type") == "local_browser_request":
+                tid = (ev.get("data") or {}).get("ticket_id")
+                if tid and tid in subsessions:
+                    subsessions[tid]["local_browser_requests"].append(ev["data"])
+                    if subsessions[tid]["status"] == "running":
+                        subsessions[tid]["status"] = "waiting_local_browser"
+
+        sess_status = session.get("status", "")
+        for tid, sub in subsessions.items():
+            if sub["status"] == "running" and sess_status in ("completed", "blocked", "error", "cancelled"):
+                sub["status"] = "ok" if sess_status == "completed" else sess_status
+
         return {
-            "session": read_json(sdir / "session.json"),
-            "target": read_json(sdir / "target.json") if (sdir / "target.json").exists() else {},
-            "decisions": read_jsonl(sdir / "decisions.jsonl"),
-            "dispatches": read_jsonl(sdir / "dispatches.jsonl"),
-            "events": read_jsonl(sdir / "events.jsonl"),
+            "session": session,
+            "target": target,
+            "decisions": decisions,
+            "dispatches": dispatches,
+            "events": events,
+            "subsession_order": subsession_order,
+            "subsessions": subsessions,
         }
 
     def record_decision(

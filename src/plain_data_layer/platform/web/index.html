@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>data-flow · B 阶段协作采集控制台</title>
+  <title>plain-data-layer · B 阶段协作采集控制台</title>
   <script>
     (function () {
       let mode = "light";
@@ -28,7 +28,7 @@
           <path d="M10 6.5h4M18 10v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
         </svg>
         <div>
-          <div class="brand-title">data-flow</div>
+          <div class="brand-title">plain-data-layer</div>
           <div class="brand-sub">B 阶段 · v0.5</div>
         </div>
       </div>
@@ -161,66 +161,85 @@
         </div>
       </section>
 
-      <!-- VIEW 3: AGENT WORKBENCH (data-flow style top strip + 2-pane live feed) -->
+      <!-- VIEW 3: AGENT WORKBENCH (data-flow dual-pane style: Topbar + Main Session / Sub-Session Monitor) -->
       <section id="view-workbench" class="view">
-        <div class="df-card wb-strip">
-          <div class="row-gap">
-            <span class="muted-xs" style="font-weight:600;">当前会话</span>
-            <strong id="timelineTitle">未选择会话</strong>
-            <span id="timelineStatusBadge" class="pill">空闲</span>
+        <div class="df-card agent-topbar-card">
+          <div class="agent-sess-controls">
+            <span class="agent-sess-label">当前会话</span>
+            <select id="agentSessionSelect" aria-label="会话记录"></select>
+            <button id="newAgentSessBtn" class="btn primary xs" title="新建空白主会话">+ 新建会话</button>
+            <button id="deleteAgentSessBtn" class="btn xs" title="删除当前非运行会话">删除</button>
+            <button id="stopAgentBtn" class="btn warn xs hidden" title="停止当前会话">停止</button>
+            <span id="agentSessStatusPill" class="pill">空闲</span>
             <span id="sseStatusBadge" class="pill pill-ok hidden"><span class="dot pulse"></span>实时流</span>
+            <span id="agentTargetPill" class="pill hidden"></span>
+            <span id="agentSessionIdPill" class="pill mono-pill hidden"></span>
+            <span id="agentElapsed" class="muted-xs" style="margin-left:auto;"></span>
           </div>
-          <div id="agentStageStrip" class="stepper"></div>
+          <div id="agentStageStrip" class="stage-strip"></div>
         </div>
 
-        <div class="split-workbench">
-          <div class="wb-left">
-            <div class="df-card pane wb-intake-pane">
-              <div class="pane-head">
-                <h2>提交新源接入</h2>
-                <button type="button" class="btn xs" onclick="previewTarget()">预览 target</button>
-              </div>
-              <div class="pane-scroll">
-                <form id="intakeForm" class="form-stack">
-                  <label>入口 URL
-                    <input id="inUrl" type="text" value="https://jobs.example.org/open" required />
-                  </label>
-                  <label>数据目标（自然语言描述）
-                    <textarea id="inGoal" rows="2">采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。</textarea>
-                  </label>
-                  <label>结构化样例（可选 JSON）
-                    <textarea id="inSample" rows="2" placeholder='{"job_id":"J01","title":"数据工程师","cities":["上海"],"require":"掌握 Python"}'></textarea>
-                  </label>
-                  <label class="inline-check">
-                    <input id="inUseLlm" type="checkbox" checked />
-                    <span>启用 7 角色真实 LLM 渠道协作</span>
-                  </label>
-                  <button id="intakeSubmitBtn" type="submit" class="btn primary sm">提交主控接入</button>
-                </form>
-                <pre id="targetPreview" class="code-box hidden" style="margin-top:8px;"></pre>
-              </div>
-            </div>
+        <div id="agentBlock" class="df-alert warn hidden" role="status"></div>
 
-            <div class="df-card pane wb-sessions-pane">
-              <div class="pane-head">
-                <h2>会话列表</h2>
-                <span id="sessionCountBadge" class="pill">0</span>
-              </div>
-              <div id="sessionList" class="pane-scroll stack-xs"></div>
-            </div>
-          </div>
-
-          <div class="df-card pane wb-right">
+        <div id="agentGrid" class="agent-grid">
+          <!-- Left: Main Session (User <-> Controller + Task Form) -->
+          <div class="df-card pane agent-pane">
             <div class="pane-head">
-              <h2>主控派单与专职实时监视</h2>
+              <div class="row-gap">
+                <h2>主会话</h2>
+                <span class="pill pill-accent" id="orchModelPill">controller</span>
+              </div>
               <div id="timelineProgress" class="muted-xs"></div>
             </div>
-            <div id="sessionTimeline" class="pane-scroll chat-feed">
-              <div class="empty-state">在左侧提交新源接入或选择一个历史会话，主控派单、专职 <code>decision / basis</code> 与本地无痕浏览器接入请求将实时流式呈现。</div>
+            <div id="mainChatFeed" class="pane-scroll chat-feed"></div>
+
+            <form id="taskForm" class="task-form" autocomplete="off">
+              <div class="task-head">
+                <div id="taskTabs" class="df-tabs task-tabs" role="group" aria-label="任务模板">
+                  <button type="button" class="subtab active" data-kind="onboard">接入新数据源</button>
+                  <button type="button" class="subtab" data-kind="probe">单独探测</button>
+                  <button type="button" class="subtab" data-kind="warn">复核告警</button>
+                  <button type="button" class="subtab" data-kind="follow">补充 / 追问</button>
+                </div>
+                <label class="inline-check muted-xs" style="margin-left:auto;">
+                  <input id="inUseLlm" type="checkbox" checked />
+                  <span>启用 7 角色 LLM</span>
+                </label>
+              </div>
+              <div id="taskFields" class="task-fields"></div>
+              <pre id="targetPreview" class="code-box hidden" style="margin:6px 0;"></pre>
+              <div class="task-foot">
+                <span id="taskHint" class="muted-xs" style="margin-right:auto;"></span>
+                <button type="button" id="previewTargetBtn" class="btn xs" onclick="previewTarget()">预览 target</button>
+                <button type="button" id="taskResetBtn" class="btn xs">清空</button>
+                <button type="submit" id="intakeSubmitBtn" class="btn primary sm">提交到主会话</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Right: Sub-Sessions Monitor (Ticket Tabs + Specialist Execution & Decision/Basis) -->
+          <div class="df-card pane agent-pane">
+            <div class="pane-head">
+              <div class="row-gap">
+                <h2>子会话</h2>
+                <span id="subActiveBadge" class="pill">等待派发</span>
+              </div>
+              <button type="button" class="btn xs" onclick="openHandoffFilesModal()">交接文件</button>
             </div>
+            <div id="subSessionTabs" class="sub-tabs" role="group" aria-label="工单子会话"></div>
+            <div id="subChatFeed" class="pane-scroll chat-feed"></div>
           </div>
         </div>
       </section>
+
+      <!-- Handoff Files Modal -->
+      <dialog id="handoffFilesDialog" class="df-dialog">
+        <div class="pane-head">
+          <h2 id="handoffFilesTitle">交接文件</h2>
+          <button class="btn xs" onclick="document.getElementById('handoffFilesDialog').close()">关闭</button>
+        </div>
+        <div id="handoffFilesBody" class="pane-scroll stack-sm"></div>
+      </dialog>
 
       <!-- VIEW 4: CONFIG & TEMPLATES -->
       <section id="view-config" class="view">

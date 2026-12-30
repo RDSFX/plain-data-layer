@@ -1,9 +1,13 @@
 let stateCache = null;
 let promptsCache = {};
+let llmCache = null;
 let selectedBatch = null;
 let selectedSession = null;
+let currentSessionDetail = null;
+let selectedTicketId = "";
+let activeTaskKind = "onboard";
 let activeEventSource = null;
-let renderedEventCount = 0;
+let sseRefreshTimer = null;
 
 const VIEW_META = {
   pipelines: ["流水线", "双端统一流程包 · 告警不自动唤起 Agent"],
@@ -23,14 +27,24 @@ const ROLE_NAMES = {
   inspect: "数据体检 inspect",
 };
 
+const ROLE_SHORT = {
+  controller: "主控",
+  probe: "探测",
+  build: "开发",
+  schedule: "调度",
+  execute: "实施",
+  clean: "清洗",
+  inspect: "体检",
+};
+
 const STAGE_ROLES = [
   ["controller", "主控"],
-  ["probe", "探测"],
-  ["build", "开发"],
-  ["schedule", "调度"],
-  ["execute", "实施"],
-  ["clean", "清洗"],
-  ["inspect", "体检"],
+  ["probe", "站点探测"],
+  ["build", "采集开发"],
+  ["schedule", "串并决策"],
+  ["clean", "清洗规范"],
+  ["execute", "采集实施"],
+  ["inspect", "数据体检"],
 ];
 
 async function api(path, opts = {}) {
@@ -86,14 +100,17 @@ function switchView(view) {
   const [t, d] = VIEW_META[view] || [view, ""];
   document.getElementById("viewTitle").textContent = t;
   document.getElementById("viewDesc").textContent = d;
+  if (view === "workbench" && !selectedSession) {
+    initWorkbenchSession();
+  }
 }
 
 document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
-document.querySelectorAll(".subtab").forEach((btn) => {
+document.querySelectorAll("#view-config .subtab").forEach((btn) => {
   btn.addEventListener("click", () => {
     const target = btn.dataset.subtab;
-    document.querySelectorAll(".subtab").forEach((x) => x.classList.toggle("active", x.dataset.subtab === target));
-    document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${target}`));
+    document.querySelectorAll("#view-config .subtab").forEach((x) => x.classList.toggle("active", x.dataset.subtab === target));
+    document.querySelectorAll("#view-config .subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${target}`));
   });
 });
 document.getElementById("refreshBtn").addEventListener("click", refreshAll);
@@ -350,32 +367,222 @@ async function initiateRevision(sourceId, batchId) {
   switchView("workbench");
 }
 
-/* ---------------- Agent Workbench + Live SSE + Local Incognito Chrome Attach ---------------- */
-function renderStageStrip(events, status, activeRole) {
-  const seen = new Set();
-  for (const ev of events || []) {
-    if (ev.type === "dispatch" && ev.data && ev.data.target_role) seen.add(ev.data.target_role);
-    if (ev.type === "decision" && ev.data && ev.data.role) seen.add(ev.data.role);
+/* ---------------- Agent Workbench (data-flow Dual-Pane Style + Ticket IDs + Session CRUD + SSE) ---------------- */
+const TASK_META = {
+  onboard: { hint: "接入新源并完成探测 → 开发 → 调度 → 清洗 → 双端验收交付。", submit: "提交接入到主会话" },
+  probe: { hint: "仅派发站点探测验证入口、分页与最小依赖，不发布流程包。", submit: "提交单独探测" },
+  warn: { hint: "人工针对已有数据源发起告警或字段缺失排查。", submit: "提交复核任务" },
+  follow: { hint: "在当前会话中补充信息或向主控 controller 提问。", submit: "发送追问" },
+};
+
+function renderTaskFields() {
+  document.querySelectorAll("#taskTabs .subtab").forEach((b) => b.classList.toggle("active", b.dataset.kind === activeTaskKind));
+  const meta = TASK_META[activeTaskKind] || TASK_META.onboard;
+  document.getElementById("taskHint").textContent = meta.hint;
+  document.getElementById("intakeSubmitBtn").textContent = meta.submit;
+  document.getElementById("previewTargetBtn").classList.toggle("hidden", !["onboard", "probe"].includes(activeTaskKind));
+  document.getElementById("targetPreview").classList.add("hidden");
+
+  const box = document.getElementById("taskFields");
+  if (activeTaskKind === "onboard" || activeTaskKind === "probe") {
+    box.innerHTML = `
+      <label class="task-field">入口 URL
+        <input id="inUrl" type="text" value="https://apply.careers.dji.com/social-recruitment/dji/170070#/" placeholder="https://..." required />
+      </label>
+      <label class="task-field">数据源 ID（可选，自动识别）
+        <input id="inSourceId" type="text" placeholder="例如 dji_jobs（留空自动推导）" />
+      </label>
+      <label class="task-field wide">数据目标（自然语言描述）
+        <textarea id="inGoal" rows="2">采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。</textarea>
+      </label>
+      <label class="task-field wide">结构化样例 JSON（可选）
+        <textarea id="inSample" rows="1" placeholder='{"job_id":"J01","title":"数据工程师","cities":["深圳"],"require":"掌握 Python"}'></textarea>
+      </label>
+    `;
+  } else if (activeTaskKind === "warn") {
+    const sources = (stateCache?.domains || []).flatMap((d) => d.sources || []);
+    const opts = sources.map((s) => `<option value="${esc(s.source_id)}">${esc(s.source_id)} (${esc(s.domain)})</option>`).join("");
+    box.innerHTML = `
+      <label class="task-field">数据源
+        <select id="inWarnSource">${opts || '<option value="">暂无已注册数据源</option>'}</select>
+      </label>
+      <label class="task-field">关注字段（可选）
+        <input id="inWarnField" type="text" placeholder="例如 require, cities" />
+      </label>
+      <label class="task-field wide">异常说明
+        <textarea id="inNotes" rows="2" placeholder="描述需要人工复核的异常批次、字段缺失或故障现象" required></textarea>
+      </label>
+    `;
+  } else {
+    box.innerHTML = `
+      <label class="task-field wide">补充说明 / 追问主控
+        <textarea id="inNotes" rows="2" placeholder="输入补充上下文、修改约束，或向主控 controller 提问..." required></textarea>
+      </label>
+    `;
   }
-  document.getElementById("agentStageStrip").innerHTML = STAGE_ROLES.map(([role, label]) => {
+  if (!currentSessionDetail?.subsession_order?.length) renderExpectedFlow();
+}
+
+document.getElementById("taskTabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-kind]");
+  if (!btn) return;
+  activeTaskKind = btn.dataset.kind;
+  renderTaskFields();
+});
+
+document.getElementById("taskResetBtn").addEventListener("click", () => {
+  renderTaskFields();
+});
+
+document.getElementById("newAgentSessBtn").addEventListener("click", createNewAgentSession);
+document.getElementById("deleteAgentSessBtn").addEventListener("click", deleteCurrentAgentSession);
+document.getElementById("stopAgentBtn").addEventListener("click", cancelCurrentAgentSession);
+document.getElementById("agentSessionSelect").addEventListener("change", (e) => {
+  if (e.target.value) openSession(e.target.value);
+});
+
+async function initWorkbenchSession() {
+  const data = await api("/api/agent/sessions");
+  const sessions = data.sessions || [];
+  renderSessions(sessions);
+  if (sessions.length) {
+    await openSession(sessions[0].session_id);
+  } else {
+    await createNewAgentSession();
+  }
+}
+
+async function createNewAgentSession() {
+  try {
+    const sess = await api("/api/agent/sessions", { method: "POST", body: JSON.stringify({ title: "新协作会话" }) });
+    activeTaskKind = "onboard";
+    await refreshSessionsOnly();
+    await openSession(sess.session_id);
+  } catch (err) {
+    alert("新建会话失败：" + err.message);
+  }
+}
+
+async function deleteCurrentAgentSession() {
+  if (!selectedSession) return;
+  const s = currentSessionDetail?.session;
+  if (s && s.status === "running") {
+    alert("运行中的会话无法直接删除，请先点击【停止】后再删除。");
+    return;
+  }
+  if (!confirm(`确定删除会话「${s?.title || selectedSession}」(${selectedSession})？删除后无法恢复。`)) return;
+  try {
+    await api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}`, { method: "DELETE" });
+    closeEventStream();
+    selectedSession = null;
+    currentSessionDetail = null;
+    selectedTicketId = "";
+    const data = await api("/api/agent/sessions");
+    const sessions = data.sessions || [];
+    renderSessions(sessions);
+    if (sessions.length) {
+      await openSession(sessions[0].session_id);
+    } else {
+      await createNewAgentSession();
+    }
+  } catch (err) {
+    alert("删除会话失败：" + err.message);
+  }
+}
+
+async function cancelCurrentAgentSession() {
+  if (!selectedSession) return;
+  if (!confirm("确定停止当前会话？")) return;
+  try {
+    await api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}/cancel`, { method: "POST", body: "{}" });
+    await openSession(selectedSession);
+  } catch (err) {
+    alert("停止会话失败：" + err.message);
+  }
+}
+
+function renderStageStrip(detail) {
+  const strip = document.getElementById("agentStageStrip");
+  const s = detail?.session || {};
+  const events = detail?.events || [];
+  if (!events.length) {
+    strip.innerHTML = "";
+    return;
+  }
+  const doneRoles = new Set();
+  const blockedRoles = new Set();
+  for (const ev of events) {
+    if (ev.type === "decision" && ev.data?.role) {
+      const text = (ev.data.body || {}).decision || "";
+      if (/阻断|暂不|未通过|失败|等待用户接入/i.test(text)) blockedRoles.add(ev.data.role);
+      else doneRoles.add(ev.data.role);
+    }
+  }
+  const isProbeOnly = s.kind === "probe";
+  const stages = isProbeOnly ? STAGE_ROLES.slice(0, 2) : STAGE_ROLES;
+  strip.innerHTML = stages.map(([role, label], idx) => {
     let cls = "";
-    if (status === "running" && activeRole === role) cls = "running";
-    else if (status === "waiting_local_browser" && role === "probe") cls = "warn";
-    else if (seen.has(role)) cls = "ok";
-    return `<span class="step-chip ${cls}">${label}</span>`;
+    let icon = String(idx + 1);
+    if (s.status === "running" && s.active_role === role) {
+      cls = "step-running";
+    } else if (s.status === "waiting_local_browser" && role === "probe") {
+      cls = "step-warn"; icon = "!";
+    } else if (s.status === "error" && s.active_role === role) {
+      cls = "step-fail"; icon = "!";
+    } else if (blockedRoles.has(role) && !doneRoles.has(role)) {
+      cls = "step-warn"; icon = "!";
+    } else if (doneRoles.has(role)) {
+      cls = "step-ok"; icon = "✓";
+    }
+    return `<span class="stage-step ${cls}"><i>${icon}</i>${esc(label)}</span>`;
   }).join("");
+}
+
+function renderExpectedFlow() {
+  const feed = document.getElementById("subChatFeed");
+  const badge = document.getElementById("subActiveBadge");
+  document.getElementById("subSessionTabs").innerHTML = "";
+  badge.className = "pill";
+  badge.textContent = "等待派发";
+
+  if (activeTaskKind === "follow") {
+    feed.innerHTML = '<div class="empty-state">当前为补充 / 追问模式，由主控直接答复，按需再派发专职工单。</div>';
+    return;
+  }
+  const roles = activeTaskKind === "probe"
+    ? ["probe"]
+    : activeTaskKind === "warn"
+    ? ["clean", "probe", "inspect"]
+    : ["probe", "build", "schedule", "clean", "execute", "inspect"];
+  const desc = activeTaskKind === "probe"
+    ? "仅验证入口、分页与最小运行依赖（必要时自动切换云端有头 Chrome CDP 或请求本地无痕 Chrome），不发布流程包。"
+    : "主控按阶段派发独立工单（每个工单锁定提示词版本与工单号 tkt_*），最终通过双端（平台 + 独立 CLI）零模型复验后交付。";
+
+  feed.innerHTML = `
+    <div style="font-weight:600;font-size:13px;">预计派发的专职 Agent（含工单号追踪）</div>
+    ${roles.map((r) => `
+      <div class="role-preview-row">
+        <span class="role-badge role-${r}">${esc(ROLE_SHORT[r] || r)}</span>
+        <div style="min-width:0;">
+          <div style="font-weight:600;font-size:13px;">${esc(ROLE_NAMES[r] || r)}</div>
+          <div class="muted-xs">agents/${esc(r)}/work/tkt_${esc(r)}_*</div>
+        </div>
+      </div>`).join("")}
+    <div class="muted-xs">${esc(desc)}</div>
+  `;
 }
 
 async function previewTarget() {
   try {
     let sample = null;
-    const rawSample = document.getElementById("inSample").value.trim();
+    const rawSample = (document.getElementById("inSample")?.value || "").trim();
     if (rawSample) sample = JSON.parse(rawSample);
     const res = await api("/api/agent/target/normalize", {
       method: "POST",
       body: JSON.stringify({
-        url: document.getElementById("inUrl").value,
-        goal_text: document.getElementById("inGoal").value,
+        url: document.getElementById("inUrl")?.value || "",
+        goal_text: document.getElementById("inGoal")?.value || "",
+        source_id: (document.getElementById("inSourceId")?.value || "").trim() || null,
         structured_sample: sample,
       }),
     });
@@ -387,32 +594,46 @@ async function previewTarget() {
   }
 }
 
-document.getElementById("intakeForm").addEventListener("submit", async (e) => {
+document.getElementById("taskForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const submitBtn = document.getElementById("intakeSubmitBtn");
   submitBtn.disabled = true;
-  submitBtn.textContent = "已派发...";
   try {
-    let sample = null;
-    const rawSample = document.getElementById("inSample").value.trim();
-    if (rawSample) sample = JSON.parse(rawSample);
-    const res = await api("/api/agent/intake", {
+    if (!selectedSession) {
+      await createNewAgentSession();
+    }
+    const useLlm = document.getElementById("inUseLlm").checked;
+    let payload = { task_kind: activeTaskKind, use_llm: useLlm };
+
+    if (activeTaskKind === "onboard" || activeTaskKind === "probe") {
+      let sample = null;
+      const rawSample = (document.getElementById("inSample")?.value || "").trim();
+      if (rawSample) sample = JSON.parse(rawSample);
+      payload.url = (document.getElementById("inUrl")?.value || "").trim();
+      payload.source_id = (document.getElementById("inSourceId")?.value || "").trim();
+      payload.goal_text = (document.getElementById("inGoal")?.value || "").trim();
+      payload.structured_sample = sample;
+    } else if (activeTaskKind === "warn") {
+      payload.source_id = document.getElementById("inWarnSource")?.value || "";
+      const f = (document.getElementById("inWarnField")?.value || "").trim();
+      const notes = (document.getElementById("inNotes")?.value || "").trim();
+      payload.content = f ? `关注字段：${f}\n${notes}` : notes;
+    } else {
+      payload.content = (document.getElementById("inNotes")?.value || "").trim();
+    }
+
+    await api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}/message`, {
       method: "POST",
-      body: JSON.stringify({
-        url: document.getElementById("inUrl").value,
-        goal_text: document.getElementById("inGoal").value,
-        structured_sample: sample,
-        use_llm: document.getElementById("inUseLlm").checked,
-        async: true,
-      }),
+      body: JSON.stringify(payload),
     });
+    activeTaskKind = "follow";
+    renderTaskFields();
     await refreshSessionsOnly();
-    await openSession(res.session_id);
+    await openSession(selectedSession);
   } catch (err) {
-    alert("提交接入失败：" + err.message);
+    alert("提交失败：" + err.message);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = "提交主控接入";
   }
 });
 
@@ -422,24 +643,26 @@ async function refreshSessionsOnly() {
 }
 
 function renderSessions(sessions) {
-  document.getElementById("sessionCountBadge").textContent = sessions.length;
-  const el = document.getElementById("sessionList");
-  el.innerHTML = sessions.length
-    ? sessions.map((s) => `
-      <div class="list-item ${selectedSession === s.session_id ? "selected" : ""}" onclick="openSession('${esc(s.session_id)}')">
-        <div style="min-width:0;">
-          <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(s.title)}</div>
-          <div class="muted-xs">派单 ${s.ticket_count} · 判断 ${s.decision_count} · ${esc((s.updated_at || "").slice(11, 19))}</div>
-        </div>
-        ${pillForSessionStatus(s.status, s.active_role)}
-      </div>`).join("")
-    : '<div class="muted-xs">暂无协作会话。</div>';
+  const sel = document.getElementById("agentSessionSelect");
+  if (!sel) return;
+  sel.innerHTML = sessions.length
+    ? sessions.map((s) => `<option value="${esc(s.session_id)}">${esc(s.title)} (${s.ticket_count || 0} 工单 · ${esc(s.status || "idle")})</option>`).join("")
+    : '<option value="">暂无会话</option>';
+  if (selectedSession && sessions.some((s) => s.session_id === selectedSession)) {
+    sel.value = selectedSession;
+  } else if (sessions.length && !selectedSession) {
+    sel.value = sessions[0].session_id;
+  }
 }
 
 function closeEventStream() {
   if (activeEventSource) {
     activeEventSource.close();
     activeEventSource = null;
+  }
+  if (sseRefreshTimer) {
+    clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = null;
   }
   const sseEl = document.getElementById("sseStatusBadge");
   if (sseEl) sseEl.classList.add("hidden");
@@ -454,9 +677,9 @@ function copyText(text, btn) {
 }
 
 async function attachLocalBrowser(sid) {
-  const cdpInput = document.getElementById(`localCdpUrl-${sid}`);
-  const chk = document.getElementById(`localIncogChk-${sid}`);
-  const btn = document.getElementById(`localAttachBtn-${sid}`);
+  const cdpInput = document.querySelector(`[data-local-cdp="${sid}"]`);
+  const chk = document.querySelector(`[data-local-incog="${sid}"]`);
+  const btn = document.querySelector(`[data-local-btn="${sid}"]`);
   if (!chk || !chk.checked) {
     alert("请先勾选确认：已以【无痕模式 --incognito】启动本地真实 Google Chrome。");
     return;
@@ -479,131 +702,314 @@ async function attachLocalBrowser(sid) {
   }
 }
 
-function buildEventHtml(ev, sid) {
-  const ts = esc((ev.timestamp || "").slice(11, 19));
-  if (ev.type === "dispatch") {
-    const t = ev.data || {};
-    return `<div class="result-card dispatch">
-      <div class="row-gap" style="justify-content:space-between;">
-        <div><strong>派单 → ${esc(ROLE_NAMES[t.target_role] || t.target_role)}</strong> <span class="pill">prompt ${esc(t.prompt_version)}</span></div>
-        <span class="muted-xs">${ts} · ${esc(t.ticket_id)}</span>
-      </div>
-      <div class="muted-sm">目的：${esc(t.purpose)}</div>
-    </div>`;
+function buildLocalBrowserCardHtml(d, sid) {
+  const cmds = d.commands || {};
+  const winCmd = cmds.windows_powershell || "";
+  const tunCmd = cmds.ssh_reverse_tunnel || "";
+  return `<div class="local-browser-card">
+    <h3>请求接入用户本地 Google Chrome（无痕模式 --incognito）${d.ticket_id ? ` <span class="ticket-code">${esc(d.ticket_id)}</span>` : ""}</h3>
+    <div class="muted-sm"><strong>云端受阻原因：</strong>${esc(d.reason || "云端有头 CDP 无法访问目标页面")}</div>
+    <div class="muted-xs">Step 1 · 本机以无痕模式启动真实 Google Chrome（Windows PowerShell）：</div>
+    <div class="cmd-copy-row">
+      <pre class="code-box">${esc(winCmd)}</pre>
+      <button type="button" class="btn xs" onclick='copyText(${JSON.stringify(winCmd)}, this)'>复制</button>
+    </div>
+    <div class="muted-xs">Step 2 · 建立 SSH 反向隧道映射至云端：</div>
+    <div class="cmd-copy-row">
+      <pre class="code-box">${esc(tunCmd)}</pre>
+      <button type="button" class="btn xs" onclick='copyText(${JSON.stringify(tunCmd)}, this)'>复制</button>
+    </div>
+    <div class="row-gap">
+      <input data-local-cdp="${esc(sid)}" type="text" value="${esc(d.default_cdp_url || "http://127.0.0.1:19222")}" style="flex:1;min-width:190px;" />
+      <label class="inline-check" style="font-size:12px;">
+        <input data-local-incog="${esc(sid)}" type="checkbox" /> 已确认以无痕模式（--incognito）启动
+      </label>
+      <button type="button" data-local-btn="${esc(sid)}" class="btn primary sm" onclick="attachLocalBrowser('${esc(sid)}')">已启动本地无痕 Chrome，继续探测</button>
+    </div>
+  </div>`;
+}
+
+function focusTicket(ticketId) {
+  selectedTicketId = ticketId;
+  renderMainSessionPane();
+  renderSubSessionPane();
+}
+
+function renderMainSessionPane() {
+  const detail = currentSessionDetail;
+  if (!detail) return;
+  const s = detail.session || {};
+  const events = detail.events || [];
+  const subs = detail.subsessions || {};
+  const feed = document.getElementById("mainChatFeed");
+  const grid = document.getElementById("agentGrid");
+
+  const isEmpty = events.length === 0;
+  grid.classList.toggle("new-task", isEmpty);
+  if (isEmpty) {
+    feed.innerHTML = "";
+    return;
   }
-  if (ev.type === "decision") {
-    const dec = ev.data || {};
+
+  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 70;
+  const parts = [];
+  for (const ev of events) {
+    const ts = esc((ev.timestamp || "").slice(11, 19));
+    if (ev.type === "user_message") {
+      const m = ev.data || {};
+      parts.push(`<div class="msg-row user">
+        <div class="msg-meta"><strong>你</strong><span class="pill">${esc(m.task_kind || "task")}</span><span>${ts}</span></div>
+        <div class="msg-bubble">${esc(m.content || "")}</div>
+      </div>`);
+    } else if (ev.type === "dispatch") {
+      const t = ev.data || {};
+      const sub = subs[t.ticket_id] || {};
+      const chosen = selectedTicketId === t.ticket_id ? "chosen" : "";
+      const lastDec = (sub.decisions || [])[sub.decisions?.length - 1];
+      const summary = lastDec ? (lastDec.body || {}).decision : t.purpose;
+      parts.push(`<button type="button" class="handoff-card ${chosen}" onclick="focusTicket('${esc(t.ticket_id)}')">
+        <span class="role-badge role-${esc(t.target_role)}">${esc(ROLE_SHORT[t.target_role] || t.target_role)}</span>
+        <div class="handoff-body">
+          <div class="row-gap">
+            <strong>${esc(ROLE_NAMES[t.target_role] || t.target_role)}</strong>
+            <span class="ticket-code">${esc(t.ticket_id)}</span>
+            <span class="pill">prompt ${esc(t.prompt_version)}</span>
+          </div>
+          <div class="muted-sm">${esc(summary || "")}</div>
+        </div>
+        ${pillForSessionStatus(sub.status === "ok" ? "completed" : sub.status)}
+      </button>`);
+    } else if (ev.type === "decision" && ev.data?.role === "controller") {
+      const dec = ev.data;
+      const body = dec.body || {};
+      const isBlocked = /阻断|暂不|未通过|等待用户接入/i.test(body.decision || "");
+      const refs = (dec.artifact_refs || []).length
+        ? `<div class="muted-xs" style="margin-top:4px;">产物：${dec.artifact_refs.map((r) => `<code>${esc(r.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
+        : "";
+      parts.push(`<div class="result-card decision ${isBlocked ? "blocked" : ""}">
+        <div class="row-gap" style="justify-content:space-between;">
+          <div class="row-gap"><strong>主控 controller</strong><span class="pill">prompt ${esc(dec.prompt_version)}</span></div>
+          <span class="muted-xs">${ts}</span>
+        </div>
+        <div><strong>decision：</strong>${esc(body.decision)}</div>
+        <div class="muted-sm"><strong>basis：</strong>${esc(body.basis)}</div>
+        ${refs}
+      </div>`);
+    } else if (ev.type === "local_browser_request") {
+      parts.push(buildLocalBrowserCardHtml(ev.data || {}, s.session_id));
+    }
+  }
+  feed.innerHTML = parts.join("") || '<div class="empty-state">会话已启动，等待事件...</div>';
+  if (atBottom) feed.scrollTop = feed.scrollHeight;
+}
+
+function renderSubSessionPane() {
+  const detail = currentSessionDetail;
+  if (!detail) return;
+  const order = detail.subsession_order || [];
+  const subs = detail.subsessions || {};
+  const tabsEl = document.getElementById("subSessionTabs");
+  const feedEl = document.getElementById("subChatFeed");
+  const badgeEl = document.getElementById("subActiveBadge");
+
+  if (!order.length) {
+    renderExpectedFlow();
+    return;
+  }
+  if (!selectedTicketId || !subs[selectedTicketId]) {
+    selectedTicketId = order[order.length - 1];
+  }
+
+  tabsEl.innerHTML = order.map((tid) => {
+    const sub = subs[tid];
+    const active = tid === selectedTicketId;
+    return `<button type="button" class="sub-tab ${active ? "active" : ""}" onclick="focusTicket('${esc(tid)}')">
+      <span class="st-dot ${esc(sub.status || "running")}"></span>
+      <span>${esc(ROLE_SHORT[sub.role] || sub.role)}</span>
+      <code>${esc(tid)}</code>
+    </button>`;
+  }).join("");
+
+  const cur = subs[selectedTicketId];
+  badgeEl.className = "pill " + (cur.status === "ok" ? "pill-ok" : cur.status === "running" ? "pill-accent" : "pill-warn");
+  badgeEl.textContent = `${cur.role} · ${cur.ticket_id}`;
+
+  const inputsHtml = (cur.authorized_inputs || []).length
+    ? `<div class="muted-xs" style="margin-top:4px;">授权输入：${cur.authorized_inputs.map((f) => `<code>${esc(f.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
+    : "";
+
+  const cards = [];
+  cards.push(`<div class="row-gap" style="justify-content:space-between;padding:2px 0;">
+    <div class="row-gap">
+      <span class="role-badge role-${esc(cur.role)}">${esc(ROLE_SHORT[cur.role] || cur.role)}</span>
+      <div>
+        <div style="font-weight:600;">${esc(ROLE_NAMES[cur.role] || cur.role)}</div>
+        <div class="row-gap"><span class="ticket-code">${esc(cur.ticket_id)}</span><span class="pill">prompt ${esc(cur.prompt_version)}</span></div>
+      </div>
+    </div>
+    ${pillForSessionStatus(cur.status === "ok" ? "completed" : cur.status)}
+  </div>`);
+
+  cards.push(`<div class="msg-row user">
+    <div class="msg-meta"><strong>主控下达工单</strong><span class="ticket-code">${esc(cur.ticket_id)}</span><span>${esc((cur.created_at || "").slice(11, 19))}</span></div>
+    <div class="msg-bubble">${esc(cur.purpose || "")}${inputsHtml}</div>
+  </div>`);
+
+  for (const dec of cur.decisions || []) {
     const body = dec.body || {};
-    const isBlocked = /阻断|暂不|blocked|未通过|等待用户接入/i.test(body.decision || "");
+    const isBlocked = /阻断|暂不|未通过|失败|等待用户接入/i.test(body.decision || "");
     const refs = (dec.artifact_refs || []).length
-      ? `<div class="muted-xs">产物：${dec.artifact_refs.map((r) => `<code>${esc(r.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
+      ? `<div class="muted-xs" style="margin-top:4px;">产出文件：${dec.artifact_refs.map((r) => `<code>${esc(r.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
       : "";
-    return `<div class="result-card decision ${isBlocked ? "blocked" : ""}">
+    cards.push(`<div class="result-card decision ${isBlocked ? "blocked" : ""}">
       <div class="row-gap" style="justify-content:space-between;">
-        <div><strong>${esc(ROLE_NAMES[dec.role] || dec.role)}</strong> <span class="pill">prompt ${esc(dec.prompt_version)}</span></div>
-        <span class="muted-xs">${ts}</span>
+        <div class="row-gap"><strong>回传主控 · decision / basis</strong><span class="ticket-code">${esc(dec.ticket_id || cur.ticket_id)}</span></div>
+        <span class="muted-xs">${esc((dec.timestamp || "").slice(11, 19))}</span>
       </div>
       <div><strong>decision：</strong>${esc(body.decision)}</div>
       <div class="muted-sm"><strong>basis：</strong>${esc(body.basis)}</div>
       ${refs}
-    </div>`;
+    </div>`);
   }
-  if (ev.type === "local_browser_request") {
-    const d = ev.data || {};
-    const cmds = d.commands || {};
-    const winCmd = cmds.windows_powershell || "";
-    const tunCmd = cmds.ssh_reverse_tunnel || "";
-    return `<div class="local-browser-card">
-      <h3>请求接入用户本地 Google Chrome（无痕模式 --incognito）</h3>
-      <div class="muted-sm"><strong>云端受阻原因：</strong>${esc(d.reason || "云端有头 CDP 无法访问目标页面")}</div>
-      <div class="muted-xs">Step 1 · 本机以无痕模式启动真实 Google Chrome（Windows PowerShell）：</div>
-      <div class="cmd-copy-row">
-        <pre class="code-box">${esc(winCmd)}</pre>
-        <button class="btn xs" onclick='copyText(${JSON.stringify(winCmd)}, this)'>复制</button>
-      </div>
-      <div class="muted-xs">Step 2 · 建立 SSH 反向隧道映射至云端：</div>
-      <div class="cmd-copy-row">
-        <pre class="code-box">${esc(tunCmd)}</pre>
-        <button class="btn xs" onclick='copyText(${JSON.stringify(tunCmd)}, this)'>复制</button>
-      </div>
-      <div class="row-gap">
-        <input id="localCdpUrl-${esc(sid)}" type="text" value="${esc(d.default_cdp_url || "http://127.0.0.1:19222")}" style="flex:1;min-width:190px;" />
-        <label class="inline-check" style="font-size:12px;">
-          <input id="localIncogChk-${esc(sid)}" type="checkbox" /> 已确认以无痕模式（--incognito）启动
-        </label>
-        <button id="localAttachBtn-${esc(sid)}" class="btn primary sm" onclick="attachLocalBrowser('${esc(sid)}')">已启动本地无痕 Chrome，继续探测</button>
-      </div>
-    </div>`;
+
+  for (const req of cur.local_browser_requests || []) {
+    cards.push(buildLocalBrowserCardHtml(req, detail.session.session_id));
   }
-  if (ev.type === "status") {
-    const d = ev.data || {};
-    const msg = d.progress_message || (d.status === "blocked" ? "会话已阻断" : d.status === "completed" ? "会话已完成" : `状态：${d.status}`);
-    return `<div class="result-card status">
-      <div class="row-gap" style="justify-content:space-between;">
-        <span>${pillForSessionStatus(d.status, d.active_role)} ${esc(msg)}</span>
-        <span class="muted-xs">${ts}</span>
-      </div>
-    </div>`;
+
+  if (!cur.decisions?.length && cur.status === "running") {
+    cards.push('<div class="result-card status"><span class="pill pill-accent"><span class="dot pulse"></span>专职 Agent 执行中...</span></div>');
   }
-  return "";
+
+  feedEl.innerHTML = cards.join("");
 }
 
-async function openSession(sid) {
-  closeEventStream();
+function openHandoffFilesModal() {
+  const detail = currentSessionDetail;
+  const dlg = document.getElementById("handoffFilesDialog");
+  const body = document.getElementById("handoffFilesBody");
+  const subs = detail?.subsessions || {};
+  const order = detail?.subsession_order || [];
+  document.getElementById("handoffFilesTitle").textContent = `交接文件 · ${detail?.session?.source_id || detail?.session?.session_id || ""}`;
+
+  const sections = order.map((tid) => {
+    const sub = subs[tid];
+    const items = [
+      ...(sub.authorized_inputs || []).map((p) => ["授权输入", p]),
+      ...(sub.artifacts || []).map((p) => ["工单产出", p]),
+    ];
+    if (!items.length) return "";
+    return `<div>
+      <div class="row-gap" style="margin-bottom:6px;">
+        <strong>${esc(ROLE_NAMES[sub.role] || sub.role)}</strong>
+        <span class="ticket-code">${esc(tid)}</span>
+      </div>
+      ${items.map(([tag, path]) => `
+        <div class="list-item" style="cursor:default;margin-bottom:4px;">
+          <div style="min-width:0;">
+            <span class="pill">${esc(tag)}</span>
+            <code style="font-size:11.5px;margin-left:6px;word-break:break-all;">${esc(path)}</code>
+          </div>
+          <button type="button" class="btn xs" onclick='copyText(${JSON.stringify(path)}, this)'>复制</button>
+        </div>`).join("")}
+    </div>`;
+  }).filter(Boolean);
+
+  body.innerHTML = sections.join("") || '<div class="empty-state">当前会话暂无交接文件。</div>';
+  dlg.showModal();
+}
+
+function renderWorkbenchFromDetail(detail) {
+  currentSessionDetail = detail;
+  const s = detail.session || {};
+  const isRunning = s.status === "running" || s.status === "active";
+
+  document.getElementById("agentSessStatusPill").outerHTML = `<span id="agentSessStatusPill">${pillForSessionStatus(s.status, s.active_role)}</span>`;
+  document.getElementById("deleteAgentSessBtn").disabled = isRunning;
+  document.getElementById("stopAgentBtn").classList.toggle("hidden", !isRunning);
+  document.getElementById("timelineProgress").textContent = s.progress_message || (detail.target && detail.target.url) || "";
+
+  const tgtPill = document.getElementById("agentTargetPill");
+  if (s.source_id) {
+    tgtPill.classList.remove("hidden");
+    tgtPill.textContent = `目标：${s.domain || "—"} / ${s.source_id}`;
+  } else {
+    tgtPill.classList.add("hidden");
+  }
+  const sidPill = document.getElementById("agentSessionIdPill");
+  sidPill.classList.remove("hidden");
+  sidPill.textContent = s.session_id;
+
+  const blockEl = document.getElementById("agentBlock");
+  if (s.status === "blocked" || s.status === "waiting_local_browser") {
+    blockEl.classList.remove("hidden");
+    blockEl.textContent = s.status === "waiting_local_browser"
+      ? "云端有头 Chrome CDP 访问受阻：请在主会话或探测子会话中按指引启动本地无痕 Chrome (--incognito) 后继续。"
+      : `会话已阻断：${s.summary?.reason || s.progress_message || "请查看主控与专职 decision / basis 证据。"}`;
+  } else {
+    blockEl.classList.add("hidden");
+  }
+
+  renderStageStrip(detail);
+
+  const order = detail.subsession_order || [];
+  if (order.length && (!selectedTicketId || !detail.subsessions[selectedTicketId])) {
+    selectedTicketId = order[order.length - 1];
+  }
+  renderMainSessionPane();
+  renderSubSessionPane();
+}
+
+async function openSession(sid, { keepStream = false } = {}) {
+  if (!keepStream) closeEventStream();
   selectedSession = sid;
-  renderedEventCount = 0;
+  const sel = document.getElementById("agentSessionSelect");
+  if (sel) sel.value = sid;
 
-  const d = await api(`/api/agent/sessions/${encodeURIComponent(sid)}`);
-  const s = d.session || {};
-  const events = d.events || [];
-  document.getElementById("timelineTitle").textContent = s.title || sid;
-  document.getElementById("timelineStatusBadge").outerHTML = `<span id="timelineStatusBadge">${pillForSessionStatus(s.status, s.active_role)}</span>`;
-  document.getElementById("timelineProgress").textContent = s.progress_message || (d.target && d.target.url) || "";
-  renderStageStrip(events, s.status, s.active_role);
-
-  const box = document.getElementById("sessionTimeline");
-  box.innerHTML = events.length ? events.map((e) => buildEventHtml(e, sid)).join("") : '<div class="empty-state">等待主控派发首个任务...</div>';
-  renderedEventCount = events.length;
-  box.scrollTop = box.scrollHeight;
+  const detail = await api(`/api/agent/sessions/${encodeURIComponent(sid)}`);
+  const s = detail.session || {};
+  if (!detail.events?.length && activeTaskKind === "follow") {
+    activeTaskKind = "onboard";
+    renderTaskFields();
+  }
+  renderWorkbenchFromDetail(detail);
   await refreshSessionsOnly();
 
-  if (s.status === "running" || s.status === "active") {
+  if (!keepStream && (s.status === "running" || s.status === "active")) {
     const sseBadge = document.getElementById("sseStatusBadge");
     sseBadge.className = "pill pill-ok";
     sseBadge.innerHTML = '<span class="dot pulse"></span>实时流';
-    const es = new EventSource(`/api/agent/sessions/${encodeURIComponent(sid)}/stream`);
+    const after = (detail.events || []).length;
+    const es = new EventSource(`/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${after}`);
     activeEventSource = es;
-    let streamIdx = 0;
-    const liveEvents = [...events];
     es.onmessage = (msg) => {
       const ev = JSON.parse(msg.data);
       if (ev.type === "done") {
         closeEventStream();
-        const doneS = ev.data || {};
-        document.getElementById("timelineStatusBadge").outerHTML = `<span id="timelineStatusBadge">${pillForSessionStatus(doneS.status, "")}</span>`;
-        renderStageStrip(liveEvents, doneS.status, "");
-        refreshAll();
+        openSession(sid, { keepStream: true }).then(() => refreshAll());
         return;
       }
-      streamIdx += 1;
-      if (streamIdx <= renderedEventCount) return;
-      if (renderedEventCount === 0) box.innerHTML = "";
-      liveEvents.push(ev);
-      box.insertAdjacentHTML("beforeend", buildEventHtml(ev, sid));
-      renderedEventCount = streamIdx;
-      if (ev.type === "status" && ev.data) {
-        document.getElementById("timelineStatusBadge").outerHTML = `<span id="timelineStatusBadge">${pillForSessionStatus(ev.data.status, ev.data.active_role)}</span>`;
-        if (ev.data.progress_message) document.getElementById("timelineProgress").textContent = ev.data.progress_message;
-        renderStageStrip(liveEvents, ev.data.status, ev.data.active_role);
+      if (ev.type === "dispatch" && ev.data?.ticket_id) {
+        selectedTicketId = ev.data.ticket_id;
       }
-      box.scrollTop = box.scrollHeight;
+      if (!sseRefreshTimer) {
+        sseRefreshTimer = setTimeout(() => {
+          sseRefreshTimer = null;
+          openSession(sid, { keepStream: true });
+        }, 180);
+      }
     };
     es.onerror = () => closeEventStream();
   }
 }
 
+renderTaskFields();
+
 /* ---------------- Config, Prompts & Templates ---------------- */
 function renderLlmConfig(llm) {
+  llmCache = llm;
+  const ctrlModel = llm?.roles?.controller?.model;
+  const orchPill = document.getElementById("orchModelPill");
+  if (orchPill) orchPill.textContent = ctrlModel ? `controller · ${ctrlModel}` : "controller";
   const badge = document.getElementById("llmBadge");
   badge.className = "pill " + (llm.valid ? "pill-ok" : "pill-warn");
   badge.innerHTML = `<span class="dot"></span>${llm.valid ? "7 角色模型就绪" : `模型缺 ${llm.errors.length} 项`}`;

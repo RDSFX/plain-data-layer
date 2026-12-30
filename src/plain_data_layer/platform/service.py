@@ -366,7 +366,7 @@ class PlatformService:
                     encoding="utf-8",
                     errors="replace",
                     env=clean_env,
-                    timeout=60,
+                    timeout=150,
                 )
                 c_res = json.loads(proc.stdout)
                 c_dir = Path(c_res["batch_dir"])

@@ -133,9 +133,58 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
                 self.assertIn("dispatch", types)
                 self.assertIn("decision", types)
                 self.assertEqual(types[-1], "done")
+
+                # Verify ticket_id subsessions are grouped cleanly
+                with urllib.request.urlopen(base + f"/api/agent/sessions/{sid}", timeout=5) as dresp:
+                    detail = json.loads(dresp.read().decode("utf-8"))
+                self.assertGreaterEqual(len(detail["subsession_order"]), 4)
+                first_tid = detail["subsession_order"][0]
+                self.assertTrue(first_tid.startswith("tkt_"))
+                self.assertIn(first_tid, detail["subsessions"])
+
+                # Session create + delete via HTTP API
+                creq = urllib.request.Request(
+                    base + "/api/agent/sessions",
+                    data=json.dumps({"title": "测试新会话"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(creq, timeout=5) as cresp:
+                    created = json.loads(cresp.read().decode("utf-8"))
+                new_sid = created["session_id"]
+                self.assertEqual(created["status"], "idle")
+
+                dreq = urllib.request.Request(base + f"/api/agent/sessions/{new_sid}", method="DELETE")
+                with urllib.request.urlopen(dreq, timeout=5) as delresp:
+                    deleted = json.loads(delresp.read().decode("utf-8"))
+                self.assertEqual(deleted["deleted"], new_sid)
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_mokahr_clean_locations_and_html_strip(self) -> None:
+        from plain_data_layer.runner.cdp_runtime import infer_job_mapping_from_sample
+        from plain_data_layer.runner.clean import _normalize_value
+
+        sample = {
+            "id": "uuid-123",
+            "title": "高级算法工程师",
+            "locations": [{"country": "中国", "province": "广东省", "city": "深圳市"}],
+            "jobDescription": "<p>职责：研发</p><p>要求：熟悉 Python &amp; SQL</p>",
+        }
+        mp = infer_job_mapping_from_sample(sample)
+        self.assertEqual(mp["job_id"]["path"], "id")
+        self.assertEqual(mp["cities"]["path"], "locations")
+        self.assertTrue(mp["require"].get("strip_html"))
+
+        ok_c, cities, _ = _normalize_value(sample["locations"], "string[]")
+        self.assertTrue(ok_c)
+        self.assertEqual(cities, ["深圳市"])
+
+        ok_r, req_text, _ = _normalize_value(sample["jobDescription"], "string", strip_html=True)
+        self.assertTrue(ok_r)
+        self.assertIn("熟悉 Python & SQL", req_text)
+        self.assertNotIn("<p>", req_text)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+from .cdp_runtime import collect_mokahr_pages
 from .diagnostics import classify_http_response
 from .utils import (
     extract_embedded_json,
@@ -463,6 +464,118 @@ def run_collection(
             urllib.request.urlopen(req, timeout=5.0).read()
         except Exception:
             pass
+
+    # Dedicated real headed Google Chrome CDP path for MokaHR SPAs (zero LLM, full batch provenance)
+    if site_cfg.get("collection_mode") == "mokahr_cdp":
+        page_url_tpl = site_cfg["page_url_template"]
+        page_size = int(site_cfg.get("page_size", 30))
+        scope = target.get("scope", {})
+        pag = site_cfg.get("pagination", {})
+        pages_list = pag.get("pages")
+        if not pages_list and scope.get("mode") == "window" and scope.get("pages"):
+            pages_list = list(range(1, int(scope["pages"]) + 1))
+        max_pages = int(pag.get("max_pages", 40))
+        cdp_url = run_cfg.get("cdp_url")
+        proxy_url = run_cfg.get("proxy_url")
+        execution_error_cdp: dict[str, Any] | None = None
+        declared_total_cdp: int | None = None
+        completed_pages_cdp = 0
+        site_reqs_cdp = 0
+
+        try:
+            moka_res = collect_mokahr_pages(
+                page_url_template=page_url_tpl,
+                page_size=page_size,
+                pages=pages_list,
+                max_pages=max_pages,
+                cdp_url=cdp_url,
+                proxy_url=proxy_url,
+                wait_batch_sec=float(site_cfg.get("wait_batch_sec", 15.0)),
+                delay_sec=float(site_cfg.get("delay_sec", 0.35)),
+            )
+            declared_total_cdp = moka_res.get("declared_total")
+            id_field = site_cfg.get("item_id_field", "id")
+            source_id = target["source_id"]
+            for p_info in moka_res.get("pages", []):
+                pno = int(p_info["page"])
+                tid = f"L{pno}"
+                att_id = f"{tid}:attempt1"
+                site_reqs_cdp += 1
+                completed_pages_cdp += 1
+                task_obj, _ = ledger.register_task(
+                    task_id=tid,
+                    task_type="list",
+                    task_input={"page": pno},
+                    parent_id=f"L{pno - 1}" if pno > 1 else None,
+                    discovery_ref=f"L{pno - 1}:next" if pno > 1 else None,
+                    page_index=pno,
+                )
+                raw_filename = f"{tid}_a1.json"
+                (raw_dir / raw_filename).write_text(
+                    json.dumps({"total": p_info.get("total"), "jobs": p_info.get("jobs", [])}, ensure_ascii=False),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ts_now = utc_now_iso()
+                ledger.attempts.append(
+                    {
+                        "attempt_id": att_id,
+                        "task_id": tid,
+                        "attempt_no": 1,
+                        "node_id": "local-incognito-cdp" if cdp_url else "cloud-headed-chrome",
+                        "started_at": ts_now,
+                        "finished_at": ts_now,
+                        "duration_ms": int(p_info.get("duration_ms", 0)),
+                        "http_status": 200,
+                        "status": "ok",
+                        "error_category": None,
+                        "error_message": None,
+                        "raw_file": f"raw/{raw_filename}",
+                        "redacted_request": {"url": redact_url(p_info.get("url", "")), "headers": {}},
+                    }
+                )
+                task_obj["attempt_count"] = 1
+                task_obj["status"] = "completed"
+                task_obj["selected_attempt_id"] = att_id
+
+                for row_idx, item in enumerate(p_info.get("jobs", []), start=1):
+                    raw_id = item.get(id_field) if isinstance(item, dict) else None
+                    rec_id = f"{source_id}:{raw_id}" if (raw_id is not None and str(raw_id).strip()) else None
+                    ledger.records.append(
+                        {
+                            "record_id": rec_id,
+                            "source_id": source_id,
+                            "business_id": str(raw_id).strip() if raw_id is not None else None,
+                            "kind": "list",
+                            "task_id": tid,
+                            "attempt_id": att_id,
+                            "location": f"{tid}:row{row_idx}",
+                            "collected_at": ts_now,
+                            "payload": item,
+                        }
+                    )
+        except Exception as exc:
+            execution_error_cdp = {"category": "cdp_error", "message": str(exc)}
+
+        ordered_tasks = [ledger.tasks[tid] for tid in ledger.task_order]
+        write_jsonl(batch_dir / "tasks.jsonl", ordered_tasks)
+        write_jsonl(batch_dir / "attempts.jsonl", ledger.attempts)
+        write_jsonl(batch_dir / "records.jsonl", ledger.records)
+        all_ok = bool(ordered_tasks) and all(t["status"] == "completed" for t in ordered_tasks) and execution_error_cdp is None
+        actual_dispatch["list_mode"] = "mokahr_cdp_serial"
+        actual_dispatch["list_parallelism"] = 1
+        actual_dispatch["details_parallelism"] = 1
+        return {
+            "completed": all_ok,
+            "execution_error": execution_error_cdp,
+            "declared_total": declared_total_cdp,
+            "completed_pages": completed_pages_cdp,
+            "site_requests": site_reqs_cdp,
+            "recovered_timeouts": 0,
+            "invalid_responses": 0,
+            "edges": ledger.edges,
+            "actual_dispatch": actual_dispatch,
+        }
 
     stats_lock = threading.Lock()
     stats = {
