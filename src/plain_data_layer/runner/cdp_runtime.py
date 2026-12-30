@@ -176,6 +176,23 @@ def build_mokahr_templates(entry_url: str) -> tuple[str, str]:
     )
 
 
+_SCHEMA_META_ARRAY_KEYS = {"columns", "columnmap", "headers", "fields", "schema", "fieldlist"}
+
+
+def _read_dotted(obj: Any, path: str) -> Any:
+    if not isinstance(obj, dict) or not path:
+        return None
+    if path in obj:
+        return obj[path]
+    cur: Any = obj
+    for part in path.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
 def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | None, str | None, str | None]:
     """Find best record list, declared total, and dotted paths inside a JSON payload."""
     if not isinstance(payload, dict):
@@ -196,6 +213,8 @@ def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | 
                     declared_total = v
                     total_path = f"{prefix}.{tk}" if prefix else tk
             for k, v in obj.items():
+                if k.lower() in _SCHEMA_META_ARRAY_KEYS:
+                    continue
                 nxt = f"{prefix}.{k}" if prefix else k
                 walk(v, nxt, depth + 1)
         elif isinstance(obj, list) and len(obj) >= 2 and all(isinstance(x, dict) for x in obj[:3]):
@@ -235,7 +254,7 @@ _JOB_LIST_API_HINTS = (
     "jobs/v2", "jobpage", "getjobadpagelist", "position/list", "position/search",
     "getpositionlist", "positionlist", "positions", "job/list", "getjoblist",
     "searchjobpage", "post/query", "joblist", "search/job", "job/search",
-    "recruit/job", "/api/apply/v2/jobs",
+    "recruit/job", "/api/apply/v2/jobs", "recruitquery", "querypage",
 )
 
 
@@ -279,7 +298,7 @@ def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int, int]:
 
 
 def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """Infer clean field mapping directly from a probed real item sample across common ATS schemas."""
+    """Infer clean field mapping directly from a probed real item sample across common ATS & nested row schemas."""
     if not isinstance(sample, dict):
         return {
             "job_id": {"source": "list", "path": "id"},
@@ -287,12 +306,29 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
             "cities": {"source": "list", "path": "locations"},
             "require": {"source": "list", "path": "jobDescription", "strip_html": True},
         }
-    keys = list(sample.keys())
+
+    # Support 1-level row wrapper dicts (e.g. Java DataTable `itemMap`, Strapi `attributes`, GraphQL `job`/`position`)
+    path_prefix = ""
+    target_obj = sample
+    top_norm = {k.lower().replace("_", "") for k in sample.keys()}
+    has_top_job_keys = any(
+        k in top_norm
+        for k in ("title", "jobtitle", "positionname", "positionshowname", "recruitpostname", "jobadname", "name", "releasename")
+    )
+    if not has_top_job_keys:
+        for wrap_k in ("itemMap", "attributes", "job", "position", "record", "fields", "data"):
+            wv = sample.get(wrap_k)
+            if isinstance(wv, dict) and len(wv) >= 3:
+                target_obj = wv
+                path_prefix = f"{wrap_k}."
+                break
+
+    keys = list(target_obj.keys())
     key_set = set(keys)
     norm_map = {k.lower().replace("_", ""): k for k in keys}
 
     def _non_empty(k: str) -> bool:
-        v = sample.get(k)
+        v = target_obj.get(k)
         if v is None:
             return False
         if isinstance(v, str):
@@ -320,45 +356,45 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
         return default
 
     id_key = pick(
-        ["id", "jobId", "PostId", "JobAdId", "jobUnionId", "atsPositionId", "positionId", "code", "Id"],
+        ["id", "ID", "jobId", "PostId", "JobAdId", "jobUnionId", "atsPositionId", "positionId", "code", "Id"],
         "id",
     )
     title_key = pick(
         [
             "title", "RecruitPostName", "JobAdName", "jobTitle", "positionShowName",
-            "positionName", "posting_name", "name", "postName",
+            "positionName", "RELEASENAME", "POSTNAME", "posting_name", "name", "postName",
         ],
         "title",
     )
     loc_key = pick(
         [
-            "locations", "cityInfos", "cityZhNames", "city_list", "cityList",
-            "workLocations", "workLocation", "addressName", "LocNames", "LocationName",
-            "cityName", "workCity", "city", "cities", "location",
+            "locations", "cityInfos", "cityZhNames", "workPlaceNameList", "workPlaceList",
+            "city_list", "cityList", "workLocations", "workLocation", "WORKADDR", "workAddr",
+            "addressName", "LocNames", "LocationName", "cityName", "workCity", "city", "cities", "location",
         ],
         "locations",
-        substr_hints=("city", "loc", "address"),
+        substr_hints=("city", "loc", "place", "addr"),
         exclude=("id", "code", "count", "num", "type", "flexibility", "option"),
     )
     req_key = pick(
         [
             "job_description", "jobDescription", "positionDescription", "requirement", "Requirement",
             "jobRequire", "jobRequirement", "Responsibility", "Require", "Duty", "jobDuty",
-            "workContent", "qualification", "description", "jobDesc", "summary", "content",
+            "workContent", "qualification", "description", "jobDesc", "summary", "CONTENT", "content",
         ],
         "jobDescription",
     )
-    req_rule: dict[str, Any] = {"source": "list", "path": req_key}
-    raw_req = sample.get(req_key)
+    req_rule: dict[str, Any] = {"source": "list", "path": f"{path_prefix}{req_key}"}
+    raw_req = target_obj.get(req_key)
     if isinstance(raw_req, str) and ("<" in raw_req and ">" in raw_req):
         req_rule["strip_html"] = True
     elif req_key in ("jobDescription", "job_description", "jobRequire", "jobDesc", "Require", "Duty"):
         req_rule["strip_html"] = True
 
     return {
-        "job_id": {"source": "list", "path": id_key},
-        "title": {"source": "list", "path": title_key},
-        "cities": {"source": "list", "path": loc_key},
+        "job_id": {"source": "list", "path": f"{path_prefix}{id_key}"},
+        "title": {"source": "list", "path": f"{path_prefix}{title_key}"},
+        "cities": {"source": "list", "path": f"{path_prefix}{loc_key}"},
         "require": req_rule,
     }
 
@@ -867,7 +903,7 @@ def verify_http_api_downgrade(
 
     mapping_hint = infer_job_mapping_from_sample(items1[0])
     id_field = mapping_hint["job_id"]["path"]
-    ids1 = [str(it.get(id_field)) for it in items1 if isinstance(it, dict) and it.get(id_field) is not None]
+    ids1 = [str(_read_dotted(it, id_field)) for it in items1 if isinstance(it, dict) and _read_dotted(it, id_field) is not None]
 
     # Try page-2 replay using heuristic OR interactive page-2 click diff!
     url2, body2, pag_meta = _mutate_page2_request(url, method, post_data)
@@ -911,7 +947,7 @@ def verify_http_api_downgrade(
             try:
                 j2 = json.loads(text2)
                 items2, _, _, _ = _extract_list_candidates(j2)
-                ids2 = [str(it.get(id_field)) for it in items2 if isinstance(it, dict) and it.get(id_field) is not None]
+                ids2 = [str(_read_dotted(it, id_field)) for it in items2 if isinstance(it, dict) and _read_dotted(it, id_field) is not None]
                 page2_verified = bool(ids2) and not set(ids2).issubset(set(ids1))
             except Exception:
                 pass
@@ -921,7 +957,7 @@ def verify_http_api_downgrade(
     # If sample_item lacks inline require AND detail capture(s) were caught -> verify detail API over L0/L1 HTTP!
     detail_cfg_verified: dict[str, Any] | None = None
     req_key = mapping_hint["require"]["path"]
-    has_inline_req = bool(items1[0].get(req_key))
+    has_inline_req = bool(_read_dotted(items1[0], req_key))
     det_pool: list[dict[str, Any]] = []
     if detail_capture:
         det_pool.append(detail_capture)
@@ -1073,6 +1109,9 @@ def verify_http_api_downgrade(
         "result": "plaintext_reproduced" if (items1 and page2_verified) else "plaintext_single_page_only",
         "page1_count": len(items1),
         "page2_count": len(ids2),
+        "first_ids": ids1[:5],
+        "second_ids": ids2[:5],
+        "unique_2pages_count": len(dict.fromkeys(ids1 + ids2)),
         "page2_verified": page2_verified,
         "detail_verified": detail_cfg_verified is not None,
         "declared_total": total1,
@@ -1130,6 +1169,9 @@ def probe_site_via_cdp(
     interactive_pag_meta: dict[str, Any] | None = None
     detail_capture: dict[str, Any] | None = None
     csrf_hints: dict[str, Any] = {"endpoints": [], "cookies": []}
+    explored_nav_steps: list[dict[str, Any]] = []
+    spa_page1_ids: list[str] = []
+    spa_page2_ids: list[str] = []
     page_status: int | None = None
     page_title = ""
     body_text_len = 0
@@ -1188,6 +1230,13 @@ def probe_site_via_cdp(
                                 )
                         items, total, items_path, total_path = _extract_list_candidates(data)
                         if items:
+                            mh_cap = infer_job_mapping_from_sample(items[0])
+                            cap_id_path = mh_cap["job_id"]["path"]
+                            cap_ids = [
+                                str(_read_dotted(it, cap_id_path))
+                                for it in items[:30]
+                                if isinstance(it, dict) and _read_dotted(it, cap_id_path) is not None
+                            ]
                             captured_apis.append(
                                 {
                                     "url": resp.url,
@@ -1201,6 +1250,7 @@ def probe_site_via_cdp(
                                     "total_path": total_path,
                                     "sample_keys": list(items[0].keys())[:16],
                                     "sample_item": items[0],
+                                    "item_ids": cap_ids,
                                     "is_encrypted": False,
                                 }
                             )
@@ -1296,40 +1346,96 @@ def probe_site_via_cdp(
                                 break
                             time.sleep(0.4)
 
-                        # Portal/Homepage Auto-Nav: if landing page emitted 0 job APIs (e.g. root career portal or redirect to /index.html), click primary Jobs nav link!
+                        # Active DOM-Aware Multi-Step Portal Navigation:
+                        # When landing page emits 0 job APIs (e.g. root career portal like CiticBank <div cursor:pointer>社会招聘</div>),
+                        # actively inspect visible clickable DOM elements and click into job listings (up to 2 steps)!
                         active_page = page
-                        if not any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
-                            nav_selectors = (
-                                "a:has-text('社会招聘')",
-                                "button:has-text('社会招聘')",
-                                "li:has-text('社会招聘')",
-                                "span:has-text('社会招聘')",
-                                "a:has-text('Positions')",
-                                "a:has-text('Experienced Hire')",
-                                "a:has-text('在招职位')",
-                                "a:has-text('全部职位')",
-                                "a:has-text('职位列表')",
-                                "button:has-text('Search')",
+                        for nav_step in range(2):
+                            if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
+                                break
+                            try:
+                                clickables = active_page.evaluate(
+                                    """() => {
+                                        const out = [];
+                                        const seen = new Set();
+                                        for (const el of document.querySelectorAll('a,button,li,div,span,p,[role="button"],[role="menuitem"],[onclick]')) {
+                                            const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+                                            if (!txt || txt.length < 2 || txt.length > 26 || el.children.length > 2) continue;
+                                            if (seen.has(txt)) continue;
+                                            const r = el.getBoundingClientRect();
+                                            if (r.width < 10 || r.height < 10) continue;
+                                            const cs = getComputedStyle(el);
+                                            const clickable = el.tagName === 'A' || el.tagName === 'BUTTON' || cs.cursor === 'pointer' || el.hasAttribute('onclick') || el.getAttribute('role') === 'button';
+                                            if (clickable) {
+                                                seen.add(txt);
+                                                out.push({tag: el.tagName, text: txt, href: el.getAttribute('href') || ''});
+                                            }
+                                        }
+                                        return out.slice(0, 60);
+                                    }"""
+                                )
+                            except Exception:
+                                clickables = []
+
+                            nav_priority = (
+                                ("社会招聘", 100), ("社招", 95), ("在招职位", 92), ("全部职位", 90),
+                                ("热招职位", 88), ("职位列表", 86), ("positions", 85), ("experienced hire", 84),
+                                ("social recruitment", 82), ("jobs", 78), ("校园招聘", 70), ("校招", 68),
+                                ("职位搜索", 65), ("招聘岗位", 64), ("search", 50),
                             )
+                            already_clicked = {st["text"] for st in explored_nav_steps}
+                            scored_nav: list[tuple[int, dict[str, Any]]] = []
+                            for item_el in clickables:
+                                t_raw = str(item_el.get("text") or "").strip()
+                                if not t_raw or t_raw in already_clicked:
+                                    continue
+                                t_low = t_raw.lower()
+                                best_sc = 0
+                                for kw, pts in nav_priority:
+                                    if t_low == kw:
+                                        best_sc = max(best_sc, pts + 20)
+                                    elif kw in t_low:
+                                        best_sc = max(best_sc, pts)
+                                if best_sc > 0:
+                                    scored_nav.append((best_sc, item_el))
+                            if not scored_nav:
+                                break
+                            scored_nav.sort(key=lambda pair: pair[0], reverse=True)
+                            chosen_nav = scored_nav[0][1]
+                            nav_txt = str(chosen_nav["text"])
+                            url_before = active_page.url
                             clicked_nav = False
-                            for nsel in nav_selectors:
+                            for exact_flag in (True, False):
                                 try:
-                                    nloc = page.locator(nsel).first
+                                    nloc = active_page.get_by_text(nav_txt, exact=exact_flag).first
                                     if nloc.count() > 0 and nloc.is_visible():
-                                        nloc.click(timeout=2500)
+                                        nloc.click(timeout=3000)
                                         clicked_nav = True
                                         break
                                 except Exception:
                                     continue
-                            if clicked_nav:
-                                nav_deadline = time.monotonic() + 7.5
-                                while time.monotonic() < nav_deadline:
-                                    if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
-                                        time.sleep(1.5)
-                                        break
-                                    time.sleep(0.4)
-                                if popup_pages:
-                                    active_page = popup_pages[-1]
+                            if not clicked_nav:
+                                break
+                            nav_deadline = time.monotonic() + 7.5
+                            while time.monotonic() < nav_deadline:
+                                if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
+                                    time.sleep(1.5)
+                                    break
+                                time.sleep(0.4)
+                            if popup_pages:
+                                active_page = popup_pages[-1]
+                            explored_nav_steps.append(
+                                {
+                                    "step": nav_step + 1,
+                                    "text": nav_txt,
+                                    "tag": chosen_nav.get("tag"),
+                                    "url_before": url_before,
+                                    "url_after": active_page.url,
+                                    "job_apis_found": sum(
+                                        1 for a in (captured_apis + encrypted_apis) if not _is_metadata_api_url(a["url"])
+                                    ),
+                                }
+                            )
 
                         # Interactive Page-2 click + First-Detail click XHR capture for non-MokaHR SPAs!
                         if captured_apis:
@@ -1358,7 +1464,8 @@ def probe_site_via_cdp(
                             p1_id_field = mh_p1["job_id"]["path"]
                             p1_title_field = mh_p1["title"]["path"]
                             p1_req_field = mh_p1["require"]["path"]
-                            has_inline_description = bool(top_list["sample_item"].get(p1_req_field))
+                            has_inline_description = bool(_read_dotted(top_list["sample_item"], p1_req_field))
+                            spa_page1_ids = list(top_list.get("item_ids") or [])
 
                             # 1) Interactive Page-2 click -> diff (req1, req2) to discover arbitrary pagination params
                             try:
@@ -1402,10 +1509,14 @@ def probe_site_via_cdp(
                                     time.sleep(0.25)
                                 if p2_xhr:
                                     interactive_pag_meta = diff_page_requests(top_list, p2_xhr)
-                                    p1_s = top_list.get("sample_item") or {}
-                                    p2_s = p2_xhr.get("sample_item") or {}
-                                    if p1_s.get(p1_id_field) != p2_s.get(p1_id_field):
+                                    spa_page2_ids = list(p2_xhr.get("item_ids") or [])
+                                    if spa_page2_ids and not set(spa_page2_ids).issubset(set(spa_page1_ids)):
                                         page2_verified = True
+                                    else:
+                                        p1_s = top_list.get("sample_item") or {}
+                                        p2_s = p2_xhr.get("sample_item") or {}
+                                        if _read_dotted(p1_s, p1_id_field) != _read_dotted(p2_s, p1_id_field):
+                                            page2_verified = True
 
                             # 2) Interactive First-Detail click (same-tab OR popup tab) if list item omits require!
                             if not has_inline_description:
@@ -1415,7 +1526,7 @@ def probe_site_via_cdp(
                                 except Exception:
                                     pass
                                 prev_det_len = len(detail_candidates)
-                                first_title = str(top_list["sample_item"].get(p1_title_field) or "").strip()
+                                first_title = str(_read_dotted(top_list["sample_item"], p1_title_field) or "").strip()
                                 clicked_det = False
                                 if first_title:
                                     try:
@@ -1452,7 +1563,7 @@ def probe_site_via_cdp(
                                         time.sleep(0.25)
                                     new_dets = detail_candidates[prev_det_len:] or detail_candidates
                                     if new_dets:
-                                        sample_id = str(top_list["sample_item"].get(p1_id_field) or "")
+                                        sample_id = str(_read_dotted(top_list["sample_item"], p1_id_field) or "")
                                         id_matched = [
                                             d
                                             for d in new_dets
@@ -1528,6 +1639,17 @@ def probe_site_via_cdp(
         best_items_count = top["item_count"]
         declared_total = top["declared_total"]
         sample_item = top["sample_item"]
+        first_ids = spa_page1_ids or list(top.get("item_ids") or [])
+        second_ids = list(spa_page2_ids)
+        if not second_ids:
+            top_p = urlsplit(top["url"]).path
+            for other in captured_apis[1:]:
+                if urlsplit(other["url"]).path == top_p:
+                    o_ids = list(other.get("item_ids") or [])
+                    if o_ids and not set(o_ids).issubset(set(first_ids)):
+                        second_ids = o_ids
+                        page2_verified = True
+                        break
     elif json_parse_hits:
         top_hit = max(json_parse_hits, key=lambda h: h.get("count", 0))
         best_items_count = int(top_hit.get("count") or 0)
@@ -1557,6 +1679,7 @@ def probe_site_via_cdp(
         "body_text_len": body_text_len,
         "nav_error": nav_error,
         "diagnostic": diag,
+        "explored_nav_steps": explored_nav_steps,
         "captured_apis": captured_apis[:8],
         "encrypted_apis": encrypted_apis[:5],
         "interactive_pag_meta": interactive_pag_meta,
@@ -1565,7 +1688,7 @@ def probe_site_via_cdp(
         "csrf_hints": csrf_hints,
         "js_inject_decrypt_verified": js_inject_decrypt_verified,
         "captured_item_count": best_items_count,
-        "page2_item_count": len(page2_jobs),
+        "page2_item_count": len(second_ids) if second_ids else len(page2_jobs),
         "page2_verified": page2_verified,
         "first_ids": first_ids[:5],
         "second_ids": second_ids[:5],

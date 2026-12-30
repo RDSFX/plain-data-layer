@@ -21,9 +21,14 @@
 
 ---
 
-## 二、交互式第 2 页点击差分（发现任意翻页参数）
+## 二、交互式页面主动探索 + 第 2 页点击差分
 
-许多 SPA 的第 1 页请求**不会显式携带分页参数**，或使用非标准字段名（如 `current`、`PageIndex`、`start`、`scrollId`、`pageNo`）。单靠正则猜参极易漏判，标准做法是：
+1. **官网首页主动 DOM 识别与多步导航探索**（如中信银行 `job.citicbank.com/`、`hr.163.com/index.html`）：
+   - 当入口着陆页未捕获到任何非元数据职位接口时，主动扫描可见可交互 DOM（含 `a`、`button`、`[role=button]` 及 `cursor: pointer` 的 `div`/`li`/`span`），按「社会招聘 / 在招职位 / 全部职位 / Positions / 校园招聘」优先级点击进入职位列表（最多 2 步），并将每步导航留痕于 `explored_nav_steps`。
+   - 对企业 Java DataTable 响应（如 `tableData: {columns: [...], rows: [{itemMap: {...}}]}`），自动跳过 `columns`/`headers` 表头定义数组，并自动识别 `itemMap.*` / `attributes.*` 等单层包装字典前缀。
+
+2. **交互式第 2 页点击差分（发现任意翻页参数）**：
+   许多 SPA 的第 1 页请求**不会显式携带分页参数**，或使用非标准字段名（如 `current`、`PageIndex`、`page.pageNo`）。标准做法是：
 
 1. 首屏稳定后记录已捕获的最高分列表请求 `req1`（URL、Method、Query、JSON Body、首条样本 ID）。
 2. 在页面滚动到底部，按优先级点击可见的翻页控件（`下一页`、`ant-pagination-next`、`el-pagination .btn-next`、`[aria-label*='next']`、页码 `2`）。
@@ -74,7 +79,7 @@
 1. **严禁伪造数据或尝试绕过/破解验证码**；
 2. **自动多节点容错切换（Failover）**：若控制台「节点与代理」已导入并启用可用的 `sing-box` / 链式代理节点，探测受阻时**自动按非同云厂商 ASN（避开 GCP/Google 节点）+ 亚太优先（HK/TW/JP → US）顺序切换最多 4 个节点重试探测**，并完整留存 `node_failover_attempts` 证据；
 3. 一旦某个代理节点探测与降级成功，自动将 `preferred_proxy_node_id` 写入候选包 `site.json` 并在双端验收与后续单跑/定时调度中自动沿用该出口节点；
-4. 若用户指定节点及自动切换的多个节点仍全部触发人机验证或受阻，诚实暂停在 `waiting_local_browser`，引导用户在本地以 `--incognito` 无痕模式启动真实 Google Chrome 接入继续探测。
+4. 若用户指定节点及自动切换的多个节点仍全部触发人机验证或受阻，诚实暂停在 `waiting_local_browser`，引导用户在本地以 `--incognito` 无痕模式启动真实 Google Chrome 接入继续探测；**本地无痕 Chrome 抓包成功后，同样必须执行完整的 `run_full_downgrade_probe`（L0/L1 纯 HTTP 独立复放与翻页校验）**，若底层接口可脱离浏览器独立复现（如网易 `POST /api/hr163/position/queryPage`），直接降级为 L0/L1 纯 HTTP 自动进入建包与双端验收交付。
 
 ---
 

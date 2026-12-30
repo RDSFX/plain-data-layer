@@ -275,7 +275,9 @@ class TaskLedger:
 
         new_detail_tasks: list[dict[str, Any]] = []
         for row_idx, item in enumerate(parsed["items"], start=1):
-            raw_id = item.get(id_field) if isinstance(item, dict) else None
+            raw_id = None
+            if isinstance(item, dict):
+                _, raw_id = read_dotted_path(item, id_field)
             location = f"{parent_id}:row{row_idx}"
             rec_id = f"{source_id}:{raw_id}" if (raw_id is not None and str(raw_id).strip()) else None
             with self._lock:

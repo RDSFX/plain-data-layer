@@ -606,6 +606,30 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
         mh = infer_job_mapping_from_sample({"atsPositionId": "P1", "positionName": None, "positionShowName": "AI安全工程师", "addressName": "深圳", "qualification": "本科"})
         self.assertEqual(mh["title"]["path"], "positionShowName")
 
+        # 2b. NetEase workPlaceNameList/workPlaceList & CiticBank nested DataTable (columns skipped + itemMap.* prefix)
+        from plain_data_layer.runner.cdp_runtime import _extract_list_candidates
+        mh_ne = infer_job_mapping_from_sample({"id": 80720, "name": "资深AI产品策划", "workPlaceNameList": ["杭州"], "requirement": "熟悉Agent"})
+        self.assertEqual(mh_ne["cities"]["path"], "workPlaceNameList")
+
+        citic_payload = {
+            "pageCount": 723,
+            "tableData": {
+                "columns": [{"columnName": f"COL_{i}"} for i in range(12)],
+                "rows": [
+                    {"rowIndex": 0, "itemMap": {"ID": "5996", "RELEASENAME": "经责审计管理岗", "WORKADDR": "北京市", "CONTENT": "审计部"}},
+                    {"rowIndex": 1, "itemMap": {"ID": "5997", "RELEASENAME": "风控管理岗", "WORKADDR": "上海市", "CONTENT": "风控部"}},
+                ],
+            },
+        }
+        c_items, _, c_path, _ = _extract_list_candidates(citic_payload)
+        self.assertEqual(c_path, "tableData.rows")
+        self.assertEqual(len(c_items), 2)
+        mh_cb = infer_job_mapping_from_sample(c_items[0])
+        self.assertEqual(mh_cb["job_id"]["path"], "itemMap.ID")
+        self.assertEqual(mh_cb["title"]["path"], "itemMap.RELEASENAME")
+        self.assertEqual(mh_cb["cities"]["path"], "itemMap.WORKADDR")
+        self.assertEqual(mh_cb["require"]["path"], "itemMap.CONTENT")
+
         # 3. Plain L1 CookieJar session_only handshake + X-Requested-With (Beisen / Aliyun WAF acw_tc style)
         class BeisenMockHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):

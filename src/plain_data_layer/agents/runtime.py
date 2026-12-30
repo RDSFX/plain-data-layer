@@ -478,6 +478,10 @@ class CollaborativeOrchestrator:
                         "page_title": cdp_res.get("page_title"),
                         "captured_item_count": l0_win.get("page1_count"),
                         "page2_item_count": l0_win.get("page2_count"),
+                        "first_ids": l0_win.get("first_ids") or cdp_res.get("first_ids", []),
+                        "second_ids": l0_win.get("second_ids") or cdp_res.get("second_ids", []),
+                        "unique_2pages_count": l0_win.get("unique_2pages_count") or cdp_res.get("unique_2pages_count", 0),
+                        "explored_nav_steps": cdp_res.get("explored_nav_steps", []),
                         "page2_verified": True,
                         "declared_total": l0_win.get("declared_total"),
                         "captured_apis": cdp_res.get("captured_apis", []),
@@ -1579,24 +1583,99 @@ class CollaborativeOrchestrator:
         out_dir = Path(t_local["out_dir"])
         _pver, prompt_text = self.wb.get_ticket_prompt("probe", t_local["ticket_id"])
 
+        def _local_progress(msg: str) -> None:
+            self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
+
         try:
-            cdp_res = probe_via_existing_cdp(
-                cdp_url,
+            # Run FULL downgrade probe on local incognito Chrome so non-MokaHR sites also get L0/L1 HTTP verification!
+            cdp_res = run_full_downgrade_probe(
                 entry_url,
                 is_mokahr=is_mokahr,
                 wait_sec=12.0,
+                existing_cdp_url=cdp_url,
                 source_label="user_local_incognito_chrome",
+                progress_cb=_local_progress,
             )
         except Exception as exc:
             cdp_res = {"ok": False, "error": f"连接本地无痕 Chrome CDP ({cdp_url}) 失败：{exc}", "needs_local_browser": True}
 
         if cdp_res.get("ok"):
+            attempts = cdp_res.get("downgrade_attempts") or []
+            attempts_summary = "；".join(
+                f"[{a.get('level')}] {a.get('reason', '')}" for a in attempts if a.get("reason")
+            )
+            l0_win = cdp_res.get("l0_downgrade")
+
+            # Case A: Local incognito Chrome captured XHR and isolated L0/L1 pure HTTP downgrade SUCCEEDED (zero browser at runtime!)
+            if l0_win and l0_win.get("ok") and l0_win.get("site_config"):
+                lvl = str(l0_win.get("used_level") or "L0")
+                det_verified = bool(l0_win.get("detail_verified"))
+                req_caps = ["http", "http_session"] if lvl == "L1" else ["http"]
+                tpls = [
+                    "probe/composite/local_incognito_cdp/v1",
+                    "probe/basic/interactive_page_detail_diff/v1",
+                    "probe/composite/csrf_auto_downgrade/v1" if lvl == "L1" else "probe/composite/page_json_api/v1",
+                ]
+                plan = {
+                    "ok": True,
+                    "ready_for_build": True,
+                    "source_label": "user_local_incognito_chrome",
+                    "incognito_confirmed": True,
+                    "downgraded_to_l0": True,
+                    "used_level": lvl,
+                    "detail_verified": det_verified,
+                    "entry_url": entry_url,
+                    "ats_detected": "xhr_downgraded_l1_csrf" if lvl == "L1" else "xhr_downgraded_l0",
+                    "templates_used": tpls,
+                    "runtime_levels": {"list": lvl, "detail": lvl if det_verified else "inline_in_list"},
+                    "required_capabilities": req_caps,
+                    "browser": cdp_res.get("browser"),
+                    "page_title": cdp_res.get("page_title"),
+                    "explored_nav_steps": cdp_res.get("explored_nav_steps", []),
+                    "captured_item_count": l0_win.get("page1_count"),
+                    "page2_item_count": l0_win.get("page2_count"),
+                    "first_ids": l0_win.get("first_ids") or cdp_res.get("first_ids", []),
+                    "second_ids": l0_win.get("second_ids") or cdp_res.get("second_ids", []),
+                    "unique_2pages_count": l0_win.get("unique_2pages_count") or cdp_res.get("unique_2pages_count", 0),
+                    "page2_verified": True,
+                    "declared_total": l0_win.get("declared_total"),
+                    "captured_apis": cdp_res.get("captured_apis", []),
+                    "downgrade_attempts": attempts,
+                    "sample_item": l0_win.get("sample_item"),
+                    "site_config": l0_win["site_config"],
+                    "mapping_hint": l0_win.get("mapping_hint") or {},
+                    "unresolved_limitations": [],
+                }
+                write_json(out_dir / "plan.json", plan)
+                fb_dec = (
+                    f"本地无痕 Chrome 抓包后已在独立环境中降级至 {lvl} 纯 HTTP（{l0_win.get('method')}）："
+                    f"第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复，声明总数 {l0_win.get('declared_total')}），运行期无需浏览器，交采集开发。"
+                )
+                fb_bas = attempts_summary or f"本地无痕 Chrome ({cdp_res.get('browser')}) 探测并完成独立 {lvl} 复放验证。"
+                dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
+                self.wb.record_decision(
+                    session_id, role="probe", ticket_id=t_local["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                )
+                if not probe_only:
+                    return self._continue_from_verified_plan(
+                        sid=session_id,
+                        target=target,
+                        plan=plan,
+                        probe_out_dir=out_dir,
+                        use_mock=False,
+                        cdp_url_override=None,
+                        use_llm=use_llm,
+                        activate=True,
+                    )
+                self.wb.close_session(session_id, status="completed", summary={"local_cdp": plan})
+                return {"session_id": session_id, "status": "completed", "plan": plan}
+
             p1_cnt = int(cdp_res.get("captured_item_count") or 0)
             p2_cnt = int(cdp_res.get("page2_item_count") or 0)
             p2_ok = bool(cdp_res.get("page2_verified")) or (
                 cdp_res.get("declared_total") is not None and p1_cnt >= int(cdp_res["declared_total"])
             )
-            plan: dict[str, Any] = {
+            plan = {
                 "ok": True,
                 "ready_for_build": is_mokahr and p2_ok,
                 "source_label": "user_local_incognito_chrome",
@@ -1609,7 +1688,12 @@ class CollaborativeOrchestrator:
                 "declared_total": cdp_res.get("declared_total"),
                 "captured_item_count": p1_cnt,
                 "page2_item_count": p2_cnt,
+                "first_ids": cdp_res.get("first_ids", []),
+                "second_ids": cdp_res.get("second_ids", []),
+                "unique_2pages_count": cdp_res.get("unique_2pages_count", 0),
                 "page2_verified": p2_ok,
+                "explored_nav_steps": cdp_res.get("explored_nav_steps", []),
+                "downgrade_attempts": attempts,
                 "sample_item": cdp_res.get("sample_item"),
                 "mapping_hint": cdp_res.get("mapping_hint") or {},
                 "result": cdp_res,
