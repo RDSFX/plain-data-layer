@@ -11,7 +11,7 @@
     },
     {
       "node_id": "http-pool-1",
-      "name": "HTTP 代理节点 1",
+      "name": "HTTP 节点池 1",
       "mode": "proxy",
       "enabled": true,
       "capabilities": ["http", "http_session"],
@@ -19,20 +19,20 @@
       "rate_limit_rps": 20
     },
     {
-      "node_id": "browser-headless-1",
-      "name": "无头浏览器节点",
-      "mode": "browser",
+      "node_id": "browser-cdp-1",
+      "name": "云端有头 Google Chrome CDP",
+      "mode": "cdp",
       "enabled": true,
-      "capabilities": ["http", "http_session", "headless_browser"],
-      "max_concurrency": 2,
-      "rate_limit_rps": 4
+      "capabilities": ["http", "http_session", "headed_cdp"],
+      "max_concurrency": 1,
+      "rate_limit_rps": 2
     },
     {
-      "node_id": "browser-cdp-1",
-      "name": "有头 CDP 浏览器节点",
-      "mode": "cdp",
-      "enabled": false,
-      "capabilities": ["http", "http_session", "headless_browser", "headed_cdp"],
+      "node_id": "user-local-incognito",
+      "name": "用户本地无痕 Chrome（按需接入）",
+      "mode": "local_cdp",
+      "enabled": true,
+      "capabilities": ["http", "http_session", "headed_cdp", "local_incognito_cdp"],
       "max_concurrency": 1,
       "rate_limit_rps": 2
     }

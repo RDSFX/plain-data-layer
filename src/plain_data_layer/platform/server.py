@@ -148,7 +148,7 @@ def create_server(
                                 self.wfile.flush()
                                 sent_count = len(events)
                             st = detail["session"].get("status", "")
-                            if st in ("completed", "blocked", "error"):
+                            if st in ("completed", "blocked", "error", "waiting_local_browser"):
                                 done_ev = {"type": "done", "data": detail["session"]}
                                 self.wfile.write(f"data: {json.dumps(done_ev, ensure_ascii=False)}\n\n".encode("utf-8"))
                                 self.wfile.flush()
@@ -270,6 +270,23 @@ def create_server(
                         activate=bool(body.get("activate", True)),
                     )
                     self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/agent/sessions/") and path.endswith("/attach-local-browser"):
+                    sid = unquote(path[len("/api/agent/sessions/") : -len("/attach-local-browser")].strip("/"))
+                    cdp_url = str(body.get("cdp_url") or "http://127.0.0.1:19222").strip()
+                    incognito_ok = bool(body.get("incognito_confirmed", False))
+                    use_llm = bool(body.get("use_llm", False))
+                    if not incognito_ok:
+                        raise ValueError("请先确认本机已以无痕模式（--incognito）启动 Google Chrome。")
+
+                    def _bg_resume() -> None:
+                        orchestrator.resume_with_local_incognito_browser(
+                            sid, cdp_url=cdp_url, incognito_confirmed=incognito_ok, use_llm=use_llm
+                        )
+
+                    threading.Thread(target=_bg_resume, daemon=True, name=f"local-cdp-{sid}").start()
+                    self._send_json(202, {"session_id": sid, "status": "running", "cdp_url": cdp_url})
                     return
 
                 if path == "/api/agent/revisions":

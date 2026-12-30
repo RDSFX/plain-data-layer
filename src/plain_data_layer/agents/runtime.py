@@ -13,7 +13,13 @@ from urllib.parse import urlparse
 
 from ..runner.diagnostics import classify_http_response
 from ..runner.packager import build_package
-from ..runner.utils import extract_embedded_json, read_json, read_jsonl, write_json
+from ..runner.utils import append_jsonl, extract_embedded_json, read_json, read_jsonl, utc_now_iso, write_json
+from .cdp_helper import (
+    build_local_incognito_instructions,
+    find_google_chrome,
+    probe_via_existing_cdp,
+    probe_with_cloud_headed_chrome,
+)
 from .config import get_resolved_role_config
 from .llm_client import chat_completion
 from .target import normalize_target
@@ -55,11 +61,7 @@ def _is_mock_or_fixture_url(url: str, base_url_override: str | None) -> bool:
 
 
 def _detect_chrome_available() -> str | None:
-    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
-        w = shutil.which(name)
-        if w:
-            return w
-    return None
+    return find_google_chrome()
 
 
 class CollaborativeOrchestrator:
@@ -214,36 +216,85 @@ class CollaborativeOrchestrator:
             )
             return {"plan": plan, "decision": rec}
 
-        # Case 2: MokaHR SPA (DJI, SHEIN, Shopee) — L0 HTML is JS shell, requires L3 headed Chrome CDP!
-        if is_mokahr:
-            reasons = [
-                f"对入口 {entry_url} 执行 L0 HTTP 实测返回 HTTP {status}（标题：{page_title or '空'}，正文长度 {len(body)} 字节），识别为 MokaHR 前端 SPA 壳页面，静态 HTML 中不包含职位列表 JSON。",
-            ]
-            if not chrome_bin:
-                reasons.append("当前运行主机未安装 Chrome/Chromium 浏览器可执行文件，无法启动 L2/L3 CDP 抓包与只读 JSON.parse 观察器（probe/composite/mokahr_spa/v1）。")
-            if not has_headed_node:
-                reasons.append("平台节点池中未启用具备 `headed_cdp` 能力的节点（如 `browser-cdp-1`）。")
+        # Case 2: MokaHR SPA (DJI, SHEIN, Shopee) OR any L0-unreadable SPA -> try REAL cloud headed Google Chrome CDP first!
+        if is_mokahr or status != 200 or (len(script_json_blocks) == 0 and not is_feishu and not is_beisen and not is_xiaomi):
+            self.wb.update_session_status(
+                session_id,
+                status="running",
+                active_role="probe",
+                progress_message=f"L0 静态响应无法直接提取（HTTP {status}），正在启动云端真实有头 Google Chrome CDP 探测...",
+            )
+            cdp_res = probe_with_cloud_headed_chrome(entry_url, is_mokahr=is_mokahr, wait_sec=12.0)
+
+            if cdp_res.get("ok"):
+                plan = {
+                    "ok": True,
+                    "ready_for_build": False,  # Requires user/controller confirmation of field mapping & pagination before auto-publish
+                    "probe_verified_via_cdp": True,
+                    "entry_url": entry_url,
+                    "ats_detected": "mokahr_spa" if is_mokahr else "spa_xhr_captured",
+                    "templates_used": ["probe/composite/mokahr_spa/v1" if is_mokahr else "probe/basic/cdp_observe/v1"],
+                    "runtime_levels": {"list": "L3_headed_chrome_cdp", "detail": "L3_headed_chrome_cdp"},
+                    "required_capabilities": ["http", "headed_cdp"],
+                    "browser": cdp_res.get("browser"),
+                    "page_title": cdp_res.get("page_title"),
+                    "captured_item_count": cdp_res.get("captured_item_count"),
+                    "declared_total": cdp_res.get("declared_total"),
+                    "captured_apis": cdp_res.get("captured_apis", []),
+                    "sample_item": cdp_res.get("sample_item"),
+                    "unresolved_limitations": [
+                        f"已通过云端真实有头 Google Chrome ({cdp_res.get('browser')}) 捕获首屏 {cdp_res.get('captured_item_count')} 条真实记录（声明总数 {cdp_res.get('declared_total')}）；"
+                        "完整翻页/详情采集规则需进一步核对字段与分页终点后进入采集开发。"
+                    ],
+                }
+                write_json(out_dir / "plan.json", plan)
+                fb_dec = f"云端真实有头 Google Chrome CDP 首屏探测成功：捕获 {cdp_res.get('captured_item_count')} 条记录（声明总数 {cdp_res.get('declared_total')}）。"
+                fb_bas = f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功（标题：{cdp_res.get('page_title')}），已留存样例与 XHR 接口清单；待补齐续页与字段映射后交采集开发。"
+                dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
+                rec = self.wb.record_decision(
+                    session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                )
+                return {"plan": plan, "decision": rec}
+
+            # Cloud headed Chrome CDP could NOT access URL or captured 0 items -> REQUEST USER LOCAL INCOGNITO CHROME!
+            local_req = build_local_incognito_instructions(entry_url)
+            fail_reason = cdp_res.get("error") or cdp_res.get("nav_error") or (
+                f"云端有头 Google Chrome 访问返回 HTTP {cdp_res.get('page_status')}（诊断={cdp_res.get('diagnostic', {}).get('category')}，捕获记录数={cdp_res.get('captured_item_count', 0)}）"
+            )
             plan = {
                 "ok": False,
                 "ready_for_build": False,
+                "needs_local_browser": True,
                 "entry_url": entry_url,
-                "http_status_l0": status,
-                "page_title": page_title,
-                "body_length": len(body),
-                "ats_detected": "mokahr_spa",
-                "recommended_template": "probe/composite/mokahr_spa/v1",
-                "runtime_levels": {"list": "L3_headed_cdp_required", "detail": "L3_headed_cdp_required"},
-                "required_capabilities": ["http", "headed_cdp"],
-                "chrome_detected": chrome_bin,
-                "headed_node_enabled": has_headed_node,
-                "unresolved_limitations": reasons,
+                "ats_detected": "mokahr_spa" if is_mokahr else "unknown_spa",
+                "cloud_cdp_result": cdp_res,
+                "local_browser_request": local_req,
+                "runtime_levels": {"list": "L3_local_incognito_cdp_requested", "detail": "unverified"},
+                "required_capabilities": ["http", "headed_cdp", "local_incognito_cdp"],
+                "unresolved_limitations": [
+                    f"云端有头 Google Chrome CDP 无法获取有效数据：{fail_reason}。",
+                    "已请求接入用户本地 Google Chrome（无痕模式 --incognito）继续探测。",
+                ],
             }
             write_json(out_dir / "plan.json", plan)
-            fb_dec = "探测阻断：目标站为 MokaHR 前端渲染 SPA（需 L3 有头 Chrome CDP），当前环境缺少浏览器/headed_cdp 能力，无法在 L0 复现职位数据。"
-            fb_bas = " ".join(reasons)
+            fb_dec = "云端有头 Chrome CDP 无法访问或未抓到目标数据，请求接入用户本地无痕模式 Google Chrome 继续探测。"
+            fb_bas = f"{fail_reason}。请在本机以 --incognito 无痕模式启动 Chrome 并接入 CDP 后点击继续探测。"
             dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
             rec = self.wb.record_decision(
                 session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+            )
+            # Emit structured local_browser_request event for the Workbench UI!
+            append_jsonl(
+                self.wb._sdir(session_id) / "events.jsonl",
+                {
+                    "type": "local_browser_request",
+                    "timestamp": utc_now_iso(),
+                    "data": {
+                        "ticket_id": ticket["ticket_id"],
+                        "reason": fail_reason,
+                        **local_req,
+                    },
+                },
             )
             return {"plan": plan, "decision": rec}
 
@@ -623,10 +674,38 @@ class CollaborativeOrchestrator:
 
             plan = probe_res["plan"]
 
-            # STRICT GATE: If probe did NOT verify reproducible real data, STOP HERE and block!
+            # STRICT GATE: If probe requested local incognito Chrome, pause cleanly in waiting_local_browser!
+            if plan.get("needs_local_browser"):
+                ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
+                fb_dec = f"等待用户接入本地无痕 Google Chrome：{target['source_id']} 云端有头 CDP 探测受阻，暂不进入采集开发。"
+                fb_bas = "；".join(plan.get("unresolved_limitations") or ["云端有头 CDP 无法访问目标页"])
+                c_dec, c_bas = self._call_llm_for_decision("controller", ctrl_prompt, {"probe_plan": plan}, fb_dec, fb_bas, use_llm)
+                self.wb.record_decision(
+                    sid,
+                    role="controller",
+                    decision=c_dec,
+                    basis=c_bas,
+                    artifact_refs=[str(Path(t_probe["out_dir"]) / "plan.json")],
+                )
+                self.wb.update_session_status(
+                    sid,
+                    status="waiting_local_browser",
+                    active_role="probe",
+                    progress_message="等待用户启动本地无痕模式 Google Chrome 并接入 CDP",
+                )
+                return {
+                    "session_id": sid,
+                    "status": "waiting_local_browser",
+                    "target": target,
+                    "probe_plan": plan,
+                    "dual_verify": {"passed": False, "reason": fb_bas},
+                    "registered": None,
+                }
+
+            # STRICT GATE: If probe did NOT verify reproducible real data ready for build, STOP HERE and block!
             if not plan.get("ready_for_build"):
                 ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
-                fb_dec = f"接入阻断：{target['source_id']} 尚未通过站点探测，不生成也不发布候选流程包。"
+                fb_dec = f"接入暂停：{target['source_id']} 已留存探测证据，但尚未满足自动建包交付条件，不发布候选流程包。"
                 fb_bas = "；".join(plan.get("unresolved_limitations") or ["探测未取得可复现样本"])
                 c_dec, c_bas = self._call_llm_for_decision("controller", ctrl_prompt, {"probe_plan": plan}, fb_dec, fb_bas, use_llm)
                 self.wb.record_decision(
@@ -833,3 +912,90 @@ class CollaborativeOrchestrator:
             )
             self.wb.close_session(sid, status="error", summary={"error": str(exc)})
             return {"session_id": sid, "status": "error", "error": str(exc), "dual_verify": {"passed": False}}
+
+    def resume_with_local_incognito_browser(
+        self,
+        session_id: str,
+        *,
+        cdp_url: str,
+        incognito_confirmed: bool = True,
+        use_llm: bool = False,
+    ) -> dict[str, Any]:
+        """Resume a paused probe session by attaching to the user's local Incognito Google Chrome CDP."""
+        if not incognito_confirmed:
+            raise ValueError("必须确认本地 Google Chrome 已以无痕模式（--incognito）启动后再接入探测。")
+
+        detail = self.wb.get_session_detail(session_id)
+        target = detail["target"]
+        entry_url = target.get("url", "")
+        is_mokahr = "mokahr" in entry_url.lower() or "dji.com" in entry_url.lower()
+
+        self.wb.update_session_status(
+            session_id,
+            status="running",
+            active_role="probe",
+            progress_message=f"正在通过用户本地无痕 Google Chrome CDP ({cdp_url}) 重新探测 {entry_url}...",
+        )
+        t_local = self.wb.dispatch_ticket(
+            session_id,
+            actor_role="controller",
+            target_role="probe",
+            purpose=f"接入用户本地无痕 Chrome ({cdp_url}) 复核 {entry_url} 的真实数据来源与接口",
+        )
+        out_dir = Path(t_local["out_dir"])
+        _pver, prompt_text = self.wb.get_ticket_prompt("probe", t_local["ticket_id"])
+
+        try:
+            cdp_res = probe_via_existing_cdp(
+                cdp_url,
+                entry_url,
+                is_mokahr=is_mokahr,
+                wait_sec=12.0,
+                source_label="user_local_incognito_chrome",
+            )
+        except Exception as exc:
+            cdp_res = {"ok": False, "error": f"连接本地无痕 Chrome CDP ({cdp_url}) 失败：{exc}", "needs_local_browser": True}
+
+        plan = {
+            "ok": bool(cdp_res.get("ok")),
+            "source_label": "user_local_incognito_chrome",
+            "incognito_confirmed": True,
+            "cdp_url": cdp_url,
+            "entry_url": entry_url,
+            "result": cdp_res,
+        }
+        write_json(out_dir / "plan_local_cdp.json", plan)
+
+        if cdp_res.get("ok"):
+            fb_dec = f"本地无痕 Chrome CDP 探测成功：捕获 {cdp_res.get('captured_item_count')} 条记录（声明总数 {cdp_res.get('declared_total')}）。"
+            fb_bas = f"通过本地真实 Google Chrome ({cdp_res.get('browser')}) 无痕模式抓取到真实列表数据，已落盘样例与接口清单。"
+            dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
+            self.wb.record_decision(
+                session_id, role="probe", ticket_id=t_local["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan_local_cdp.json")]
+            )
+            self.wb.record_decision(
+                session_id,
+                role="controller",
+                decision="本地无痕浏览器探测已取回真实样本与接口证据，待确认字段映射与运行环境后进入采集开发。",
+                basis=f"捕获记录 {cdp_res.get('captured_item_count')} 条，声明总数 {cdp_res.get('declared_total')}，需明确后续日常运行的浏览器/代理条件。",
+                artifact_refs=[str(out_dir / "plan_local_cdp.json")],
+            )
+            self.wb.close_session(session_id, status="completed", summary={"local_cdp": cdp_res})
+            return {"session_id": session_id, "status": "completed", "plan": plan}
+
+        err_msg = cdp_res.get("error") or cdp_res.get("nav_error") or "本地无痕 Chrome 未捕获到有效职位列表数据"
+        self.wb.record_decision(
+            session_id,
+            role="probe",
+            ticket_id=t_local["ticket_id"],
+            decision="本地无痕 Chrome CDP 接入失败或未捕获到数据，保持等待重试。",
+            basis=err_msg,
+            artifact_refs=[str(out_dir / "plan_local_cdp.json")],
+        )
+        self.wb.update_session_status(
+            session_id,
+            status="waiting_local_browser",
+            active_role="probe",
+            progress_message=f"本地无痕 Chrome 接入未成功：{err_msg}",
+        )
+        return {"session_id": session_id, "status": "waiting_local_browser", "error": err_msg, "plan": plan}

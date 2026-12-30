@@ -4,9 +4,9 @@
   "name": "cdp_observe",
   "version": "v1",
   "depends_on": [],
-  "admitted_at": "2026-12-30T10:17:27.341Z",
+  "admitted_at": "2026-12-30T10:46:40.036Z",
   "last_test": {
     "passed": true,
-    "at": "2026-12-30T10:17:27.341Z"
+    "at": "2026-12-30T10:46:40.036Z"
   }
 }

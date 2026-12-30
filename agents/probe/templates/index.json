@@ -1,6 +1,6 @@
 {
   "role": "probe",
-  "updated_at": "2026-12-30T10:17:27.409Z",
+  "updated_at": "2026-12-30T10:46:40.150Z",
   "basic": [
     {
       "name": "cdp_observe",
@@ -14,7 +14,7 @@
           "depends_on": [],
           "last_test": {
             "passed": true,
-            "at": "2026-12-30T10:17:27.341Z"
+            "at": "2026-12-30T10:46:40.036Z"
           }
         }
       ]
@@ -83,6 +83,23 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:59:54.278Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "local_incognito_cdp",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/local_incognito_cdp/v1",
+          "summary": "当云端有头 Google Chrome CDP 无法访问目标 URL（如地域封锁、WAF、强风控或本地内网）时，生成【用户本地无痕模式（`--incognito`）Google Chrome】启动指令，并通过 CDP 接入复核真实响应。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T10:46:40.146Z"
           }
         }
       ]

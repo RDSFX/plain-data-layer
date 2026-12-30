@@ -1,37 +1,19 @@
 from __future__ import annotations
 import os
-import shutil
-import socket
-from pathlib import Path
+from plain_data_layer.agents.cdp_helper import find_free_port, find_google_chrome
 
 
 def find_local_chrome(explicit_path: str | None = None) -> str | None:
-    if explicit_path and Path(explicit_path).exists():
-        return explicit_path
-    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-        base = os.environ.get(env_key)
-        if base:
-            c = Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
-            if c.exists():
-                return str(c)
-    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
-        w = shutil.which(name)
-        if w:
-            return w
-    return None
-
-
-def find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """Locate official Google Chrome ONLY (excludes Chromium)."""
+    return find_google_chrome(explicit_path)
 
 
 def build_chrome_args(
     executable_path: str,
     port: int,
     *,
-    headed: bool = False,
+    headed: bool = True,
+    incognito: bool = True,
     proxy_url: str | None = None,
     user_data_dir: str | None = None,
 ) -> list[str]:
@@ -42,8 +24,12 @@ def build_chrome_args(
         "--no-default-browser-check",
         "--disable-gpu",
     ]
+    if incognito:
+        args.append("--incognito")
     if not headed:
         args.append("--headless=new")
+    if os.name != "nt":
+        args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
     if proxy_url:
         args.append(f"--proxy-server={proxy_url}")
     if user_data_dir:

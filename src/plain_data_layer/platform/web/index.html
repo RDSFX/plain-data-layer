@@ -1,148 +1,184 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>plain-data-layer · B 阶段 Agent 协作采集控制台</title>
+  <title>data-flow · B 阶段协作采集控制台</title>
+  <script>
+    (function () {
+      let mode = "light";
+      try {
+        const saved = localStorage.getItem("pdl-theme");
+        if (saved === "dark" || saved === "light") mode = saved;
+      } catch {}
+      document.documentElement.dataset.theme = mode;
+    })();
+  </script>
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar">
+    <!-- Left Rail (184px, data-flow Design v1.0) -->
+    <aside class="rail">
       <div class="brand">
-        <span class="brand-dot"></span>
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="8" height="7" rx="2" fill="currentColor" opacity=".9"/>
+          <rect x="14" y="3" width="8" height="7" rx="2" fill="currentColor" opacity=".45"/>
+          <rect x="2" y="14" width="20" height="7" rx="2" fill="currentColor" opacity=".2"/>
+          <path d="M10 6.5h4M18 10v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
         <div>
-          <div class="brand-title">plain-data-layer</div>
-          <div class="brand-sub">B 阶段协作采集控制台 · v0.5</div>
+          <div class="brand-title">data-flow</div>
+          <div class="brand-sub">B 阶段 · v0.5</div>
         </div>
       </div>
 
-      <nav class="nav">
+      <nav class="nav" aria-label="主导航">
         <button class="nav-item active" data-view="pipelines">
-          <span class="nav-ico">◈</span><span>流水线与版本</span>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>流水线</span>
         </button>
         <button class="nav-item" data-view="inspector">
-          <span class="nav-ico">◎</span><span>体检与原始溯源</span>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>体检与溯源</span>
         </button>
         <button class="nav-item" data-view="workbench">
-          <span class="nav-ico">✦</span><span>Agent 协作台</span>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5L12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+          <span>Agent 协作台</span>
         </button>
         <button class="nav-item" data-view="config">
-          <span class="nav-ico">⚙</span><span>Agent 配置与模板库</span>
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 15a3 3 0 100-6 3 3 0 000 6zm7.4-2.1a1.6 1.6 0 00.3 1.8l.1.1a2 2 0 01-2.8 2.8l-.1-.1a1.6 1.6 0 00-1.8-.3 1.6 1.6 0 00-1 1.5V19a2 2 0 01-4 0v-.1a1.6 1.6 0 00-1-1.5 1.6 1.6 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.6 1.6 0 00.3-1.8 1.6 1.6 0 00-1.5-1H5a2 2 0 010-4h.1a1.6 1.6 0 001.5-1 1.6 1.6 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.6 1.6 0 001.8.3H11a1.6 1.6 0 001-1.5V5a2 2 0 014 0v.1a1.6 1.6 0 001 1.5 1.6 1.6 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.6 1.6 0 00-.3 1.8V11c0 .7.4 1.3 1 1.5h.1a2 2 0 010 4h-.1a1.6 1.6 0 00-1.5 1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <span>配置与模板</span>
         </button>
         <button class="nav-item" data-view="nodes">
-          <span class="nav-ico">⬡</span><span>节点与代理</span>
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8.2 7.2l2.7 8.5M15.8 7.2l-2.7 8.5M8.5 6h7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span>节点管理</span>
         </button>
       </nav>
 
-      <div class="sidebar-foot">
-        <div class="kpi-mini">
-          <span class="muted-xs">已发布源</span>
-          <strong id="kpiSources">-</strong>
-        </div>
-        <div class="kpi-mini">
-          <span class="muted-xs">运行批次</span>
-          <strong id="kpiBatches">-</strong>
-        </div>
-        <button id="themeToggle" class="btn btn-ghost btn-block">切换浅色 / 深色</button>
-        <div id="serverTime" class="muted-xs">加载中...</div>
+      <div class="rail-foot">
+        <button id="themeToggle" class="btn btn-rail" title="切换浅色或深色主题">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a6 6 0 009 9 9 9 0 11-9-9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          <span id="themeLabel">深色模式</span>
+        </button>
+        <div id="serverTime" class="rail-meta">同步中...</div>
       </div>
     </aside>
 
+    <!-- Main Content Column (100dvh, zero global scrollbar) -->
     <main class="main">
-      <header class="topbar">
-        <div class="topbar-title">
-          <h1 id="viewTitle">流水线与版本</h1>
-          <div id="viewDesc" class="muted-sm">平台与独立命令行共享同一份流程包；日常运行告警不自动唤起 Agent。</div>
+      <header class="page-tools">
+        <div class="title-group">
+          <h1 id="viewTitle">流水线</h1>
+          <span id="globalStatusPill" class="pill pill-ok"><span class="dot"></span>运行器就绪</span>
+          <span id="topSingboxBadge" class="pill">sing-box</span>
+          <span id="llmBadge" class="pill">模型检查中</span>
         </div>
-        <div class="topbar-actions">
-          <span id="llmBadge" class="badge badge-warn">检查模型配置...</span>
-          <span id="topSingboxBadge" class="badge">sing-box</span>
-          <button id="refreshBtn" class="btn btn-sm">刷新</button>
+        <div class="controls-bar">
+          <span id="viewDesc" class="muted-sm hide-narrow">双端统一流程包 · 告警不自动唤起 Agent</span>
+          <button id="refreshBtn" class="btn sm">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M4 4v5h5M20 20v-5h-5M5.6 9A7 7 0 0119 7.5M18.4 15A7 7 0 015 16.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            刷新
+          </button>
         </div>
       </header>
 
-      <!-- VIEW 1: PIPELINES (2-column fixed-viewport split, internal scroll only) -->
+      <!-- VIEW 1: PIPELINES -->
       <section id="view-pipelines" class="view active">
+        <div id="pipelineMetrics" class="df-metrics">
+          <div class="metric-cell"><span class="metric-label">已发布数据源</span><strong id="mSources">-</strong></div>
+          <div class="metric-cell"><span class="metric-label">历史运行批次</span><strong id="mBatches">-</strong></div>
+          <div class="metric-cell"><span class="metric-label">已放行可用源</span><strong id="mReleased">-</strong></div>
+          <div class="metric-cell"><span class="metric-label">定时调度计划</span><strong id="mSchedules">-</strong></div>
+        </div>
+
         <div class="split-main">
-          <div class="pane">
+          <div class="df-card pane">
             <div class="pane-head">
-              <h2>大类数据源与版本管理</h2>
-              <span class="muted-xs">切换/回退不影响在途批次</span>
+              <h2>数据源与流程版本</h2>
+              <span class="muted-xs">版本切换与回退不影响在途批次</span>
             </div>
             <div id="pipelinesContainer" class="pane-scroll stack"></div>
           </div>
 
           <div class="pane-col-right">
-            <div class="pane pane-half">
+            <div class="df-card pane pane-half">
               <div class="pane-head">
-                <h2>大类聚合预览（仅已放行）</h2>
+                <h2>大类聚合（仅消费已放行批次）</h2>
                 <div class="row-gap">
-                  <button class="btn btn-xs" onclick="loadAggregate('recruitment')">招聘</button>
-                  <button class="btn btn-xs" onclick="loadAggregate('news')">快讯</button>
+                  <button class="btn xs" onclick="loadAggregate('recruitment')">招聘聚合</button>
+                  <button class="btn xs" onclick="loadAggregate('news')">快讯聚合</button>
                 </div>
               </div>
               <div class="pane-scroll stack-sm">
                 <div id="aggregateCards" class="agg-grid"></div>
-                <pre id="aggregateBox" class="code-box">点击上方按钮查看已放行数据的维度汇总与来源批次。</pre>
+                <pre id="aggregateBox" class="code-box">点击上方按钮查看已放行数据的维度分布与来源批次。</pre>
               </div>
             </div>
 
-            <div class="pane pane-half">
-              <div class="pane-head">
-                <h2>定时调度（5 字段 Cron · UTC+8）</h2>
-              </div>
+            <div class="df-card pane pane-half">
+              <div class="pane-head"><h2>定时任务（5 字段 Cron · UTC+8）</h2></div>
               <form id="scheduleForm" class="inline-bar">
                 <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:110px;" required />
                 <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:100px;" required />
                 <input id="schName" type="text" placeholder="名称（可选）" style="flex:1;min-width:80px;" />
-                <button type="submit" class="btn btn-primary btn-xs">新建</button>
+                <button type="submit" class="btn primary xs">新建</button>
               </form>
-              <div id="schedulesList" class="pane-scroll stack-sm"></div>
+              <div id="schedulesList" class="pane-scroll stack-xs"></div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 2: INSPECTOR & PROVENANCE (3-column locked-height layout) -->
+      <!-- VIEW 2: INSPECTOR & PROVENANCE -->
       <section id="view-inspector" class="view">
         <div class="split-3">
-          <div class="pane">
+          <div class="df-card pane">
             <div class="pane-head">
               <h2>运行批次</h2>
-              <span id="batchCountBadge" class="badge">0</span>
+              <span id="batchCountBadge" class="pill">0</span>
             </div>
             <div id="batchList" class="pane-scroll stack-xs"></div>
           </div>
 
-          <div class="pane">
+          <div class="df-card pane">
             <div class="pane-head">
               <h2>体检结论与异常记录</h2>
-              <button id="initiateRevisionBtn" class="btn btn-warn btn-xs" disabled>发起修正</button>
+              <button id="initiateRevisionBtn" class="btn warn xs" disabled>发起修正</button>
             </div>
-            <div id="batchDetailBox" class="pane-scroll stack-sm muted-sm">请从左侧选择一个批次查看体检指标与异常明细。</div>
+            <div id="batchDetailBox" class="pane-scroll stack-sm muted-sm">请从左侧选择一个批次查看覆盖率、缺失率、变更明细与异常记录。</div>
           </div>
 
-          <div class="pane">
+          <div class="df-card pane">
             <div class="pane-head">
               <h2>单条记录原始溯源链</h2>
-              <span class="muted-xs">raw_refs → 响应 → 尝试</span>
+              <span class="muted-xs">raw_refs → 原始响应 → 尝试表</span>
             </div>
             <div class="pane-scroll">
-              <pre id="provenanceBox" class="code-box code-full">点击中间面板的记录 ID 展开原始引用、原始响应与全部请求尝试（含超时重试）。</pre>
+              <pre id="provenanceBox" class="code-box code-full">点击中间面板的记录 ID 即可追溯至原始行位置、响应原文与全部尝试（含超时重试）。</pre>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 3: AGENT WORKBENCH (Left: Intake + Sessions, Right: Live SSE Timeline) -->
+      <!-- VIEW 3: AGENT WORKBENCH (data-flow style top strip + 2-pane live feed) -->
       <section id="view-workbench" class="view">
+        <div class="df-card wb-strip">
+          <div class="row-gap">
+            <span class="muted-xs" style="font-weight:600;">当前会话</span>
+            <strong id="timelineTitle">未选择会话</strong>
+            <span id="timelineStatusBadge" class="pill">空闲</span>
+            <span id="sseStatusBadge" class="pill pill-ok hidden"><span class="dot pulse"></span>实时流</span>
+          </div>
+          <div id="agentStageStrip" class="stepper"></div>
+        </div>
+
         <div class="split-workbench">
           <div class="wb-left">
-            <div class="pane wb-intake-pane">
+            <div class="df-card pane wb-intake-pane">
               <div class="pane-head">
-                <h2>新源接入表单</h2>
-                <button type="button" class="btn btn-xs" onclick="previewTarget()">预览 target</button>
+                <h2>提交新源接入</h2>
+                <button type="button" class="btn xs" onclick="previewTarget()">预览 target</button>
               </div>
               <div class="pane-scroll">
                 <form id="intakeForm" class="form-stack">
@@ -157,74 +193,66 @@
                   </label>
                   <label class="inline-check">
                     <input id="inUseLlm" type="checkbox" checked />
-                    <span>使用真实 7 角色 LLM 渠道协作</span>
+                    <span>启用 7 角色真实 LLM 渠道协作</span>
                   </label>
-                  <div class="row-gap">
-                    <button id="intakeSubmitBtn" type="submit" class="btn btn-primary btn-sm" style="flex:1;">提交主控接入</button>
-                  </div>
+                  <button id="intakeSubmitBtn" type="submit" class="btn primary sm">提交主控接入</button>
                 </form>
                 <pre id="targetPreview" class="code-box hidden" style="margin-top:8px;"></pre>
               </div>
             </div>
 
-            <div class="pane wb-sessions-pane">
+            <div class="df-card pane wb-sessions-pane">
               <div class="pane-head">
-                <h2>协作会话列表</h2>
-                <span id="sessionCountBadge" class="badge">0</span>
+                <h2>会话列表</h2>
+                <span id="sessionCountBadge" class="pill">0</span>
               </div>
               <div id="sessionList" class="pane-scroll stack-xs"></div>
             </div>
           </div>
 
-          <div class="pane wb-right">
+          <div class="df-card pane wb-right">
             <div class="pane-head">
-              <div class="row-gap">
-                <h2 id="timelineTitle">会话时间线</h2>
-                <span id="timelineStatusBadge" class="badge">未选择</span>
-                <span id="sseStatusBadge" class="badge hidden">实时同步</span>
-              </div>
+              <h2>主控派单与专职实时监视</h2>
               <div id="timelineProgress" class="muted-xs"></div>
             </div>
-            <div id="sessionTimeline" class="pane-scroll stack-sm">
-              <div class="empty-state">在左侧提交新源接入或选择一个历史会话，主控派单与专职 <code>decision / basis</code> 将在此实时流式呈现。</div>
+            <div id="sessionTimeline" class="pane-scroll chat-feed">
+              <div class="empty-state">在左侧提交新源接入或选择一个历史会话，主控派单、专职 <code>decision / basis</code> 与本地无痕浏览器接入请求将实时流式呈现。</div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 4: CONFIG & TEMPLATES (Sub-tabs, zero outer scroll) -->
+      <!-- VIEW 4: CONFIG & TEMPLATES -->
       <section id="view-config" class="view">
-        <div class="subtab-bar">
+        <div class="df-tabs">
           <button class="subtab active" data-subtab="cfg-llm">7 角色模型渠道</button>
           <button class="subtab" data-subtab="cfg-prompts">提示词治理（仅设计者）</button>
           <button class="subtab" data-subtab="cfg-templates">专职模板库（basic / composite）</button>
-          <div style="margin-left:auto;" class="row-gap">
-            <span id="llmFilePath" class="muted-xs">config/agents/llm.yaml</span>
-          </div>
+          <span id="llmFilePath" class="muted-xs" style="margin-left:auto;align-self:center;">config/agents/llm.yaml</span>
         </div>
 
         <div id="subtab-cfg-llm" class="subtab-panel active">
-          <div class="pane full-pane">
+          <div class="df-card pane full-pane">
             <div class="pane-head">
-              <h2>OpenAI 兼容模型渠道配置</h2>
-              <button id="saveLlmBtn" class="btn btn-primary btn-xs">保存并校验配置</button>
+              <h2>OpenAI 兼容渠道配置</h2>
+              <button id="saveLlmBtn" class="btn primary xs">保存并校验</button>
             </div>
-            <div id="llmErrors" class="alert hidden" style="margin:8px 14px 0;"></div>
+            <div id="llmErrors" class="df-alert error hidden" style="margin:10px 16px 0;"></div>
             <div id="llmGrid" class="pane-scroll llm-grid"></div>
           </div>
         </div>
 
         <div id="subtab-cfg-prompts" class="subtab-panel">
-          <div class="pane full-pane">
+          <div class="df-card pane full-pane">
             <div class="pane-head">
               <div class="row-gap">
-                <h2>系统提示词版本管理</h2>
+                <h2>系统提示词版本</h2>
                 <select id="promptRoleSelect"></select>
                 <span id="promptMeta" class="muted-xs"></span>
               </div>
               <div class="row-gap">
-                <input id="promptNote" type="text" placeholder="版本变更说明" style="width:200px;" />
-                <button class="btn btn-primary btn-xs" onclick="savePrompt()">以设计者身份保存并启用新版</button>
+                <input id="promptNote" type="text" placeholder="版本变更说明" style="width:180px;" />
+                <button class="btn primary xs" onclick="savePrompt()">以设计者身份启用新版</button>
               </div>
             </div>
             <div class="pane-scroll" style="display:flex;flex-direction:column;">
@@ -234,27 +262,27 @@
         </div>
 
         <div id="subtab-cfg-templates" class="subtab-panel">
-          <div class="pane full-pane">
+          <div class="df-card pane full-pane">
             <div class="pane-head">
               <div class="row-gap">
                 <h2>专职角色模板库</h2>
                 <select id="templateRoleSelect"></select>
               </div>
-              <span class="muted-xs">所有模板均附带独立单测，入库不覆盖旧版本</span>
+              <span class="muted-xs">独立单测门禁 · 入库不覆盖旧版本</span>
             </div>
-            <div id="templateList" class="pane-scroll stack-sm"></div>
+            <div id="templateList" class="pane-scroll stack-xs"></div>
           </div>
         </div>
       </section>
 
-      <!-- VIEW 5: NODES & SING-BOX PROXIES -->
+      <!-- VIEW 5: NODES & SING-BOX -->
       <section id="view-nodes" class="view">
         <div class="split-nodes">
           <div class="pane-col-left">
-            <div class="pane">
+            <div class="df-card pane">
               <div class="pane-head">
                 <h2>URL 导入 sing-box 节点</h2>
-                <span id="singboxStatusBadge" class="badge">检查中</span>
+                <span id="singboxStatusBadge" class="pill">检查中</span>
               </div>
               <div class="pane-scroll">
                 <form id="importNodeForm" class="form-stack">
@@ -266,39 +294,33 @@
                       <option value="relay">前置 / 直出节点 (relay)</option>
                       <option value="exit">落地节点 (exit)</option>
                     </select>
-                    <button type="submit" class="btn btn-primary btn-xs">导入</button>
-                    <button type="button" class="btn btn-xs" onclick="reloadSingbox()">重载</button>
+                    <button type="submit" class="btn primary xs">导入</button>
+                    <button type="button" class="btn xs" onclick="reloadSingbox()">重载</button>
                   </div>
                 </form>
-                <div id="singboxError" class="alert hidden" style="margin-top:8px;"></div>
+                <div id="singboxError" class="df-alert error hidden" style="margin-top:8px;"></div>
               </div>
             </div>
 
-            <div class="pane">
-              <div class="pane-head"><h2>新建 sing-box 链式代理（detour）</h2></div>
+            <div class="df-card pane">
+              <div class="pane-head"><h2>新建链式代理（detour）</h2></div>
               <div class="pane-scroll">
                 <form id="chainNodeForm" class="form-stack">
-                  <label>前置节点 (relay)
-                    <select id="chainRelaySelect"></select>
-                  </label>
-                  <label>落地节点 (exit)
-                    <select id="chainExitSelect"></select>
-                  </label>
-                  <label>链式节点名称（可选）
-                    <input id="chainNodeName" type="text" placeholder="例如：HK_Relay → TW_Exit" />
-                  </label>
-                  <button type="submit" class="btn btn-primary btn-xs">创建链式代理</button>
+                  <label>前置节点 (relay)<select id="chainRelaySelect"></select></label>
+                  <label>落地节点 (exit)<select id="chainExitSelect"></select></label>
+                  <label>组合名称（可选）<input id="chainNodeName" type="text" placeholder="例如：HK_Relay → TW_Exit" /></label>
+                  <button type="submit" class="btn primary xs">创建链式组合</button>
                 </form>
               </div>
             </div>
           </div>
 
-          <div class="pane">
+          <div class="df-card pane">
             <div class="pane-head">
-              <h2>执行节点池与代理出口</h2>
-              <span class="muted-xs">勾选启用后供采集任务路由</span>
+              <h2>执行节点池与浏览器/代理能力</h2>
+              <span class="muted-xs">已含云端真实有头 Google Chrome CDP 与本地无痕接入</span>
             </div>
-            <div id="nodesList" class="pane-scroll stack-sm"></div>
+            <div id="nodesList" class="pane-scroll stack-xs"></div>
           </div>
         </div>
       </section>
