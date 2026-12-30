@@ -217,8 +217,38 @@ def _is_encrypted_json_envelope(payload: Any) -> tuple[bool, str]:
     return False, ""
 
 
+_METADATA_API_HINTS = (
+    "category", "city", "cities", "enum", "department", "privacy", "country",
+    "callingcode", "filter", "areas", "module", "banner", "config", "dict",
+    "group-by", "recent", "hot", "recommend", "notice", "announcement", "login",
+    "csrf", "token", "captcha", "track", "log", "metric", "lang", "i18n",
+)
+_JOB_LIST_API_HINTS = (
+    "jobs/v2", "jobpage", "getjobadpagelist", "position/list", "positions",
+    "job/list", "getjoblist", "searchjobpage", "post/query", "joblist",
+    "search/job", "job/search", "position-list", "recruit/job",
+)
+
+
+def _is_metadata_api_url(url: str) -> bool:
+    low = (url or "").lower().split("?", 1)[0]
+    if any(h in low for h in _JOB_LIST_API_HINTS):
+        return False
+    return any(h in low for h in _METADATA_API_HINTS)
+
+
+def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int]:
+    low = str(api.get("url") or "").lower().split("?", 1)[0]
+    is_job = 1 if any(h in low for h in _JOB_LIST_API_HINTS) else 0
+    is_meta = 1 if _is_metadata_api_url(low) else 0
+    has_items = 1 if (api.get("item_count") or 0) >= 2 else 0
+    # Prefer real job endpoints over metadata; among job endpoints prefer plaintext with items or large encrypted payload
+    size_score = int(api.get("item_count") or 0) * 100 + int(api.get("body_length") or 0) // 500
+    return (is_job * 3 - is_meta * 3 + has_items, 0 if api.get("is_encrypted") else 1, size_score)
+
+
 def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
-    """Infer clean field mapping directly from a probed real item sample."""
+    """Infer clean field mapping directly from a probed real item sample across common ATS schemas."""
     if not isinstance(sample, dict):
         return {
             "job_id": {"source": "list", "path": "id"},
@@ -232,20 +262,30 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
         for c in cands:
             if c in keys:
                 return c
+        low_map = {k.lower(): k for k in keys}
+        for c in cands:
+            if c.lower() in low_map:
+                return low_map[c.lower()]
         return default
 
-    id_key = pick(["id", "jobId", "PostId", "code", "Id", "JobAdId"], "id")
-    title_key = pick(["title", "RecruitPostName", "name", "jobTitle", "postName", "JobAdName"], "title")
-    loc_key = pick(["locations", "LocationName", "city", "cities", "workLocation", "location", "LocNames"], "locations")
+    id_key = pick(["id", "jobId", "PostId", "JobAdId", "jobUnionId", "code", "Id", "positionId"], "id")
+    title_key = pick(["title", "RecruitPostName", "JobAdName", "jobTitle", "positionName", "name", "postName"], "title")
+    loc_key = pick(
+        ["locations", "city_list", "cityList", "LocNames", "LocationName", "cityName", "workLocation", "city", "cities", "location"],
+        "locations",
+    )
     req_key = pick(
-        ["jobDescription", "requirement", "Requirement", "Responsibility", "description", "summary", "content", "Duty"],
+        [
+            "jobDescription", "requirement", "Requirement", "jobRequire", "jobRequirement",
+            "Responsibility", "Require", "Duty", "jobDuty", "description", "jobDesc", "summary", "content",
+        ],
         "jobDescription",
     )
     req_rule: dict[str, Any] = {"source": "list", "path": req_key}
     raw_req = sample.get(req_key)
     if isinstance(raw_req, str) and ("<" in raw_req and ">" in raw_req):
         req_rule["strip_html"] = True
-    elif req_key == "jobDescription":
+    elif req_key in ("jobDescription", "jobRequire", "jobDesc", "Require", "Duty"):
         req_rule["strip_html"] = True
 
     return {
@@ -292,15 +332,19 @@ def _mutate_page2_request(
 ) -> tuple[str | None, str | None, dict[str, Any] | None]:
     """Try building a page-2 request by incrementing known page/offset keys in query or JSON body."""
     m = method.upper()
+    _PAGE_KEYS = (
+        "page", "pageindex", "pageno", "pagenum", "currentpage", "page_index",
+        "page_no", "page_num", "current", "currpage", "curpage", "pagenumber",
+    )
     if m == "GET":
         u = urlsplit(url)
         pairs = parse_qsl(u.query, keep_blank_values=True)
         for idx, (k, v) in enumerate(pairs):
             kl = k.lower()
-            if kl in ("page", "pageindex", "pageno", "pagenum", "currentpage", "p") and v.isdigit():
+            if kl in _PAGE_KEYS and v.isdigit():
                 new_pairs = list(pairs)
                 new_pairs[idx] = (k, str(int(v) + 1))
-                return urlunsplit((u.scheme, u.netloc, u.path, urlencode(new_pairs), "")), None, {"kind": "query_page", "param": k}
+                return urlunsplit((u.scheme, u.netloc, u.path, urlencode(new_pairs), "")), None, {"kind": "query_page", "param": k, "page_base": int(v)}
             if kl in ("offset", "start") and v.isdigit():
                 step = 20
                 for ok, ov in pairs:
@@ -322,13 +366,13 @@ def _mutate_page2_request(
         for k in list(obj.keys()):
             kl = k.lower()
             v = obj[k]
-            if kl in ("page", "pageindex", "pageno", "pagenum", "currentpage", "page_index", "page_no") and isinstance(v, int):
+            if kl in _PAGE_KEYS and isinstance(v, int):
                 obj2 = copy.deepcopy(obj)
                 obj2[k] = v + 1
-                return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_page", "param": k, "base_body": obj}
+                return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_page", "param": k, "page_base": v, "base_body": obj}
             if kl in ("offset", "start") and isinstance(v, int):
                 step = 20
-                for ok in ("limit", "pageSize", "page_size", "size", "count"):
+                for ok in ("limit", "pageSize", "page_size", "size", "count", "PageSize"):
                     if isinstance(obj.get(ok), int) and obj[ok] > 0:
                         step = obj[ok]
                         break
@@ -441,6 +485,7 @@ def verify_http_api_downgrade(api_info: dict[str, Any]) -> dict[str, Any]:
                 "first_page_format": "json",
                 "page_endpoint": ep,
                 "page_param": pag_meta["param"],
+                "page_base": int(pag_meta.get("page_base", 1)),
                 "items_path": items_path or "items",
                 "total_path": total_path or "total",
                 "item_id_field": id_field,
@@ -457,6 +502,7 @@ def verify_http_api_downgrade(api_info: dict[str, Any]) -> dict[str, Any]:
                 "request_headers": safe_headers,
                 "request_body_template": pag_meta["base_body"],
                 "page_body_key": pag_meta["param"] if pag_meta["kind"] == "body_page" else None,
+                "page_base": int(pag_meta.get("page_base", 1)),
                 "offset_body_key": pag_meta["param"] if pag_meta["kind"] == "body_offset" else None,
                 "offset_step": pag_meta.get("step", 20),
                 "items_path": items_path or "items",
@@ -645,8 +691,9 @@ def probe_site_via_cdp(
                     else:
                         deadline = time.monotonic() + wait_sec
                         while time.monotonic() < deadline:
-                            if captured_apis or encrypted_apis:
-                                time.sleep(0.8)
+                            has_job_api = any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis))
+                            if has_job_api:
+                                time.sleep(1.2)
                                 break
                             time.sleep(0.4)
 
@@ -783,17 +830,12 @@ def run_full_downgrade_probe(
     l0_success: dict[str, Any] | None = None
     l2_headless_res: dict[str, Any] | None = None
 
-    # Step 2: L0 Direct HTTP Replay test on the primary captured API (encrypted OR plaintext, GET OR POST!)
-    candidate_api = None
+    # Step 2: L0 Direct HTTP Replay test on the highest-scored job-list API (never let tiny metadata beat real list!)
     enc_apis = headed_res.get("encrypted_apis") or []
     plain_apis = headed_res.get("captured_apis") or []
-    if enc_apis:
-        # Prioritize largest encrypted payload (e.g. jobs/v2)
-        candidate_api = max(enc_apis, key=lambda x: x.get("body_length", 0))
-    elif plain_apis:
-        # Filter out obvious metadata/country-code APIs if a job-like endpoint exists
-        job_like = [a for a in plain_apis if any(k in a["url"].lower() for k in ("job", "post", "recruit", "position", "list", "search", "news"))]
-        candidate_api = job_like[0] if job_like else plain_apis[0]
+    all_cands = list(plain_apis) + list(enc_apis)
+    all_cands.sort(key=_score_candidate_api, reverse=True)
+    candidate_api = all_cands[0] if all_cands else None
 
     if candidate_api:
         emit(f"正在实测接口降级（L0 纯 HTTP {candidate_api['method']} 复放 {candidate_api['url'].split('?')[0]}）...")
@@ -1179,8 +1221,19 @@ def trace_js_decrypt_via_cdp(
                     if p2_ok and pag_meta:
                         parsed_api = urlsplit(str(encrypted_api["url"]))
                         clean_entry = entry_url.split("#", 1)[0]
+                        base_req_body = pag_meta.get("base_body") or json.loads(encrypted_api.get("post_data") or "{}")
+                        req_key = mp["require"]["path"]
+                        has_inline_req = bool(items1[0].get(req_key))
+                        need_moka_detail = (not has_inline_req) and ("ats-apply/website/jobs/v2" in parsed_api.path)
+                        if need_moka_detail:
+                            mp["require"] = {"source": "detail", "path": "data.jobDescription", "strip_html": True}
                         offline_verified = True
                         offline_mapping_hint = mp
+                        site_id_val = base_req_body.get("siteId")
+                        try:
+                            site_id_int: Any = int(site_id_val)
+                        except (TypeError, ValueError):
+                            site_id_int = site_id_val
                         offline_site_cfg = {
                             "base_url": f"{parsed_api.scheme}://{parsed_api.netloc}",
                             "entry_url": entry_url,
@@ -1192,14 +1245,29 @@ def trace_js_decrypt_via_cdp(
                                 "Content-Type": "application/json",
                                 "Accept": "application/json",
                             },
-                            "request_body_template": pag_meta.get("base_body") or json.loads(encrypted_api.get("post_data") or "{}"),
+                            "request_body_template": base_req_body,
                             "page_body_key": pag_meta["param"] if pag_meta.get("kind") == "body_page" else None,
+                            "page_base": int(pag_meta.get("page_base", 1)),
                             "offset_body_key": pag_meta["param"] if pag_meta.get("kind") == "body_offset" else None,
                             "offset_step": int(pag_meta.get("step", 30)),
                             "items_path": items_path or "data.jobs",
                             "total_path": total_path or "data.jobStats.total",
                             "item_id_field": id_f,
-                            "details_required": False,
+                            "details_required": need_moka_detail,
+                            **(
+                                {
+                                    "detail_http_method": "POST",
+                                    "detail_endpoint": "/api/outer/ats-apply/website/job",
+                                    "detail_body_template": {
+                                        "orgId": base_req_body.get("orgId"),
+                                        "siteId": site_id_int,
+                                        "jobId": "{id}",
+                                        "locale": base_req_body.get("locale") or "zh-CN",
+                                    },
+                                }
+                                if need_moka_detail
+                                else {}
+                            ),
                             "pagination": {"mode": "offset_auto", "max_pages": 60},
                             "response_decrypt": {
                                 "algorithm": "aes_cbc_pkcs7",

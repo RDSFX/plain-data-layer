@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import http.cookiejar
 import json
 import math
 import socket
@@ -42,13 +43,15 @@ def _http_fetch(
     proxy_url: str | None = None,
     method: str = "GET",
     body_bytes: bytes | None = None,
+    cookie_jar: http.cookiejar.CookieJar | None = None,
 ) -> tuple[int, str, str]:
     req = urllib.request.Request(url, data=body_bytes, headers=headers or {}, method=method.upper())
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        if proxy_url
-        else urllib.request.build_opener()
-    )
+    handlers: list[Any] = []
+    if cookie_jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
+    if proxy_url:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(req, timeout=timeout_sec) as resp:
             status = getattr(resp, "status", 200)
@@ -372,11 +375,12 @@ def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dic
             if str(site_cfg.get("http_method", "GET")).upper() == "POST":
                 return f"{base_url}{ep}"
             param = site_cfg.get("page_param", "page")
+            page_val = int(site_cfg.get("page_base", 1)) + int(t_in["page"]) - 1
             sep = "&" if "?" in ep else "?"
-            return f"{base_url}{ep}{sep}{urlencode({param: t_in['page']})}"
+            return f"{base_url}{ep}{sep}{urlencode({param: page_val})}"
     elif t_type == "detail":
         ep_tpl = site_cfg.get("detail_endpoint", "/api/detail/{id}")
-        ep = ep_tpl.format(id=t_in["id"])
+        ep = ep_tpl.format(id=t_in["id"]) if "{id}" in ep_tpl else ep_tpl
         return f"{base_url}{ep}"
     raise CollectorError("config_error", f"Cannot build URL for task {task['task_id']}")
 
@@ -640,6 +644,66 @@ def run_collection(
                     "actual_dispatch": actual_dispatch,
                 }
 
+    # Optional L1 CSRF session handshake (e.g. Feishu Hire, Bilibili, Alibaba)
+    session_cookie_jar: http.cookiejar.CookieJar | None = None
+    csrf_headers: dict[str, str] = {}
+    csrf_cfg = site_cfg.get("csrf_handshake")
+    if isinstance(csrf_cfg, dict) and csrf_cfg.get("endpoint"):
+        session_cookie_jar = http.cookiejar.CookieJar()
+        base_u = (run_cfg.get("base_url_override") or site_cfg.get("base_url") or "").rstrip("/")
+        csrf_ep = str(csrf_cfg["endpoint"])
+        csrf_url = csrf_ep if csrf_ep.startswith("http") else f"{base_u}{csrf_ep}"
+        csrf_method = str(csrf_cfg.get("method") or "POST").upper()
+        csrf_hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            **(csrf_cfg.get("headers") or {}),
+        }
+        csrf_body = json.dumps(csrf_cfg.get("body") or {}).encode("utf-8") if csrf_method == "POST" else None
+        try:
+            st_c, _, text_c = _http_fetch(
+                csrf_url,
+                headers=csrf_hdrs,
+                timeout_sec=timeout_sec,
+                proxy_url=run_cfg.get("proxy_url"),
+                method=csrf_method,
+                body_bytes=csrf_body,
+                cookie_jar=session_cookie_jar,
+            )
+            tok = None
+            if st_c == 200 and csrf_cfg.get("token_path"):
+                try:
+                    jc = json.loads(text_c)
+                    ok_t, tv = read_dotted_path(jc, str(csrf_cfg["token_path"]))
+                    if ok_t and tv:
+                        tok = str(tv)
+                except Exception:
+                    pass
+            if not tok and csrf_cfg.get("cookie_name"):
+                for ck in session_cookie_jar:
+                    if ck.name == csrf_cfg["cookie_name"]:
+                        tok = ck.value
+                        break
+            if tok and csrf_cfg.get("header_name"):
+                csrf_headers[str(csrf_cfg["header_name"])] = tok
+        except Exception as exc:
+            err_msg = f"CSRF handshake failed ({csrf_url}): {exc}"
+            write_jsonl(batch_dir / "tasks.jsonl", [])
+            write_jsonl(batch_dir / "attempts.jsonl", [])
+            write_jsonl(batch_dir / "records.jsonl", [])
+            return {
+                "completed": False,
+                "execution_error": {"category": "csrf_error", "message": err_msg},
+                "declared_total": None,
+                "completed_pages": 0,
+                "site_requests": 1,
+                "recovered_timeouts": 0,
+                "invalid_responses": 0,
+                "edges": [],
+                "actual_dispatch": actual_dispatch,
+            }
+
     def pick_node() -> str:
         with stats_lock:
             nid = node_ids[node_rr["i"] % len(node_ids)]
@@ -680,18 +744,32 @@ def run_collection(
                 # Never proxy loopback mock test server URLs through external proxy nodes
                 if proxy_url and ("127.0.0.1" in url or "localhost" in url):
                     proxy_url = None
-                req_method = str(site_cfg.get("http_method", "GET")).upper() if t_type == "list" else "GET"
-                req_headers = {**(site_cfg.get("request_headers") or {}), **headers}
+                req_method = (
+                    str(site_cfg.get("http_method", "GET")).upper()
+                    if t_type == "list"
+                    else str(site_cfg.get("detail_http_method", "GET")).upper()
+                )
+                req_headers = {**(site_cfg.get("request_headers") or {}), **csrf_headers, **headers}
                 req_body_bytes = None
                 if req_method == "POST" and t_type == "list":
                     body_tpl = dict(site_cfg.get("request_body_template") or {})
-                    pno = task.get("input", {}).get("page", 1)
+                    pno = int(task.get("input", {}).get("page", 1))
                     if site_cfg.get("page_body_key"):
-                        body_tpl[site_cfg["page_body_key"]] = pno
+                        page_base = int(site_cfg.get("page_base", 1))
+                        body_tpl[site_cfg["page_body_key"]] = page_base + pno - 1
                     elif site_cfg.get("offset_body_key"):
                         step = int(site_cfg.get("offset_step", 20))
-                        body_tpl[site_cfg["offset_body_key"]] = (int(pno) - 1) * step
+                        body_tpl[site_cfg["offset_body_key"]] = (pno - 1) * step
                     req_body_bytes = json.dumps(body_tpl, ensure_ascii=False).encode("utf-8")
+                    if "content-type" not in {k.lower() for k in req_headers}:
+                        req_headers["Content-Type"] = "application/json"
+                elif req_method == "POST" and t_type == "detail":
+                    dtpl = dict(site_cfg.get("detail_body_template") or {})
+                    det_id = str(task.get("input", {}).get("id", ""))
+                    for dk, dv in list(dtpl.items()):
+                        if dv == "{id}":
+                            dtpl[dk] = det_id
+                    req_body_bytes = json.dumps(dtpl, ensure_ascii=False).encode("utf-8")
                     if "content-type" not in {k.lower() for k in req_headers}:
                         req_headers["Content-Type"] = "application/json"
                 http_status, content_type, body = _http_fetch(
@@ -701,6 +779,7 @@ def run_collection(
                     proxy_url=proxy_url,
                     method=req_method,
                     body_bytes=req_body_bytes,
+                    cookie_jar=session_cookie_jar,
                 )
                 if http_status == 200 and isinstance(decrypt_cfg, dict):
                     try:

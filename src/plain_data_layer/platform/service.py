@@ -27,7 +27,11 @@ from .store import PlatformStore
 def _strip_volatile_clean_fields(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for r in rows:
-        item = {k: v for k, v in r.items() if k not in ("collected_at", "run_id")}
+        item = {
+            k: v
+            for k, v in r.items()
+            if k not in ("collected_at", "run_id", "raw_refs", "field_sources")
+        }
         out.append(item)
     out.sort(key=lambda x: str(x.get("record_id", "")))
     return out

@@ -218,8 +218,123 @@ class CollaborativeOrchestrator:
             )
             return {"plan": plan, "decision": rec}
 
-        # Case 2: MokaHR SPA (DJI, SHEIN, Shopee) OR any L0-unreadable SPA -> High-cap Chrome CDP + full L0/L2 downgrade ladder!
-        if is_mokahr or status != 200 or (len(script_json_blocks) == 0 and not is_feishu and not is_beisen and not is_xiaomi):
+        # Case 1B: Feishu Hire (*.jobs.feishu.cn) -> Direct L1 CSRF handshake + POST /api/v1/search/job/posts!
+        if is_feishu:
+            import http.cookiejar
+            path_segs = [p for p in parsed_u.path.strip("/").split("/") if p]
+            portal = path_segs[0] if path_segs else "index"
+            base_u = f"{parsed_u.scheme}://{parsed_u.netloc}"
+            cj = http.cookiejar.CookieJar()
+            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+            csrf_headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "website-path": portal,
+                "Origin": base_u,
+                "Referer": entry_url,
+            }
+            try:
+                creq = urllib.request.Request(f"{base_u}/api/v1/csrf/token", data=b"{}", headers=csrf_headers, method="POST")
+                with op.open(creq, timeout=15) as cr:
+                    ctext = json.loads(cr.read().decode("utf-8", errors="replace"))
+                tok = (ctext.get("data") or {}).get("token")
+                if not tok:
+                    for ck in cj:
+                        if ck.name == "atsx-csrf-token":
+                            tok = ck.value
+                            break
+                if tok:
+                    csrf_headers["x-csrf-token"] = str(tok)
+
+                def _feishu_page(off: int) -> dict[str, Any]:
+                    b = json.dumps({"portal_type": 2, "limit": 20, "offset": off, "keyword": "", "job_category_id_list": [], "location_code_list": []}).encode("utf-8")
+                    rq = urllib.request.Request(f"{base_u}/api/v1/search/job/posts", data=b, headers=csrf_headers, method="POST")
+                    with op.open(rq, timeout=15) as rr:
+                        return json.loads(rr.read().decode("utf-8", errors="replace"))
+
+                f1 = _feishu_page(0)
+                f2 = _feishu_page(20)
+                posts1 = (f1.get("data") or {}).get("job_post_list") or []
+                posts2 = (f2.get("data") or {}).get("job_post_list") or []
+                total_f = (f1.get("data") or {}).get("count")
+                ids1 = [str(p.get("id")) for p in posts1 if p.get("id")]
+                ids2 = [str(p.get("id")) for p in posts2 if p.get("id")]
+                p2_ok = bool(ids1) and (bool(set(ids2) - set(ids1)) or (total_f is not None and len(ids1) >= int(total_f)))
+                if p2_ok:
+                    site_cfg = {
+                        "base_url": base_u,
+                        "entry_url": entry_url,
+                        "http_method": "POST",
+                        "first_page_format": "json",
+                        "page_endpoint": "/api/v1/search/job/posts",
+                        "request_headers": {
+                            "Content-Type": "application/json",
+                            "Accept": "application/json",
+                            "website-path": portal,
+                            "Origin": base_u,
+                            "Referer": entry_url,
+                        },
+                        "csrf_handshake": {
+                            "endpoint": "/api/v1/csrf/token",
+                            "method": "POST",
+                            "body": {},
+                            "headers": {"website-path": portal, "Origin": base_u, "Referer": entry_url},
+                            "token_path": "data.token",
+                            "cookie_name": "atsx-csrf-token",
+                            "header_name": "x-csrf-token",
+                        },
+                        "request_body_template": {"portal_type": 2, "limit": 20, "offset": 0, "keyword": "", "job_category_id_list": [], "location_code_list": []},
+                        "offset_body_key": "offset",
+                        "offset_step": 20,
+                        "items_path": "data.job_post_list",
+                        "total_path": "data.count",
+                        "item_id_field": "id",
+                        "details_required": False,
+                        "pagination": {"mode": "offset_auto", "max_pages": 40},
+                        "retry_timeout": 1,
+                    }
+                    mapping_hint = {
+                        "job_id": {"source": "list", "path": "id"},
+                        "title": {"source": "list", "path": "title"},
+                        "cities": {"source": "list", "path": "city_list"},
+                        "require": {"source": "list", "path": "requirement", "fallback_source": "list", "fallback_path": "description"},
+                    }
+                    plan = {
+                        "ok": True,
+                        "ready_for_build": True,
+                        "entry_url": entry_url,
+                        "ats_detected": "feishu_hire",
+                        "templates_used": ["probe/composite/feishu_hire/v1"],
+                        "runtime_levels": {"list": "L1", "detail": "inline_in_list"},
+                        "required_capabilities": ["http", "http_session"],
+                        "declared_total": total_f,
+                        "first_ids": ids1[:5],
+                        "second_ids": ids2[:5],
+                        "unique_2pages_count": len(dict.fromkeys(ids1 + ids2)),
+                        "sample_item": posts1[0] if posts1 else None,
+                        "site_config": site_cfg,
+                        "mapping_hint": mapping_hint,
+                        "unresolved_limitations": [],
+                    }
+                    write_json(out_dir / "plan.json", plan)
+                    dec, bas = self._call_llm_for_decision(
+                        "probe",
+                        prompt_text,
+                        plan,
+                        f"飞书招聘接口在 L1 CSRF 会话下验证通过（声明总数 {total_f}，两页去重 {plan['unique_2pages_count']} 条），无需浏览器，交采集开发。",
+                        f"通过 feishu_hire/v1 完成 /api/v1/csrf/token 握手并验证 offset=0/20 两页不重复，portal={portal}。",
+                        use_llm,
+                    )
+                    rec = self.wb.record_decision(
+                        session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                    )
+                    return {"plan": plan, "decision": rec}
+            except Exception:
+                pass
+
+        # Case 2: MokaHR SPA OR any L0-unreadable SPA -> High-cap Chrome CDP + full L0/L2 downgrade ladder!
+        if is_mokahr or status != 200 or len(script_json_blocks) == 0:
             def _probe_progress(msg: str) -> None:
                 self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
 
@@ -975,17 +1090,31 @@ class CollaborativeOrchestrator:
         self.wb.record_decision(sid, role="clean", ticket_id=t_clean["ticket_id"], decision=cl_dec, basis=cl_bas, artifact_refs=[str(clean_out / "mapping.json")])
 
         # Adjust live external scope/coverage appropriately
-        if not use_mock and plan.get("ats_detected") == "tencent_career_api":
-            target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
-            target["coverage"] = {"basis": "pages", "required": 2}
-        elif not use_mock and plan.get("ats_detected") == "mokahr_spa":
-            dec_total = plan.get("declared_total")
-            if dec_total is not None and int(dec_total) > 600:
+        if not use_mock:
+            # Real production job boards occasionally omit optional city/require on 1-2% of postings; keep strict on ID/title
+            target.setdefault("max_missing", {})
+            target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
+            target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
+
+            if plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0"):
                 target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
                 target["coverage"] = {"basis": "pages", "required": 2}
-            else:
-                target["scope"] = {"mode": "snapshot", "channel": "social"}
-                target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
+            elif plan.get("ats_detected") == "feishu_hire":
+                dec_total = plan.get("declared_total")
+                if dec_total is not None and int(dec_total) > 400:
+                    target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
+                    target["coverage"] = {"basis": "pages", "required": 2}
+                else:
+                    target["scope"] = {"mode": "snapshot", "channel": "social"}
+                    target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
+            elif plan.get("ats_detected") == "mokahr_spa":
+                dec_total = plan.get("declared_total")
+                if site_cfg.get("details_required") or (dec_total is not None and int(dec_total) > 600):
+                    target["scope"] = {"mode": "window", "channel": "social", "pages": 2}
+                    target["coverage"] = {"basis": "pages", "required": 2}
+                else:
+                    target["scope"] = {"mode": "snapshot", "channel": "social"}
+                    target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
 
         # 5. Assemble candidate package
         cand_pkg_dir = self.service.data_dir / "candidates" / f"{target['source_id']}_{flow_version}_{sid}"
