@@ -47,12 +47,21 @@ def write_json(path: str | Path, data: Any) -> None:
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
+def _jsonl_dump_line(row: dict[str, Any]) -> str:
+    return (
+        json.dumps(row, ensure_ascii=False)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+        .replace("\x85", "\\u0085")
+    )
+
+
 def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
     p = Path(path)
     if not p.exists():
         return []
     rows: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in p.read_text(encoding="utf-8").split("\n"):
         s = line.strip()
         if s:
             rows.append(json.loads(s))
@@ -62,15 +71,15 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
 def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    lines = [json.dumps(r, ensure_ascii=False) for r in rows]
-    p.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
+    lines = [_jsonl_dump_line(r) for r in rows]
+    p.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8", newline="\n")
 
 
 def append_jsonl(path: str | Path, row: dict[str, Any]) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with p.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(_jsonl_dump_line(row) + "\n")
 
 
 def sha256_bytes(data: bytes) -> str:
