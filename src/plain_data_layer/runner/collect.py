@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import http.cookiejar
 import json
 import math
@@ -767,14 +768,22 @@ def run_collection(
                 req_headers = {**(site_cfg.get("request_headers") or {}), **csrf_headers, **headers}
                 req_body_bytes = None
                 if req_method == "POST" and t_type == "list":
-                    body_tpl = dict(site_cfg.get("request_body_template") or {})
+                    body_tpl = copy.deepcopy(site_cfg.get("request_body_template") or {})
                     pno = int(task.get("input", {}).get("page", 1))
+                    def _set_nested(d: dict[str, Any], key_path: str, val: Any) -> None:
+                        parts = key_path.split(".")
+                        cur: Any = d
+                        for p in parts[:-1]:
+                            if not isinstance(cur.get(p), dict):
+                                cur[p] = {}
+                            cur = cur[p]
+                        cur[parts[-1]] = val
                     if site_cfg.get("page_body_key"):
                         page_base = int(site_cfg.get("page_base", 1))
-                        body_tpl[site_cfg["page_body_key"]] = page_base + pno - 1
+                        _set_nested(body_tpl, str(site_cfg["page_body_key"]), page_base + pno - 1)
                     elif site_cfg.get("offset_body_key"):
                         step = int(site_cfg.get("offset_step", 20))
-                        body_tpl[site_cfg["offset_body_key"]] = (pno - 1) * step
+                        _set_nested(body_tpl, str(site_cfg["offset_body_key"]), (pno - 1) * step)
                     req_body_bytes = json.dumps(body_tpl, ensure_ascii=False).encode("utf-8")
                     if "content-type" not in {k.lower() for k in req_headers}:
                         req_headers["Content-Type"] = "application/json"

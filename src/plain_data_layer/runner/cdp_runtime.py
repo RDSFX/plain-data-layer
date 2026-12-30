@@ -342,9 +342,9 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
     )
     req_key = pick(
         [
-            "job_description", "jobDescription", "requirement", "Requirement", "jobRequire", "jobRequirement",
-            "Responsibility", "Require", "Duty", "jobDuty", "workContent", "qualification",
-            "description", "jobDesc", "summary", "content",
+            "job_description", "jobDescription", "positionDescription", "requirement", "Requirement",
+            "jobRequire", "jobRequirement", "Responsibility", "Require", "Duty", "jobDuty",
+            "workContent", "qualification", "description", "jobDesc", "summary", "content",
         ],
         "jobDescription",
     )
@@ -402,9 +402,45 @@ def _http_request_raw(
 
 _DETAIL_REQUIRE_KEYS = (
     "jobRequire", "jobRequirement", "requirement", "Requirement", "Require",
-    "qualification", "qualifications", "jobDescription", "jobDesc", "description",
-    "Description", "responsibility", "Responsibility", "Duty", "jobDuty", "workContent", "content",
+    "qualification", "qualifications", "job_description", "jobDescription",
+    "positionDescription", "jobDesc", "description", "Description",
+    "responsibility", "Responsibility", "Duty", "jobDuty", "workContent", "content",
 )
+
+_VOLATILE_OR_SENSITIVE_X_HEADERS = (
+    "x-request-id", "x-trace-id", "x-correlation-id", "x-forwarded-", "x-real-ip",
+    "x-b3-", "x-amzn-", "x-client-data", "x-csrf-token", "x-csrf", "x-xsrf-token",
+)
+
+
+def _filter_safe_replay_headers(raw_hdrs: dict[str, Any] | None, *, include_csrf: bool = False) -> dict[str, str]:
+    """Preserve standard & non-sensitive custom x-* app headers (e.g. X-AppKey, X-UserType, website-path)."""
+    out: dict[str, str] = {}
+    for k, v in (raw_hdrs or {}).items():
+        if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
+            continue
+        kl = k.lower()
+        if kl in (
+            "content-type", "accept", "referer", "origin", "use-http-status",
+            "website-path", "portal-channel", "x-requested-with",
+        ):
+            out[k] = v
+        elif include_csrf and kl in ("x-csrf-token", "x-csrf", "x-xsrf-token"):
+            out[k] = v
+        elif kl.startswith("x-") and not any(kl == b or kl.startswith(b) for b in _VOLATILE_OR_SENSITIVE_X_HEADERS):
+            if len(v) <= 256:
+                out[k] = v
+    return out
+
+
+def _set_dotted_key(obj: dict[str, Any], dotted_key: str, value: Any) -> None:
+    parts = dotted_key.split(".")
+    cur: Any = obj
+    for p in parts[:-1]:
+        if not isinstance(cur.get(p), dict):
+            cur[p] = {}
+        cur = cur[p]
+    cur[parts[-1]] = value
 
 
 def _find_detail_require_path(payload: Any) -> tuple[str | None, str]:
@@ -474,15 +510,24 @@ def diff_page_requests(req1: dict[str, Any], req2: dict[str, Any]) -> dict[str, 
         except Exception:
             return None
         if isinstance(b1, dict) and isinstance(b2, dict):
-            for k in set(b1) | set(b2):
-                v1, v2 = b1.get(k), b2.get(k)
-                if isinstance(v2, int) and not isinstance(v2, bool):
-                    if isinstance(v1, int) and not isinstance(v1, bool) and v2 > v1:
-                        if v2 - v1 == 1:
-                            return {"kind": "body_page", "param": k, "page_base": v1, "base_body": b1}
-                        return {"kind": "body_offset", "param": k, "step": v2 - v1, "base_body": b1}
-                    if v1 is None and v2 == 2:
-                        return {"kind": "body_page", "param": k, "page_base": 1, "base_body": b1}
+            def _scan_dict(d1: dict[str, Any], d2: dict[str, Any], prefix: str = "") -> dict[str, Any] | None:
+                for k in set(d1) | set(d2):
+                    v1, v2 = d1.get(k), d2.get(k)
+                    full_k = f"{prefix}.{k}" if prefix else k
+                    if isinstance(v2, int) and not isinstance(v2, bool):
+                        if isinstance(v1, int) and not isinstance(v1, bool) and v2 > v1:
+                            if v2 - v1 == 1:
+                                return {"kind": "body_page", "param": full_k, "page_base": v1, "base_body": b1}
+                            return {"kind": "body_offset", "param": full_k, "step": v2 - v1, "base_body": b1}
+                        if v1 is None and v2 == 2:
+                            return {"kind": "body_page", "param": full_k, "page_base": 1, "base_body": b1}
+                    elif isinstance(v1, dict) and isinstance(v2, dict) and not prefix:
+                        nested = _scan_dict(v1, v2, prefix=k)
+                        if nested:
+                            return nested
+                return None
+
+            return _scan_dict(b1, b2)
     return None
 
 
@@ -592,22 +637,33 @@ def _mutate_page2_request(
             return None, None, None
         if not isinstance(obj, dict):
             return None, None, None
-        for k in list(obj.keys()):
-            kl = k.lower()
-            v = obj[k]
-            if kl in _PAGE_KEYS and isinstance(v, int):
-                obj2 = copy.deepcopy(obj)
-                obj2[k] = v + 1
-                return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_page", "param": k, "page_base": v, "base_body": obj}
-            if kl in ("offset", "start") and isinstance(v, int):
-                step = 20
-                for ok in ("limit", "pageSize", "page_size", "size", "count", "PageSize"):
-                    if isinstance(obj.get(ok), int) and obj[ok] > 0:
-                        step = obj[ok]
-                        break
-                obj2 = copy.deepcopy(obj)
-                obj2[k] = v + step
-                return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_offset", "param": k, "step": step, "base_body": obj}
+        def _find_body_pag(d: dict[str, Any], prefix: str = "") -> tuple[str | None, str | None, dict[str, Any] | None]:
+            for k in list(d.keys()):
+                kl = k.lower()
+                v = d[k]
+                full_k = f"{prefix}.{k}" if prefix else k
+                if kl in _PAGE_KEYS and isinstance(v, int) and not isinstance(v, bool):
+                    obj2 = copy.deepcopy(obj)
+                    _set_dotted_key(obj2, full_k, v + 1)
+                    return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_page", "param": full_k, "page_base": v, "base_body": obj}
+                if kl in ("offset", "start") and isinstance(v, int) and not isinstance(v, bool):
+                    step = 20
+                    for ok in ("limit", "pageSize", "page_size", "size", "count", "PageSize"):
+                        if isinstance(d.get(ok), int) and d[ok] > 0:
+                            step = d[ok]
+                            break
+                    obj2 = copy.deepcopy(obj)
+                    _set_dotted_key(obj2, full_k, v + step)
+                    return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_offset", "param": full_k, "step": step, "base_body": obj}
+            if not prefix:
+                for k, v in d.items():
+                    if isinstance(v, dict) and k.lower() in ("page", "pagination", "pageinfo", "pager", "pageparam", "paging"):
+                        res = _find_body_pag(v, prefix=k)
+                        if res[0]:
+                            return res
+            return None, None, None
+
+        return _find_body_pag(obj)
     return None, None, None
 
 
@@ -666,6 +722,7 @@ def verify_http_api_downgrade(
     entry_url: str = "",
     interactive_pag_meta: dict[str, Any] | None = None,
     detail_capture: dict[str, Any] | None = None,
+    detail_candidates: list[dict[str, Any]] | None = None,
     csrf_hints: dict[str, Any] | None = None,
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
@@ -673,19 +730,7 @@ def verify_http_api_downgrade(
     url = str(api_info.get("url") or "")
     method = str(api_info.get("method") or "GET").upper()
     post_data = api_info.get("post_data")
-    safe_headers: dict[str, str] = {}
-    for hk, hv in (api_info.get("req_headers") or {}).items():
-        if hk.lower() in (
-            "content-type",
-            "accept",
-            "referer",
-            "origin",
-            "use-http-status",
-            "website-path",
-            "portal-channel",
-            "x-requested-with",
-        ):
-            safe_headers[hk] = hv
+    safe_headers = _filter_safe_replay_headers(api_info.get("req_headers"), include_csrf=False)
     if method == "POST" and "content-type" not in {k.lower() for k in safe_headers}:
         safe_headers["Content-Type"] = "application/json"
 
@@ -844,7 +889,11 @@ def verify_http_api_downgrade(
             url2 = urlunsplit((u.scheme, u.netloc, u.path, urlencode(pairs), ""))
         elif kind in ("body_page", "body_offset") and param and isinstance(pag_meta.get("base_body"), dict):
             b2 = copy.deepcopy(pag_meta["base_body"])
-            b2[param] = int(pag_meta["page_base"]) + 1 if kind == "body_page" else int(b2.get(param, 0)) + int(pag_meta["step"])
+            cur_v: Any = b2
+            for part in param.split("."):
+                cur_v = cur_v.get(part) if isinstance(cur_v, dict) else 0
+            nxt_v = int(pag_meta["page_base"]) + 1 if kind == "body_page" else int(cur_v or 0) + int(pag_meta["step"])
+            _set_dotted_key(b2, param, nxt_v)
             url2, body2 = url, json.dumps(b2, ensure_ascii=False)
 
     page2_verified = False
@@ -869,20 +918,28 @@ def verify_http_api_downgrade(
     elif total1 is not None and len(items1) >= total1:
         page2_verified = True
 
-    # If sample_item lacks inline require AND detail_capture was caught during interactive first-detail click -> verify detail API over L0/L1 HTTP!
+    # If sample_item lacks inline require AND detail capture(s) were caught -> verify detail API over L0/L1 HTTP!
     detail_cfg_verified: dict[str, Any] | None = None
     req_key = mapping_hint["require"]["path"]
     has_inline_req = bool(items1[0].get(req_key))
-    if not has_inline_req and detail_capture and ids1:
-        dc = None
-        matched_id = ids1[0]
-        for cand_id in ids1[:10]:
-            dc = build_detail_config_from_capture(detail_capture, cand_id)
-            if dc:
-                matched_id = cand_id
-                break
-        if dc:
-            det_u_parts = urlsplit(str(detail_capture.get("url") or url))
+    det_pool: list[dict[str, Any]] = []
+    if detail_capture:
+        det_pool.append(detail_capture)
+    for dc_item in (detail_candidates or []):
+        if dc_item and dc_item not in det_pool:
+            det_pool.append(dc_item)
+    if not has_inline_req and det_pool and ids1:
+        for det_cand in det_pool:
+            dc = None
+            matched_id = ids1[0]
+            for cand_id in ids1[:10]:
+                dc = build_detail_config_from_capture(det_cand, cand_id)
+                if dc:
+                    matched_id = cand_id
+                    break
+            if not dc:
+                continue
+            det_u_parts = urlsplit(str(det_cand.get("url") or url))
             base_url_d = f"{det_u_parts.scheme}://{det_u_parts.netloc}"
             d_ep = dc["detail_endpoint"].replace("{id}", matched_id)
             d_url = _append_query_params(f"{base_url_d}{d_ep}", extra_q)
@@ -894,7 +951,7 @@ def verify_http_api_downgrade(
                     if dv == "{id}":
                         dtpl[dk] = matched_id
                 d_body = json.dumps(dtpl, ensure_ascii=False).encode("utf-8")
-            det_hdrs = {**(detail_capture.get("req_headers") or {}), **safe_headers}
+            det_hdrs = {**_filter_safe_replay_headers(det_cand.get("req_headers")), **safe_headers}
             st_d, _, text_d = _http_request_raw(
                 d_url,
                 method=d_method,
@@ -922,6 +979,7 @@ def verify_http_api_downgrade(
                         ep_store = ep_raw if base_url_d == list_origin else f"{base_url_d}{ep_raw}"
                         detail_cfg_verified = {**dc, "detail_endpoint": ep_store, "require_path": rp}
                         mapping_hint["require"] = {"source": "detail", "path": rp, "strip_html": True}
+                        break
                 except Exception:
                     pass
 
@@ -1108,23 +1166,7 @@ def probe_site_via_cdp(
                         if not text or len(text) > 2_000_000:
                             return
                         data = json.loads(text)
-                        req_hdrs = {
-                            k: v
-                            for k, v in (req.headers or {}).items()
-                            if k.lower() in (
-                                "content-type",
-                                "accept",
-                                "referer",
-                                "origin",
-                                "use-http-status",
-                                "x-csrf-token",
-                                "x-csrf",
-                                "x-xsrf-token",
-                                "website-path",
-                                "portal-channel",
-                                "x-requested-with",
-                            )
-                        }
+                        req_hdrs = _filter_safe_replay_headers(req.headers, include_csrf=True)
                         post_data = req.post_data if req.method.upper() == "POST" else None
                         low_url = resp.url.lower()
                         if ("csrf" in low_url or "/auth/" in low_url) and isinstance(data, dict):
@@ -1141,11 +1183,7 @@ def probe_site_via_cdp(
                                         "endpoint": resp.url,
                                         "method": req.method.upper(),
                                         "token_path": tok_path,
-                                        "headers": {
-                                            k: v
-                                            for k, v in req_hdrs.items()
-                                            if k.lower() in ("website-path", "origin", "referer", "portal-channel")
-                                        },
+                                        "headers": _filter_safe_replay_headers(req.headers, include_csrf=False),
                                     }
                                 )
                         items, total, items_path, total_path = _extract_list_candidates(data)
@@ -1258,6 +1296,41 @@ def probe_site_via_cdp(
                                 break
                             time.sleep(0.4)
 
+                        # Portal/Homepage Auto-Nav: if landing page emitted 0 job APIs (e.g. root career portal or redirect to /index.html), click primary Jobs nav link!
+                        active_page = page
+                        if not any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
+                            nav_selectors = (
+                                "a:has-text('社会招聘')",
+                                "button:has-text('社会招聘')",
+                                "li:has-text('社会招聘')",
+                                "span:has-text('社会招聘')",
+                                "a:has-text('Positions')",
+                                "a:has-text('Experienced Hire')",
+                                "a:has-text('在招职位')",
+                                "a:has-text('全部职位')",
+                                "a:has-text('职位列表')",
+                                "button:has-text('Search')",
+                            )
+                            clicked_nav = False
+                            for nsel in nav_selectors:
+                                try:
+                                    nloc = page.locator(nsel).first
+                                    if nloc.count() > 0 and nloc.is_visible():
+                                        nloc.click(timeout=2500)
+                                        clicked_nav = True
+                                        break
+                                except Exception:
+                                    continue
+                            if clicked_nav:
+                                nav_deadline = time.monotonic() + 7.5
+                                while time.monotonic() < nav_deadline:
+                                    if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
+                                        time.sleep(1.5)
+                                        break
+                                    time.sleep(0.4)
+                                if popup_pages:
+                                    active_page = popup_pages[-1]
+
                         # Interactive Page-2 click + First-Detail click XHR capture for non-MokaHR SPAs!
                         if captured_apis:
                             # Dismiss common cookie consent banners so pagination/detail buttons aren't obstructed
@@ -1270,7 +1343,7 @@ def probe_site_via_cdp(
                                 "button:has-text('接受')",
                             ):
                                 try:
-                                    cloc = page.locator(csel).first
+                                    cloc = active_page.locator(csel).first
                                     if cloc.count() > 0 and cloc.is_visible():
                                         cloc.click(timeout=1500)
                                         time.sleep(0.3)
@@ -1289,7 +1362,7 @@ def probe_site_via_cdp(
 
                             # 1) Interactive Page-2 click -> diff (req1, req2) to discover arbitrary pagination params
                             try:
-                                page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+                                active_page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
                                 time.sleep(0.5)
                             except Exception:
                                 pass
@@ -1309,7 +1382,7 @@ def probe_site_via_cdp(
                             clicked_p2 = False
                             for sel in page2_selectors:
                                 try:
-                                    loc = page.locator(sel).first
+                                    loc = active_page.locator(sel).first
                                     if loc.count() > 0 and loc.is_visible():
                                         loc.click(timeout=2500)
                                         clicked_p2 = True
@@ -1337,7 +1410,7 @@ def probe_site_via_cdp(
                             # 2) Interactive First-Detail click (same-tab OR popup tab) if list item omits require!
                             if not has_inline_description:
                                 try:
-                                    page.evaluate("() => window.scrollTo(0, 0)")
+                                    active_page.evaluate("() => window.scrollTo(0, 0)")
                                     time.sleep(0.3)
                                 except Exception:
                                     pass
@@ -1346,7 +1419,7 @@ def probe_site_via_cdp(
                                 clicked_det = False
                                 if first_title:
                                     try:
-                                        tloc = page.get_by_text(first_title[:18], exact=False).first
+                                        tloc = active_page.get_by_text(first_title[:18], exact=False).first
                                         if tloc.count() > 0 and tloc.is_visible():
                                             tloc.click(timeout=2500)
                                             clicked_det = True
@@ -1363,7 +1436,7 @@ def probe_site_via_cdp(
                                         "[class*='job-card']",
                                     ):
                                         try:
-                                            dloc = page.locator(dsel).first
+                                            dloc = active_page.locator(dsel).first
                                             if dloc.count() > 0 and dloc.is_visible():
                                                 dloc.click(timeout=2500)
                                                 clicked_det = True
@@ -1488,6 +1561,7 @@ def probe_site_via_cdp(
         "encrypted_apis": encrypted_apis[:5],
         "interactive_pag_meta": interactive_pag_meta,
         "detail_capture": detail_capture,
+        "detail_candidates": detail_candidates[:8],
         "csrf_hints": csrf_hints,
         "js_inject_decrypt_verified": js_inject_decrypt_verified,
         "captured_item_count": best_items_count,
@@ -1567,6 +1641,7 @@ def run_full_downgrade_probe(
             entry_url=entry_url,
             interactive_pag_meta=headed_res.get("interactive_pag_meta"),
             detail_capture=headed_res.get("detail_capture"),
+            detail_candidates=headed_res.get("detail_candidates"),
             csrf_hints=headed_res.get("csrf_hints"),
             proxy_url=proxy_url,
         )
