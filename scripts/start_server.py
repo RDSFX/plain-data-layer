@@ -29,8 +29,8 @@ def main() -> None:
 
     srv, service = create_server(ROOT, host=args.host, port=args.port, default_mock_base_url=mock_url)
 
-    # Ensure demo packages exist and are registered if store is empty
-    if not service.store.read().get("sources"):
+    # Only seed demo fixture packages when explicitly running with --with-mock
+    if args.with_mock and not service.store.read().get("sources"):
         from plain_data_layer.runner.packager import verify_package_manifest
         jobs_pkg = ROOT / "packages" / "samples" / "demo_jobs_v1"
         news_pkg = ROOT / "packages" / "samples" / "demo_news_v1"

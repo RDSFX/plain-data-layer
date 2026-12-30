@@ -96,7 +96,7 @@ class PlatformService:
                 source_id,
                 {
                     "source_id": source_id,
-                    "name": source_id,
+                    "name": target.get("name") or source_id,
                     "domain": target.get("domain", "recruitment"),
                     "url": target.get("url", ""),
                     "active_version": None,
@@ -105,6 +105,8 @@ class PlatformService:
                     "version_history": [],
                 },
             )
+            if target.get("name"):
+                src["name"] = target["name"]
             src["domain"] = target.get("domain", src["domain"])
             src["url"] = target.get("url", src["url"])
             src["versions"][version] = ver_entry

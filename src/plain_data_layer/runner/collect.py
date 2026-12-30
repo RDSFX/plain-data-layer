@@ -75,6 +75,18 @@ def _http_fetch(
         raise CollectorError("network_error", f"URLError: {exc.reason}") from exc
 
 
+def _effective_list_site_cfg(task: dict[str, Any], site_cfg: dict[str, Any]) -> dict[str, Any]:
+    variants = site_cfg.get("list_variants")
+    t_in = task.get("input") or {}
+    if isinstance(variants, list) and "variant_index" in t_in:
+        vi = int(t_in["variant_index"])
+        if 0 <= vi < len(variants) and isinstance(variants[vi], dict):
+            merged = dict(site_cfg)
+            merged.update(variants[vi])
+            return merged
+    return site_cfg
+
+
 def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[str, Any]]:
     """Generate initial logical tasks (L1 for cursor chain, or P1..Pn for independent page mode)."""
     pagination = site_cfg.get("pagination", {})
@@ -92,6 +104,23 @@ def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[st
         ]
     if mode == "page":
         pages = pagination.get("pages") or list(range(1, int(target.get("scope", {}).get("pages", 1)) + 1))
+        variants = site_cfg.get("list_variants")
+        if isinstance(variants, list) and len(variants) > 0:
+            tasks = []
+            for vi, var in enumerate(variants):
+                v_pages = (var.get("pages") if isinstance(var, dict) else None) or pages
+                for idx, page_no in enumerate(v_pages, start=1):
+                    tasks.append(
+                        {
+                            "task_id": f"V{vi + 1}_P{idx}",
+                            "task_type": "list",
+                            "page_index": idx,
+                            "input": {"page": page_no, "variant_index": vi},
+                            "parents": [],
+                            "discovery_refs": [],
+                        }
+                    )
+            return tasks
         tasks = []
         for idx, page_no in enumerate(pages, start=1):
             tasks.append(
@@ -364,29 +393,30 @@ class TaskLedger:
 
 
 def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dict[str, Any]) -> str:
-    base_url = (run_cfg.get("base_url_override") or site_cfg.get("base_url") or "").rstrip("/")
     t_type = task["task_type"]
+    eff_cfg = _effective_list_site_cfg(task, site_cfg) if t_type == "list" else site_cfg
+    base_url = (run_cfg.get("base_url_override") or eff_cfg.get("base_url") or "").rstrip("/")
     t_in = task["input"]
     if t_type == "list":
         if t_in.get("start"):
-            ep = site_cfg.get("start_endpoint", "/open")
+            ep = eff_cfg.get("start_endpoint", "/open")
             return f"{base_url}{ep}"
         if "cursor" in t_in:
-            ep = site_cfg.get("cursor_endpoint", "/api/list")
-            param = site_cfg.get("cursor_param", "cursor")
+            ep = eff_cfg.get("cursor_endpoint", "/api/list")
+            param = eff_cfg.get("cursor_param", "cursor")
             sep = "&" if "?" in ep else "?"
             return f"{base_url}{ep}{sep}{urlencode({param: t_in['cursor']})}"
         if "page" in t_in:
-            ep = site_cfg.get("page_endpoint", "/api/list")
-            if str(site_cfg.get("http_method", "GET")).upper() == "POST":
+            ep = eff_cfg.get("page_endpoint", "/api/list")
+            if str(eff_cfg.get("http_method", "GET")).upper() == "POST":
                 return f"{base_url}{ep}"
             sep = "&" if "?" in ep else "?"
-            if site_cfg.get("offset_param"):
-                offset_val = (int(t_in["page"]) - 1) * int(site_cfg.get("offset_step", 20))
-                return f"{base_url}{ep}{sep}{urlencode({site_cfg['offset_param']: offset_val})}"
-            if site_cfg.get("page_param"):
-                param = site_cfg["page_param"]
-                page_val = int(site_cfg.get("page_base", 1)) + int(t_in["page"]) - 1
+            if eff_cfg.get("offset_param"):
+                offset_val = (int(t_in["page"]) - 1) * int(eff_cfg.get("offset_step", 20))
+                return f"{base_url}{ep}{sep}{urlencode({eff_cfg['offset_param']: offset_val})}"
+            if eff_cfg.get("page_param"):
+                param = eff_cfg["page_param"]
+                page_val = int(eff_cfg.get("page_base", 1)) + int(t_in["page"]) - 1
                 return f"{base_url}{ep}{sep}{urlencode({param: page_val})}"
             return f"{base_url}{ep}"
     elif t_type == "detail":
@@ -762,15 +792,16 @@ def run_collection(
                 # Never proxy loopback mock test server URLs through external proxy nodes
                 if proxy_url and ("127.0.0.1" in url or "localhost" in url):
                     proxy_url = None
+                eff_cfg = _effective_list_site_cfg(task, site_cfg) if t_type == "list" else site_cfg
                 req_method = (
-                    str(site_cfg.get("http_method", "GET")).upper()
+                    str(eff_cfg.get("http_method", "GET")).upper()
                     if t_type == "list"
                     else str(site_cfg.get("detail_http_method", "GET")).upper()
                 )
-                req_headers = {**(site_cfg.get("request_headers") or {}), **csrf_headers, **headers}
+                req_headers = {**(eff_cfg.get("request_headers") or {}), **csrf_headers, **headers}
                 req_body_bytes = None
                 if req_method == "POST" and t_type == "list":
-                    body_tpl = copy.deepcopy(site_cfg.get("request_body_template") or {})
+                    body_tpl = copy.deepcopy(eff_cfg.get("request_body_template") or {})
                     pno = int(task.get("input", {}).get("page", 1))
                     def _set_nested(d: dict[str, Any], key_path: str, val: Any) -> None:
                         parts = key_path.split(".")
@@ -780,12 +811,12 @@ def run_collection(
                                 cur[p] = {}
                             cur = cur[p]
                         cur[parts[-1]] = val
-                    if site_cfg.get("page_body_key"):
-                        page_base = int(site_cfg.get("page_base", 1))
-                        _set_nested(body_tpl, str(site_cfg["page_body_key"]), page_base + pno - 1)
-                    elif site_cfg.get("offset_body_key"):
-                        step = int(site_cfg.get("offset_step", 20))
-                        _set_nested(body_tpl, str(site_cfg["offset_body_key"]), (pno - 1) * step)
+                    if eff_cfg.get("page_body_key"):
+                        page_base = int(eff_cfg.get("page_base", 1))
+                        _set_nested(body_tpl, str(eff_cfg["page_body_key"]), page_base + pno - 1)
+                    elif eff_cfg.get("offset_body_key"):
+                        step = int(eff_cfg.get("offset_step", 20))
+                        _set_nested(body_tpl, str(eff_cfg["offset_body_key"]), (pno - 1) * step)
                     req_body_bytes = json.dumps(body_tpl, ensure_ascii=False).encode("utf-8")
                     if "content-type" not in {k.lower() for k in req_headers}:
                         req_headers["Content-Type"] = "application/json"

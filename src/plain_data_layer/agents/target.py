@@ -114,6 +114,8 @@ def normalize_target(
         }
         if constraints.get("sample_ref"):
             target["sample_ref"] = constraints["sample_ref"]
+        if constraints.get("name"):
+            target["name"] = str(constraints["name"]).strip()
     else:
         pages_match = re.search(r"(\d+)\s*页", goal_text)
         pages = int(constraints.get("pages") or (pages_match.group(1) if pages_match else 2))

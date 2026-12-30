@@ -1213,7 +1213,12 @@ class CollaborativeOrchestrator:
             target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
 
             if plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0", "xhr_downgraded_l1_csrf"):
-                pages_len = len((site_cfg.get("pagination") or {}).get("pages") or [1, 2])
+                base_pages = len((site_cfg.get("pagination") or {}).get("pages") or [1, 2])
+                variants = site_cfg.get("list_variants")
+                if isinstance(variants, list) and len(variants) > 0:
+                    pages_len = sum(len((v.get("pages") if isinstance(v, dict) else None) or ((site_cfg.get("pagination") or {}).get("pages") or [1, 2])) for v in variants)
+                else:
+                    pages_len = base_pages
                 target["scope"] = {"mode": "window", "channel": "social", "pages": pages_len}
                 target["coverage"] = {"basis": "pages", "required": pages_len}
             elif plan.get("ats_detected") == "feishu_hire":
@@ -1343,6 +1348,7 @@ class CollaborativeOrchestrator:
         self,
         *,
         url: str,
+        extra_urls: list[str] | None = None,
         goal_text: str = "",
         structured_sample: dict[str, Any] | None = None,
         base_url_override: str | None = None,
@@ -1466,6 +1472,43 @@ class CollaborativeOrchestrator:
                         )
                     )
                     write_json(Path(t_probe["out_dir"]) / "plan.json", plan)
+
+            # MULTI-URL GROUP SUPPORT: if extra_urls belong to the same (company, category) group, probe & merge list_variants
+            if extra_urls and plan.get("ready_for_build") and isinstance(plan.get("site_config"), dict):
+                base_sc = plan["site_config"]
+                if base_sc.get("pagination", {}).get("mode") == "page":
+                    base_pages = list((base_sc.get("pagination") or {}).get("pages") or [1, 2])
+                    variants: list[dict[str, Any]] = [
+                        {
+                            "label": "url_1",
+                            "entry_url": url,
+                            "page_endpoint": base_sc.get("page_endpoint"),
+                            "request_body_template": base_sc.get("request_body_template"),
+                            "request_headers": base_sc.get("request_headers"),
+                            "pages": base_pages,
+                        }
+                    ]
+                    for idx_eu, eu in enumerate(extra_urls, start=2):
+                        try:
+                            eu_res = run_full_downgrade_probe(eu, proxy_url=effective_proxy)
+                            eu_sc = (eu_res.get("downgraded_site_config") or {}) if isinstance(eu_res, dict) else {}
+                            if eu_res.get("downgraded") and eu_sc.get("items_path") == base_sc.get("items_path"):
+                                variants.append(
+                                    {
+                                        "label": f"url_{idx_eu}",
+                                        "entry_url": eu,
+                                        "page_endpoint": eu_sc.get("page_endpoint"),
+                                        "request_body_template": eu_sc.get("request_body_template"),
+                                        "request_headers": eu_sc.get("request_headers") or base_sc.get("request_headers"),
+                                        "pages": list((eu_sc.get("pagination") or {}).get("pages") or [1, 2]),
+                                    }
+                                )
+                        except Exception:
+                            pass
+                    if len(variants) > 1:
+                        base_sc["list_variants"] = variants
+                        plan["extra_urls_merged"] = len(variants) - 1
+                        write_json(Path(t_probe["out_dir"]) / "plan.json", plan)
 
             # Probe-only mode completes right after probe (and optional js_reverse) without generating or registering a package
             if probe_only:
