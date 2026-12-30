@@ -291,19 +291,32 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
     key_set = set(keys)
     norm_map = {k.lower().replace("_", ""): k for k in keys}
 
+    def _non_empty(k: str) -> bool:
+        v = sample.get(k)
+        if v is None:
+            return False
+        if isinstance(v, str):
+            return bool(v.strip())
+        if isinstance(v, (list, dict)):
+            return len(v) > 0
+        return True
+
     def pick(cands: list[str], default: str, *, substr_hints: tuple[str, ...] = (), exclude: tuple[str, ...] = ()) -> str:
-        for c in cands:
-            if c in key_set:
-                return c
-        for c in cands:
-            cn = c.lower().replace("_", "")
-            if cn in norm_map:
-                return norm_map[cn]
-        if substr_hints:
-            for k in keys:
-                kl = k.lower()
-                if any(h in kl for h in substr_hints) and not any(ex in kl for ex in exclude):
-                    return k
+        # First pass: prefer candidates that exist AND have a non-empty value in the real sample!
+        for require_non_empty in (True, False):
+            for c in cands:
+                if c in key_set and (not require_non_empty or _non_empty(c)):
+                    return c
+            for c in cands:
+                cn = c.lower().replace("_", "")
+                if cn in norm_map and (not require_non_empty or _non_empty(norm_map[cn])):
+                    return norm_map[cn]
+            if substr_hints:
+                for k in keys:
+                    kl = k.lower()
+                    if any(h in kl for h in substr_hints) and not any(ex in kl for ex in exclude):
+                        if not require_non_empty or _non_empty(k):
+                            return k
         return default
 
     id_key = pick(
@@ -311,7 +324,10 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
         "id",
     )
     title_key = pick(
-        ["title", "RecruitPostName", "JobAdName", "jobTitle", "positionName", "posting_name", "name", "postName"],
+        [
+            "title", "RecruitPostName", "JobAdName", "jobTitle", "positionShowName",
+            "positionName", "posting_name", "name", "postName",
+        ],
         "title",
     )
     loc_key = pick(
