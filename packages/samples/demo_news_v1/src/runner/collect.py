@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+from .diagnostics import classify_http_response
 from .utils import (
     extract_embedded_json,
     read_dotted_path,
@@ -24,20 +25,27 @@ from .utils import (
 
 
 class CollectorError(Exception):
-    def __init__(self, category: str, message: str):
+    def __init__(self, category: str, message: str, *, stop_retry: bool = False):
         super().__init__(message)
         self.category = category
         self.message = message
+        self.stop_retry = stop_retry
 
 
 def _http_fetch(
     url: str,
     headers: dict[str, str] | None = None,
     timeout_sec: float = 10.0,
+    proxy_url: str | None = None,
 ) -> tuple[int, str, str]:
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+        if proxy_url
+        else urllib.request.build_opener()
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             status = getattr(resp, "status", 200)
             content_type = resp.headers.get("Content-Type", "")
             body = resp.read().decode("utf-8", errors="replace")
@@ -96,7 +104,12 @@ def parse_list_response(
 ) -> dict[str, Any]:
     """Parse list page response into items, total, pagination info, or raise structured parse error."""
     if http_status != 200:
-        raise CollectorError("request_error", f"Unexpected HTTP status {http_status}")
+        diag = classify_http_response(http_status, raw_text)
+        raise CollectorError(
+            diag["category"],
+            f"HTTP {http_status} ({diag['category']}" + (f": {diag['signal']}" if diag["signal"] else "") + ")",
+            stop_retry=diag["stop_retry"],
+        )
 
     is_first = bool(task.get("input", {}).get("start"))
     first_format = site_cfg.get("first_page_format", "json")
@@ -143,7 +156,12 @@ def parse_list_response(
 
 def parse_detail_response(raw_text: str, http_status: int) -> dict[str, Any]:
     if http_status != 200:
-        raise CollectorError("request_error", f"Unexpected detail HTTP status {http_status}")
+        diag = classify_http_response(http_status, raw_text)
+        raise CollectorError(
+            diag["category"],
+            f"Detail HTTP {http_status} ({diag['category']}" + (f": {diag['signal']}" if diag["signal"] else "") + ")",
+            stop_retry=diag["stop_retry"],
+        )
     try:
         data = json.loads(raw_text)
     except Exception as exc:
@@ -382,10 +400,20 @@ def run_collection(
 
     # Resolve effective dispatch config (with local fallback if no node pool)
     nodes = run_cfg.get("nodes") or []
+    node_proxy_map: dict[str, str | None] = {}
     if nodes:
         details_parallelism = int(run_cfg.get("details_parallelism", dispatch_cfg.get("details_parallelism", 1)))
         list_parallelism = int(run_cfg.get("list_parallelism", dispatch_cfg.get("list_parallelism", 1)))
-        node_ids = [n["node_id"] if isinstance(n, dict) else str(n) for n in nodes]
+        node_ids = []
+        for n in nodes:
+            if isinstance(n, dict):
+                nid = n["node_id"]
+                node_ids.append(nid)
+                node_proxy_map[nid] = n.get("proxy_url") or n.get("endpoint")
+            else:
+                nid = str(n)
+                node_ids.append(nid)
+                node_proxy_map[nid] = None
         fallback_used = False
     else:
         details_parallelism = int(
@@ -396,6 +424,7 @@ def run_collection(
         )
         list_parallelism = int(run_cfg.get("list_parallelism", 1))
         node_ids = [run_cfg.get("local_node_id", "local-direct")]
+        node_proxy_map[node_ids[0]] = run_cfg.get("proxy_url")
         fallback_used = True
 
     timeout_retries = int(
@@ -481,7 +510,13 @@ def run_collection(
                 stats["site_requests"] += 1
 
             try:
-                http_status, content_type, body = _http_fetch(url, headers=headers, timeout_sec=timeout_sec)
+                proxy_url = run_cfg.get("proxy_url") or node_proxy_map.get(node_id)
+                # Never proxy loopback mock test server URLs through external proxy nodes
+                if proxy_url and ("127.0.0.1" in url or "localhost" in url):
+                    proxy_url = None
+                http_status, content_type, body = _http_fetch(
+                    url, headers=headers, timeout_sec=timeout_sec, proxy_url=proxy_url
+                )
                 ext = "html" if ("html" in content_type.lower() or body.lstrip().startswith("<!doctype") or body.lstrip().startswith("<html")) else "json"
                 raw_filename = f"{t_id}_a{attempt_no}.{ext}"
                 (raw_dir / raw_filename).write_text(body, encoding="utf-8")

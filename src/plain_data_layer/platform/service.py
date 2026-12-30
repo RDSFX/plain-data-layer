@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,8 @@ from ..agents.workbench import Workbench
 from ..runner.engine import replay, run
 from ..runner.packager import export_package_zip, verify_package_manifest
 from ..runner.utils import read_json, read_jsonl, sha256_file, utc_now_iso
+from .cron import BEIJING, CronScheduler, next_cron
+from .singbox import SingBoxManager, make_node_id, next_free_port, parse_proxy_uris
 from .store import PlatformStore
 
 
@@ -40,7 +43,12 @@ class PlatformService:
         self.workbench = Workbench(self.root, self.data_dir)
         self.prompts = PromptManager(self.root)
         self.templates = TemplateLibrary(self.root)
+        self.singbox = SingBoxManager(self.data_dir)
         self.llm_config_path = self.root / "config" / "agents" / "llm.yaml"
+        self.scheduler = CronScheduler(
+            get_schedules=lambda: self.store.read().get("schedules", []),
+            on_trigger=self._trigger_schedule,
+        )
 
     # ---------------- Sources & Version Management (A09, A10) ----------------
     def register_package_version(
@@ -484,10 +492,30 @@ class PlatformService:
                     "record_count": len(rows),
                 }
             )
+        # B1: Compute cross-source aggregation dimensions
+        by_source: dict[str, int] = {}
+        by_city: dict[str, int] = {}
+        by_keyword: dict[str, int] = {}
+        for r in records:
+            sid = str(r.get("source_id") or "unknown")
+            by_source[sid] = by_source.get(sid, 0) + 1
+            cities = r.get("cities") or r.get("locations") or []
+            if isinstance(cities, list):
+                for c in cities:
+                    if c:
+                        by_city[str(c)] = by_city.get(str(c), 0) + 1
+            for kw in r.get("keywords") or []:
+                by_keyword[str(kw)] = by_keyword.get(str(kw), 0) + 1
+
         return {
             "domain": domain,
             "used_batches": used_batches,
             "total_records": len(records),
+            "dimensions": {
+                "by_source": sorted(by_source.items(), key=lambda x: (-x[1], x[0])),
+                "by_city": sorted(by_city.items(), key=lambda x: (-x[1], x[0]))[:20],
+                "by_keyword": sorted(by_keyword.items(), key=lambda x: (-x[1], x[0]))[:20],
+            },
             "records": records,
         }
 
@@ -536,7 +564,7 @@ class PlatformService:
         )
         return session
 
-    # ---------------- Nodes, Schedules & Config Helpers ----------------
+    # ---------------- Nodes, sing-box URL Import & Chained Proxies (B2), Schedules (A6) ----------------
     def list_nodes(self) -> list[dict[str, Any]]:
         return self.store.read().get("nodes", [])
 
@@ -544,25 +572,173 @@ class PlatformService:
         def _mut(st: dict[str, Any]) -> dict[str, Any]:
             for n in st["nodes"]:
                 if n["node_id"] == node_id:
-                    for k in ("enabled", "max_concurrency", "rate_limit_rps", "capabilities", "name", "mode"):
+                    for k in ("enabled", "max_concurrency", "rate_limit_rps", "capabilities", "name", "mode", "role", "proxy_url", "endpoint"):
                         if k in patch:
                             n[k] = patch[k]
                     return n
             raise KeyError(f"Node not found: {node_id}")
 
-        return self.store.mutate(_mut)
+        updated = self.store.mutate(_mut)
+        if updated.get("mode") in ("singbox", "chain"):
+            self.singbox.reload(self.list_nodes())
+        return updated
+
+    def delete_node(self, node_id: str) -> dict[str, Any]:
+        def _mut(st: dict[str, Any]) -> dict[str, Any]:
+            nodes = st["nodes"]
+            target = next((n for n in nodes if n["node_id"] == node_id), None)
+            if not target:
+                raise KeyError(f"Node not found: {node_id}")
+            # Prevent deleting a relay/exit currently referenced by a chain
+            referencing = [
+                n["node_id"]
+                for n in nodes
+                if n.get("mode") == "chain" and node_id in (n.get("relay_node_id"), n.get("exit_node_id"))
+            ]
+            if referencing:
+                raise ValueError(f"该节点正被链式代理 {referencing} 引用，请先删除对应链式节点。")
+            st["nodes"] = [n for n in nodes if n["node_id"] != node_id]
+            return target
+
+        removed = self.store.mutate(_mut)
+        priv = self.singbox.load_private()
+        if node_id in priv:
+            priv.pop(node_id, None)
+            self.singbox.save_private(priv)
+        if removed.get("mode") in ("singbox", "chain"):
+            self.singbox.reload(self.list_nodes())
+        return {"deleted": node_id, "singbox": self.singbox.status()}
+
+    def import_singbox_urls(
+        self,
+        uri_text: str,
+        *,
+        role: str = "relay",
+        enabled: bool = True,
+        start_port: int = 20801,
+    ) -> dict[str, Any]:
+        """Import one or more VLESS URIs into managed sing-box nodes (credentials stay private)."""
+        if role not in ("relay", "exit"):
+            raise ValueError("节点角色仅支持 relay（前置/直出）或 exit（落地）。")
+        parsed_items = parse_proxy_uris(uri_text)
+        private = self.singbox.load_private()
+        imported: list[dict[str, Any]] = []
+
+        def _mut(st: dict[str, Any]) -> list[dict[str, Any]]:
+            nodes = st["nodes"]
+            for label, outbound in parsed_items:
+                nid = make_node_id(label, outbound)
+                existing = next((n for n in nodes if n["node_id"] == nid), None)
+                private[nid] = outbound
+                server_hint = f"{outbound['server']}:{outbound['server_port']}"
+                if existing:
+                    existing["name"] = label
+                    existing["role"] = role
+                    existing["server_hint"] = server_hint
+                    existing["enabled"] = enabled
+                    imported.append(existing)
+                else:
+                    port = next_free_port(nodes, start_port=start_port)
+                    endpoint = f"http://127.0.0.1:{port}"
+                    rec = {
+                        "node_id": nid,
+                        "name": label,
+                        "mode": "singbox",
+                        "role": role,
+                        "enabled": enabled,
+                        "endpoint": endpoint,
+                        "proxy_url": endpoint,
+                        "server_hint": server_hint,
+                        "capabilities": ["http", "http_session"],
+                        "max_concurrency": 4,
+                        "rate_limit_rps": 10,
+                    }
+                    nodes.append(rec)
+                    imported.append(rec)
+            return imported
+
+        res_nodes = self.store.mutate(_mut)
+        self.singbox.save_private(private)
+        sb_status = self.singbox.reload(self.list_nodes())
+        return {"imported": res_nodes, "singbox": sb_status}
+
+    def create_chain_node(
+        self,
+        *,
+        relay_node_id: str,
+        exit_node_id: str,
+        name: str = "",
+        enabled: bool = True,
+        start_port: int = 20801,
+    ) -> dict[str, Any]:
+        """Create a sing-box chained proxy node (relay -> exit via detour)."""
+        if relay_node_id == exit_node_id:
+            raise ValueError("前置节点与落地节点不能相同。")
+
+        def _mut(st: dict[str, Any]) -> dict[str, Any]:
+            nodes = st["nodes"]
+            relay = next((n for n in nodes if n["node_id"] == relay_node_id), None)
+            exit_n = next((n for n in nodes if n["node_id"] == exit_node_id), None)
+            if not relay or not exit_n:
+                raise KeyError("所选前置节点或落地节点不存在。")
+            if relay.get("mode") != "singbox" or exit_n.get("mode") != "singbox":
+                raise ValueError("链式代理仅支持组合已通过 URL 导入的 sing-box 节点。")
+            nid = f"chain_{relay_node_id}_{exit_node_id}"[:48]
+            if any(n["node_id"] == nid for n in nodes):
+                raise ValueError(f"链式节点 {nid} 已存在。")
+            port = next_free_port(nodes, start_port=start_port)
+            endpoint = f"http://127.0.0.1:{port}"
+            rec = {
+                "node_id": nid,
+                "name": name.strip() or f"{relay['name']} → {exit_n['name']}",
+                "mode": "chain",
+                "role": "chain",
+                "enabled": enabled,
+                "endpoint": endpoint,
+                "proxy_url": endpoint,
+                "relay_node_id": relay_node_id,
+                "exit_node_id": exit_node_id,
+                "capabilities": ["http", "http_session"],
+                "max_concurrency": 4,
+                "rate_limit_rps": 10,
+            }
+            nodes.append(rec)
+            return rec
+
+        chain_rec = self.store.mutate(_mut)
+        sb_status = self.singbox.reload(self.list_nodes())
+        return {"node": chain_rec, "singbox": sb_status}
 
     def add_schedule(self, source_id: str, cron: str, name: str = "") -> dict[str, Any]:
+        # Validate 5-field cron & compute next fire time in UTC+8 (A6)
+        nxt = next_cron(cron.strip(), datetime.now(BEIJING))
         sched = {
             "schedule_id": f"sch_{uuid.uuid4().hex[:8]}",
             "source_id": source_id,
             "name": name or f"定时采集 · {source_id}",
-            "cron": cron,
+            "cron": cron.strip(),
             "enabled": True,
+            "next_run_at": nxt.isoformat(),
+            "last_run_at": None,
+            "last_exit_code": None,
             "created_at": utc_now_iso(),
         }
         self.store.mutate(lambda st: st["schedules"].append(sched))
         return sched
+
+    def _trigger_schedule(self, sched: dict[str, Any]) -> None:
+        res = self.run_source(sched["source_id"], mode="run")
+        nxt = next_cron(sched["cron"], datetime.now(BEIJING))
+
+        def _upd(st: dict[str, Any]) -> None:
+            for s in st["schedules"]:
+                if s["schedule_id"] == sched["schedule_id"]:
+                    s["last_run_at"] = utc_now_iso()
+                    s["last_exit_code"] = res.get("exit_code")
+                    s["next_run_at"] = nxt.isoformat()
+                    break
+
+        self.store.mutate(_upd)
 
     def get_llm_status(self) -> dict[str, Any]:
         cfg = load_llm_config(self.llm_config_path)
@@ -602,6 +778,7 @@ class PlatformService:
             "server_time": utc_now_iso(),
             "domains": list(domains_map.values()),
             "nodes": st.get("nodes", []),
+            "singbox": self.singbox.status(),
             "schedules": st.get("schedules", []),
             "in_flight": list(st.get("in_flight", {}).values()),
             "agent_invocations": st.get("agent_invocations", []),

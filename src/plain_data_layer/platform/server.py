@@ -99,7 +99,7 @@ def create_server(
                     return
 
                 if path == "/api/nodes":
-                    self._send_json(200, {"nodes": service.list_nodes()})
+                    self._send_json(200, {"nodes": service.list_nodes(), "singbox": service.singbox.status()})
                     return
 
                 if path == "/api/agent/config":
@@ -284,6 +284,35 @@ def create_server(
                 if path == "/api/nodes":
                     res = service.update_node(str(body["node_id"]), body)
                     self._send_json(200, res)
+                    return
+
+                if path == "/api/nodes/import":
+                    res = service.import_singbox_urls(
+                        str(body.get("uris") or body.get("url") or ""),
+                        role=str(body.get("role") or "relay"),
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/nodes/chain":
+                    res = service.create_chain_node(
+                        relay_node_id=str(body["relay_node_id"]),
+                        exit_node_id=str(body["exit_node_id"]),
+                        name=str(body.get("name") or ""),
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/nodes/delete":
+                    res = service.delete_node(str(body["node_id"]))
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/nodes/reload":
+                    res = service.singbox.reload(service.list_nodes())
+                    self._send_json(200, {"singbox": res})
                     return
 
                 if path == "/api/schedules":

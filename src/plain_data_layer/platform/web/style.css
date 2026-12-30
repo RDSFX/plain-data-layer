@@ -118,3 +118,9 @@ input[type="text"], input[type="password"], textarea, select {
 .timeline-card { border-left: 3px solid var(--accent); padding: 9px 12px; background: var(--subtle); border-radius: 6px; border: 1px solid var(--border); border-left-width: 3px; }
 .timeline-card.dispatch { border-left-color: var(--warn); }
 .timeline-card.decision { border-left-color: var(--ok); }
+.agg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.agg-stat { border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; background: var(--subtle); }
+.agg-stat-title { font-size: 11px; color: var(--muted); }
+.agg-stat-val { font-size: 15px; font-weight: 700; color: var(--accent); margin-top: 2px; }
+.bar-row { display: flex; align-items: center; gap: 6px; font-size: 11px; margin-top: 4px; }
+.bar-fill { height: 6px; border-radius: 3px; background: var(--accent); }

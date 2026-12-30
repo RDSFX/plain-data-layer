@@ -59,12 +59,13 @@ async function refreshAll() {
     promptsCache = prompts.prompts || {};
     document.getElementById("serverTime").textContent = `更新时间 ${st.server_time}`;
     renderPipelines(st);
+    renderSchedules(st.schedules || []);
     renderBatchList(st);
     renderSessions(sessions.sessions || []);
     renderLlmConfig(llm);
     renderPromptEditor();
     renderTemplates();
-    renderNodes(st.nodes || []);
+    renderNodes(st.nodes || [], st.singbox || {});
   } catch (e) {
     alert("刷新失败：" + e.message);
   }
@@ -136,8 +137,61 @@ async function switchSourceVersion(sourceId) {
 
 async function loadAggregate(domain) {
   const data = await api(`/api/aggregate/${encodeURIComponent(domain)}`);
-  document.getElementById("aggregateBox").textContent = JSON.stringify(data, null, 2);
+  const dims = data.dimensions || {};
+  const makeBars = (title, pairs) => {
+    const maxv = Math.max(1, ...(pairs || []).map((p) => p[1]));
+    const rows = (pairs || []).slice(0, 6).map(([k, v]) => `
+      <div class="bar-row">
+        <span style="min-width:56px;">${esc(k)}</span>
+        <div class="bar-fill" style="width:${Math.round((v / maxv) * 80)}px;"></div>
+        <span class="muted-xs">${v}</span>
+      </div>`).join("");
+    return `<div class="agg-stat"><div class="agg-stat-title">${title}</div>${rows || '<div class="muted-xs">暂无</div>'}</div>`;
+  };
+  document.getElementById("aggregateCards").innerHTML = `
+    <div class="agg-stat"><div class="agg-stat-title">已放行记录总数</div><div class="agg-stat-val">${data.total_records}</div></div>
+    <div class="agg-stat"><div class="agg-stat-title">参与聚合源数</div><div class="agg-stat-val">${(data.used_batches || []).length}</div></div>
+    ${makeBars("按数据源", dims.by_source)}
+    ${makeBars("按城市", dims.by_city)}
+    ${makeBars("按关键词命中", dims.by_keyword)}
+  `;
+  document.getElementById("aggregateBox").textContent = JSON.stringify(
+    { domain: data.domain, used_batches: data.used_batches, total_records: data.total_records, dimensions: dims },
+    null,
+    2
+  );
 }
+
+function renderSchedules(schedules) {
+  const el = document.getElementById("schedulesList");
+  el.innerHTML = schedules.length
+    ? schedules.map((s) => `
+      <div class="list-item">
+        <div>
+          <strong>${esc(s.name)}</strong> <span class="badge badge-accent">${esc(s.cron)}</span>
+          <div class="muted-xs">源：${esc(s.source_id)} · 下次执行：${esc(s.next_run_at || "未计算")}</div>
+        </div>
+        ${s.last_exit_code !== null && s.last_exit_code !== undefined ? badgeForExit(s.last_exit_code) : '<span class="badge">待触发</span>'}
+      </div>`).join("")
+    : '<div class="muted-sm">暂无定时任务。</div>';
+}
+
+document.getElementById("scheduleForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify({
+        source_id: document.getElementById("schSource").value.trim(),
+        cron: document.getElementById("schCron").value.trim(),
+        name: document.getElementById("schName").value.trim(),
+      }),
+    });
+    await refreshAll();
+  } catch (err) {
+    alert("创建定时任务失败：" + err.message);
+  }
+});
 
 function renderBatchList(st) {
   const batches = [];
@@ -386,17 +440,45 @@ async function renderTemplates() {
     renderKind("组合模板 (templates/composite/)", data.composite);
 }
 
-function renderNodes(nodes) {
+function renderNodes(nodes, singbox = {}) {
+  const sbBadge = document.getElementById("singboxStatusBadge");
+  if (sbBadge) {
+    sbBadge.className = "badge " + (singbox.running ? "badge-ok" : (singbox.binary ? "badge-warn" : "badge-fail"));
+    sbBadge.textContent = singbox.running
+      ? `sing-box 运行中 (端口 ${(singbox.active_ports || []).join(",")})`
+      : (singbox.binary ? "sing-box 已就绪（未启动代理）" : "未检测到 sing-box");
+  }
+  const sbErr = document.getElementById("singboxError");
+  if (sbErr) {
+    if (singbox.last_error) {
+      sbErr.classList.remove("hidden");
+      sbErr.textContent = singbox.last_error;
+    } else {
+      sbErr.classList.add("hidden");
+    }
+  }
+
+  const sbNodes = nodes.filter((n) => n.mode === "singbox");
+  const opts = sbNodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.name)} (${esc(n.role || "relay")})</option>`).join("");
+  const rSel = document.getElementById("chainRelaySelect");
+  const eSel = document.getElementById("chainExitSelect");
+  if (rSel) rSel.innerHTML = opts || '<option value="">请先通过 URL 导入节点</option>';
+  if (eSel) eSel.innerHTML = opts || '<option value="">请先通过 URL 导入节点</option>';
+
   document.getElementById("nodesList").innerHTML = nodes.map((n) => `
     <div class="source-row">
       <div>
-        <strong>${esc(n.name)}</strong> <span class="muted-xs">(${esc(n.node_id)})</span>
+        <strong>${esc(n.name)}</strong> <span class="badge">${esc(n.mode)}${n.role ? " · " + esc(n.role) : ""}</span>
+        <div class="muted-xs">${esc(n.node_id)}${n.endpoint ? " · 代理入口 " + esc(n.endpoint) : ""}${n.server_hint ? " · 远端 " + esc(n.server_hint) : ""}${n.mode === "chain" ? " · 链路 " + esc(n.relay_node_id) + " → " + esc(n.exit_node_id) : ""}</div>
         <div class="row-gap" style="margin-top:4px;">${(n.capabilities || []).map((c) => `<span class="badge">${esc(c)}</span>`).join("")}</div>
       </div>
-      <div class="muted-xs">最大并发 ${n.max_concurrency} · 限速 ${n.rate_limit_rps} rps</div>
-      <button class="btn btn-sm ${n.enabled ? "btn-primary" : ""}" onclick="toggleNode('${esc(n.node_id)}', ${!n.enabled})">
-        ${n.enabled ? "已启用" : "已停用"}
-      </button>
+      <div class="muted-xs">最大并发 ${n.max_concurrency || 4} · 限速 ${n.rate_limit_rps || 10} rps</div>
+      <div class="row-gap">
+        <button class="btn btn-sm ${n.enabled ? "btn-primary" : ""}" onclick="toggleNode('${esc(n.node_id)}', ${!n.enabled})">
+          ${n.enabled ? "已启用" : "已停用"}
+        </button>
+        ${(n.mode === "singbox" || n.mode === "chain") ? `<button class="btn btn-sm" onclick="deleteNode('${esc(n.node_id)}')">删除</button>` : ""}
+      </div>
     </div>`).join("");
 }
 
@@ -404,5 +486,54 @@ async function toggleNode(nodeId, enabled) {
   await api("/api/nodes", { method: "POST", body: JSON.stringify({ node_id: nodeId, enabled }) });
   await refreshAll();
 }
+
+async function deleteNode(nodeId) {
+  try {
+    await api("/api/nodes/delete", { method: "POST", body: JSON.stringify({ node_id: nodeId }) });
+    await refreshAll();
+  } catch (err) {
+    alert("删除节点失败：" + err.message);
+  }
+}
+
+async function reloadSingbox() {
+  await api("/api/nodes/reload", { method: "POST", body: "{}" });
+  await refreshAll();
+}
+
+document.getElementById("importNodeForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/nodes/import", {
+      method: "POST",
+      body: JSON.stringify({
+        uris: document.getElementById("importNodeUris").value,
+        role: document.getElementById("importNodeRole").value,
+      }),
+    });
+    document.getElementById("importNodeUris").value = "";
+    await refreshAll();
+  } catch (err) {
+    alert("导入节点失败：" + err.message);
+  }
+});
+
+document.getElementById("chainNodeForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/nodes/chain", {
+      method: "POST",
+      body: JSON.stringify({
+        relay_node_id: document.getElementById("chainRelaySelect").value,
+        exit_node_id: document.getElementById("chainExitSelect").value,
+        name: document.getElementById("chainNodeName").value,
+      }),
+    });
+    document.getElementById("chainNodeName").value = "";
+    await refreshAll();
+  } catch (err) {
+    alert("创建链式代理失败：" + err.message);
+  }
+});
 
 refreshAll();

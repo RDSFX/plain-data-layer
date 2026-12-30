@@ -41,12 +41,17 @@ def main() -> None:
         service.register_package_version(jobs_pkg, activate=True, note="Initial B1 jobs sample")
         service.register_package_version(news_pkg, activate=True, note="Initial B4 news sample")
 
+    service.scheduler.start()
+    service.singbox.reload(service.list_nodes())
+
     print(f"plain-data-layer console running at http://{args.host}:{args.port}/")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:
+        service.scheduler.stop()
+        service.singbox.stop()
         srv.shutdown()
         if mock_srv:
             mock_srv.stop()

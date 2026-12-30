@@ -7,6 +7,7 @@ venv/
 
 # Secrets & local environment
 docs/env.json
+docs/example/data-flow/
 config/agents/llm.yaml
 .env
 

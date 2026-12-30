@@ -44,15 +44,28 @@
       <!-- VIEW 1: PIPELINES -->
       <section id="view-pipelines" class="view active">
         <div id="pipelinesContainer" class="stack"></div>
-        <div class="card">
-          <div class="card-head">
-            <h2>大类聚合预览（仅消费已放行批次）</h2>
-            <div class="row-gap">
-              <button class="btn btn-sm" onclick="loadAggregate('recruitment')">招聘聚合</button>
-              <button class="btn btn-sm" onclick="loadAggregate('news')">快讯聚合</button>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>大类聚合预览（仅消费已放行批次）</h2>
+              <div class="row-gap">
+                <button class="btn btn-sm" onclick="loadAggregate('recruitment')">招聘聚合</button>
+                <button class="btn btn-sm" onclick="loadAggregate('news')">快讯聚合</button>
+              </div>
             </div>
+            <div id="aggregateCards" class="agg-grid"></div>
+            <pre id="aggregateBox" class="code-box" style="margin-top:10px;">点击上方按钮查看已放行数据的维度汇总与来源批次。</pre>
           </div>
-          <pre id="aggregateBox" class="code-box">点击上方按钮查看已放行数据的聚合明细与来源批次。</pre>
+          <div class="card">
+            <div class="card-head"><h2>定时调度（5 字段 Cron · UTC+8）</h2></div>
+            <form id="scheduleForm" class="row-gap" style="margin-bottom:10px;">
+              <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:120px;" required />
+              <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:120px;" required />
+              <input id="schName" type="text" placeholder="任务名称（可选）" style="flex:1;" />
+              <button type="submit" class="btn btn-primary btn-sm">新建定时</button>
+            </form>
+            <div id="schedulesList" class="stack-sm muted-sm">暂无定时任务。</div>
+          </div>
         </div>
       </section>
 
@@ -158,8 +171,47 @@
 
       <!-- VIEW 5: NODES -->
       <section id="view-nodes" class="view">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>通过 URL 导入 sing-box 节点</h2>
+              <span id="singboxStatusBadge" class="badge">检查 sing-box...</span>
+            </div>
+            <form id="importNodeForm" class="form-stack">
+              <label>节点 URL（支持单条或多行 `vless://...` REALITY/TLS 链接，凭据仅存私有文件）
+                <textarea id="importNodeUris" rows="3" placeholder="vless://<uuid>@<host>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=...&fp=chrome&pbk=...&sid=...&type=tcp&headerType=none#Label" required></textarea>
+              </label>
+              <div class="row-gap">
+                <select id="importNodeRole">
+                  <option value="relay">前置 / 直出节点 (relay)</option>
+                  <option value="exit">落地节点 (exit)</option>
+                </select>
+                <button type="submit" class="btn btn-primary btn-sm">导入并加载 sing-box</button>
+                <button type="button" class="btn btn-sm" onclick="reloadSingbox()">重载 sing-box</button>
+              </div>
+            </form>
+            <div id="singboxError" class="alert hidden" style="margin-top:8px;"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>新建 sing-box 链式代理（前置 → 落地 detour）</h2></div>
+            <form id="chainNodeForm" class="form-stack">
+              <label>前置节点 (relay)
+                <select id="chainRelaySelect"></select>
+              </label>
+              <label>落地节点 (exit)
+                <select id="chainExitSelect"></select>
+              </label>
+              <label>链式节点名称（可选）
+                <input id="chainNodeName" type="text" placeholder="如：HK_Relay → TW_Exit" />
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm">创建链式代理</button>
+            </form>
+          </div>
+        </div>
+
         <div class="card">
-          <div class="card-head"><h2>执行节点池与能力声明</h2></div>
+          <div class="card-head"><h2>执行节点池与代理出口</h2></div>
           <div id="nodesList" class="stack-sm"></div>
         </div>
       </section>

@@ -1,0 +1,14 @@
+{
+  "role": "probe",
+  "kind": "composite",
+  "name": "mokahr_spa",
+  "version": "v1",
+  "depends_on": [
+    "basic/cdp_observe/v1"
+  ],
+  "admitted_at": "2026-12-30T10:17:27.401Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T10:17:27.401Z"
+  }
+}

@@ -1,7 +1,24 @@
 {
   "role": "execute",
-  "updated_at": "2026-12-30T09:30:39.634Z",
+  "updated_at": "2026-12-30T10:17:27.404Z",
   "basic": [
+    {
+      "name": "classify_response",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/execute/templates/basic/classify_response/v1",
+          "summary": "基于白名单信号的 HTTP 响应异常分类器，精准识别验证码、风控、限流、登录墙、签名失败与服务不可用，并给出 `stop_retry` 止损标记。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T10:17:27.219Z"
+          }
+        }
+      ]
+    },
     {
       "name": "record_attempt",
       "kind": "basic",

@@ -1,0 +1,12 @@
+{
+  "role": "clean",
+  "kind": "basic",
+  "name": "extract_job_attrs",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T10:17:27.119Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T10:17:27.119Z"
+  }
+}

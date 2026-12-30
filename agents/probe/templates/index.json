@@ -1,7 +1,24 @@
 {
   "role": "probe",
-  "updated_at": "2026-12-30T09:59:57.331Z",
+  "updated_at": "2026-12-30T10:17:27.409Z",
   "basic": [
+    {
+      "name": "cdp_observe",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/cdp_observe/v1",
+          "summary": "轻量 Chrome CDP 探测辅助模板（L2/L3）：定位本机 Chrome/Chromium、分配空闲调试端口、构建启动参数及注入只读 `JSON.parse` 响应观察脚本（不耦合旧版 dispatch_runtime）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T10:17:27.341Z"
+          }
+        }
+      ]
+    },
     {
       "name": "csrf_session",
       "kind": "basic",
@@ -162,6 +179,25 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:30:35.814Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "mokahr_spa",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/mokahr_spa/v1",
+          "summary": "MokaHR 招聘站点（大疆、SHEIN、Shopee 等 L2/L3 SPA 站点）只读 `JSON.parse` 观察器与列表/详情批次提取模板。",
+          "depends_on": [
+            "basic/cdp_observe/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T10:17:27.401Z"
           }
         }
       ]

@@ -1,14 +1,34 @@
 {
   "domain": "news",
   "name": "新闻快讯",
-  "description": "指定频道最新时间窗口快讯采集",
+  "description": "科技、AI、财经、Web3 等媒体的快讯、资讯与动态信息流。",
   "default_grain": "指定频道的每条快讯一行",
   "default_key": ["source_id", "news_id"],
   "default_scope": {"mode": "window", "channel": "default", "pages": 2},
+  "l0_envelope": {
+    "id": "<source_id>:<news_id>",
+    "url": "detail_url",
+    "title": "title",
+    "published_at": "published_at"
+  },
   "fields": {
     "news_id": {"type": "string", "required": true, "aliases": ["id", "article_id"]},
-    "title": {"type": "string", "required": true, "aliases": ["headline", "标题"]}
+    "title": {"type": "string", "required": true, "aliases": ["headline", "标题"]},
+    "media_source": {"type": "string", "required": false, "aliases": ["source", "媒体来源"]},
+    "summary": {"type": "string", "required": false, "aliases": ["content", "abstract", "摘要"]},
+    "published_at": {"type": "string", "required": false, "aliases": ["create_time", "pub_time", "发布时间"]},
+    "publish_date": {"type": "string", "required": false, "aliases": ["date", "发布日期"]},
+    "channel": {"type": "string", "required": false, "aliases": ["category", "频道"]},
+    "detail_url": {"type": "string", "required": false, "aliases": ["url", "link", "详情链接"]}
   },
   "default_coverage": {"basis": "pages", "required": 2},
-  "default_keywords": []
+  "default_health_rules": {"min_count": 10, "max_drop_ratio": 0.3, "max_missing_ratio": 0.05, "fail_on_zero_items": true},
+  "collection_policy": {
+    "profile": "conservative_incremental",
+    "concurrency": 1,
+    "stop_on_seen_page": true,
+    "circuit_break_on_rate_limit": true
+  },
+  "default_keywords": [],
+  "aggregate_dimensions": ["channel", "media_source", "publish_date", "tag"]
 }

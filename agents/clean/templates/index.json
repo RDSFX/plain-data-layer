@@ -1,7 +1,24 @@
 {
   "role": "clean",
-  "updated_at": "2026-12-30T09:30:39.635Z",
+  "updated_at": "2026-12-30T10:17:27.403Z",
   "basic": [
+    {
+      "name": "extract_job_attrs",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/basic/extract_job_attrs/v1",
+          "summary": "招聘岗位学历分桶（`edu_bucket`）、工作年限分桶（`exp_bucket`）与薪资分桶（`sal_bucket`）纯正则提取器，含“优先/加分”子句过滤以防误判。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T10:17:27.119Z"
+          }
+        }
+      ]
+    },
     {
       "name": "map_field",
       "kind": "basic",
@@ -32,6 +49,23 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:30:38.166Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "normalize_city",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/basic/normalize_city/v1",
+          "summary": "中国省市区规范化模板：去除省前缀（`广东省·深圳市 → 深圳市`）、常见区映射到地级市（`南山区 → 深圳市`）、标准城市简称补全`市`（`上海 → 上海市`），海外城市原样保留。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T10:17:27.060Z"
           }
         }
       ]

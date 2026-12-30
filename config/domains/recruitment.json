@@ -1,16 +1,31 @@
 {
   "domain": "recruitment",
   "name": "招聘职位",
-  "description": "企业在招职位快照与详情采集",
+  "description": "企业官网/ATS 平台发布的社会招聘、校园招聘与实习岗位信息。",
   "default_grain": "每个在招职位一条",
   "default_key": ["source_id", "job_id"],
   "default_scope": {"mode": "snapshot", "filter": "在招"},
+  "l0_envelope": {
+    "id": "<source_id>:<job_id>",
+    "url": "detail_url",
+    "title": "title",
+    "published_at": "post_date"
+  },
   "fields": {
-    "job_id": {"type": "string", "required": true, "aliases": ["id", "jobId", "position_id"]},
-    "title": {"type": "string", "required": true, "aliases": ["name", "job_title", "职位名", "岗位名称"]},
-    "cities": {"type": "string[]", "required": true, "aliases": ["city", "location", "work_cities", "工作地点"]},
-    "require": {"type": "string", "required": false, "default_max_missing": 0.05, "aliases": ["requirement", "requirements", "任职要求"]}
+    "job_id": {"type": "string", "required": true, "aliases": ["id", "jobId", "PostId", "position_id"]},
+    "title": {"type": "string", "required": true, "aliases": ["name", "job_title", "RecruitPostName", "职位名", "岗位名称"]},
+    "cities": {"type": "string[]", "required": true, "aliases": ["city", "locations", "location", "LocationName", "work_cities", "工作地点"]},
+    "require": {"type": "string", "required": false, "default_max_missing": 0.05, "aliases": ["requirement", "requirements", "Requirement", "任职要求"]},
+    "company": {"type": "string", "required": false, "aliases": ["org", "employer", "企业"]},
+    "category": {"type": "string", "required": false, "enum": ["社招", "校招", "实习"], "aliases": ["recruit_type", "招聘类别"]},
+    "kind": {"type": "string", "required": false, "enum": ["全职", "兼职", "其它"], "aliases": ["employment_type", "雇佣性质"]},
+    "department": {"type": "string", "required": false, "aliases": ["dept", "BGName", "levelOneDeptName", "所属部门"]},
+    "post_date": {"type": "string", "required": false, "aliases": ["publish_date", "publishTime", "LastUpdateTime", "发布日期"]},
+    "duty": {"type": "string", "required": false, "aliases": ["description", "Responsibility", "岗位职责"]},
+    "detail_url": {"type": "string", "required": false, "aliases": ["url", "PostURL", "详情链接"]}
   },
   "default_coverage": {"basis": "declared_total", "max_gap": 0},
-  "default_keywords": ["SQL"]
+  "default_health_rules": {"min_count": 20, "max_drop_ratio": 0.3, "max_missing_ratio": 0.05, "fail_on_zero_items": true},
+  "default_keywords": ["SQL"],
+  "aggregate_dimensions": ["city", "company", "category", "edu_bucket", "exp_bucket", "sal_bucket", "post_month"]
 }

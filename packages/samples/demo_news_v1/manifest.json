@@ -3,7 +3,7 @@
   "flow_version": "v1",
   "target_version": 1,
   "runner_version": "0.5.0",
-  "created_at": "2026-12-30T10:01:32.913Z",
+  "created_at": "2026-12-30T10:19:11.636Z",
   "template_versions": {},
   "entry": {
     "python_module": "runner.cli",
@@ -32,7 +32,8 @@
     "src/runner/__init__.py": "1ac23d393ad704818c9008f7c107f4d3cbd77ac0b03c3a082ddcd2d750803586",
     "src/runner/clean.py": "07c752a06bd0c283143ce2af8ef494a06534ce70f199839779af44ab470d5474",
     "src/runner/cli.py": "ca72f6ecd35d8d04ff2f3ea5801483cb3527557fac3bbd6ea097c67c5e5508f2",
-    "src/runner/collect.py": "ad452cb6c69c6a8b1e0cef3f3ce4762bf1651d74e4a13b337e518d6fa9366406",
+    "src/runner/collect.py": "0f206853b3398f295c4e57f446456f1dc66773e9b137946cc485b0456b0b1eee",
+    "src/runner/diagnostics.py": "263150678f10c1b88ed6c60ee380033733a51f07f910fbb2895bf7f3a3516aa1",
     "src/runner/engine.py": "3c1d794e70f6deac796532b1a0ed1a106fff5e50f392d23ac74fa61a2b993360",
     "src/runner/inspect.py": "229d9435303e687d647232caa44c6a945c999a87ff4b982f8fe5f37eb9c947c0",
     "src/runner/utils.py": "deab0c3d7d2be64c16353d7c7f0a6f4bf334654937842b70cb4ed6834ab80bbe",
