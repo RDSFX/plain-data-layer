@@ -218,34 +218,64 @@ def _is_encrypted_json_envelope(payload: Any) -> tuple[bool, str]:
     return False, ""
 
 
+_STRICT_METADATA_HINTS = (
+    "/enum", "enumtype", "gettiny", "workplace", "footer", "branding",
+    "jobtypelist", "jobcategorylist", "countrycitylist", "getcompanylist",
+    "region/hot", "category/unified", "/dict", "callingcode", "privacy",
+    "i18n", "announcement", "banner", "/config",
+)
 _METADATA_API_HINTS = (
     "category", "city", "cities", "enum", "department", "privacy", "country",
     "callingcode", "filter", "areas", "module", "banner", "config", "dict",
     "group-by", "recent", "hot", "recommend", "notice", "announcement", "login",
     "csrf", "token", "captcha", "track", "log", "metric", "lang", "i18n",
+    "workplace", "footer", "branding", "companylist",
 )
 _JOB_LIST_API_HINTS = (
-    "jobs/v2", "jobpage", "getjobadpagelist", "position/list", "positions",
-    "job/list", "getjoblist", "searchjobpage", "post/query", "joblist",
-    "search/job", "job/search", "position-list", "recruit/job",
+    "jobs/v2", "jobpage", "getjobadpagelist", "position/list", "position/search",
+    "getpositionlist", "positionlist", "positions", "job/list", "getjoblist",
+    "searchjobpage", "post/query", "joblist", "search/job", "job/search",
+    "recruit/job", "/api/apply/v2/jobs",
 )
 
 
 def _is_metadata_api_url(url: str) -> bool:
-    low = (url or "").lower().split("?", 1)[0]
-    if any(h in low for h in _JOB_LIST_API_HINTS):
+    low = (url or "").lower()
+    path_only = low.split("?", 1)[0]
+    if path_only.endswith(".json"):
+        return True
+    if any(h in low for h in _STRICT_METADATA_HINTS):
+        return True
+    if any(h in path_only for h in _JOB_LIST_API_HINTS):
         return False
-    return any(h in low for h in _METADATA_API_HINTS)
+    return any(h in path_only for h in _METADATA_API_HINTS)
 
 
-def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int]:
-    low = str(api.get("url") or "").lower().split("?", 1)[0]
-    is_job = 1 if any(h in low for h in _JOB_LIST_API_HINTS) else 0
+def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int, int]:
+    low = str(api.get("url") or "").lower()
+    path_only = low.split("?", 1)[0]
     is_meta = 1 if _is_metadata_api_url(low) else 0
-    has_items = 1 if (api.get("item_count") or 0) >= 2 else 0
-    # Prefer real job endpoints over metadata; among job endpoints prefer plaintext with items or large encrypted payload
-    size_score = int(api.get("item_count") or 0) * 100 + int(api.get("body_length") or 0) // 500
-    return (is_job * 3 - is_meta * 3 + has_items, 0 if api.get("is_encrypted") else 1, size_score)
+    is_job = 0 if is_meta else (1 if any(h in path_only for h in _JOB_LIST_API_HINTS) else 0)
+    item_cnt = int(api.get("item_count") or 0)
+    dec_total = api.get("declared_total")
+    # Genuine paginated job boards almost always report declared_total > page item_count!
+    is_paginated_total = 1 if (isinstance(dec_total, int) and dec_total > max(item_cnt, 5)) else 0
+    sample = api.get("sample_item") if isinstance(api.get("sample_item"), dict) else {}
+    skeys = {k.lower().replace("_", "") for k in sample.keys()}
+    has_job_schema = 1 if (
+        any(t in skeys for t in ("title", "jobtitle", "positionname", "recruitpostname", "jobadname", "name"))
+        and any(
+            d in skeys
+            for d in (
+                "requirement", "jobdescription", "description", "responsibility", "duty",
+                "locations", "cityinfos", "cityzhnames", "worklocation", "addressname", "jobunionid", "atspositionid",
+            )
+        )
+    ) else 0
+    has_items = 1 if item_cnt >= 2 else 0
+    primary = (is_paginated_total * 5) + (is_job * 4) + (has_job_schema * 2) - (is_meta * 8) + has_items
+    size_score = min(item_cnt, 50) * 100 + int(api.get("body_length") or 0) // 500
+    return (primary, 0 if api.get("is_encrypted") else 1, int(dec_total or 0), size_score)
 
 
 def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -257,28 +287,48 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
             "cities": {"source": "list", "path": "locations"},
             "require": {"source": "list", "path": "jobDescription", "strip_html": True},
         }
-    keys = set(sample.keys())
+    keys = list(sample.keys())
+    key_set = set(keys)
+    norm_map = {k.lower().replace("_", ""): k for k in keys}
 
-    def pick(cands: list[str], default: str) -> str:
+    def pick(cands: list[str], default: str, *, substr_hints: tuple[str, ...] = (), exclude: tuple[str, ...] = ()) -> str:
         for c in cands:
-            if c in keys:
+            if c in key_set:
                 return c
-        low_map = {k.lower(): k for k in keys}
         for c in cands:
-            if c.lower() in low_map:
-                return low_map[c.lower()]
+            cn = c.lower().replace("_", "")
+            if cn in norm_map:
+                return norm_map[cn]
+        if substr_hints:
+            for k in keys:
+                kl = k.lower()
+                if any(h in kl for h in substr_hints) and not any(ex in kl for ex in exclude):
+                    return k
         return default
 
-    id_key = pick(["id", "jobId", "PostId", "JobAdId", "jobUnionId", "code", "Id", "positionId"], "id")
-    title_key = pick(["title", "RecruitPostName", "JobAdName", "jobTitle", "positionName", "name", "postName"], "title")
+    id_key = pick(
+        ["id", "jobId", "PostId", "JobAdId", "jobUnionId", "atsPositionId", "positionId", "code", "Id"],
+        "id",
+    )
+    title_key = pick(
+        ["title", "RecruitPostName", "JobAdName", "jobTitle", "positionName", "posting_name", "name", "postName"],
+        "title",
+    )
     loc_key = pick(
-        ["locations", "city_list", "cityList", "LocNames", "LocationName", "cityName", "workLocation", "city", "cities", "location"],
+        [
+            "locations", "cityInfos", "cityZhNames", "city_list", "cityList",
+            "workLocations", "workLocation", "addressName", "LocNames", "LocationName",
+            "cityName", "workCity", "city", "cities", "location",
+        ],
         "locations",
+        substr_hints=("city", "loc", "address"),
+        exclude=("id", "code", "count", "num", "type", "flexibility", "option"),
     )
     req_key = pick(
         [
-            "jobDescription", "requirement", "Requirement", "jobRequire", "jobRequirement",
-            "Responsibility", "Require", "Duty", "jobDuty", "description", "jobDesc", "summary", "content",
+            "job_description", "jobDescription", "requirement", "Requirement", "jobRequire", "jobRequirement",
+            "Responsibility", "Require", "Duty", "jobDuty", "workContent", "qualification",
+            "description", "jobDesc", "summary", "content",
         ],
         "jobDescription",
     )
@@ -286,7 +336,7 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
     raw_req = sample.get(req_key)
     if isinstance(raw_req, str) and ("<" in raw_req and ">" in raw_req):
         req_rule["strip_html"] = True
-    elif req_key in ("jobDescription", "jobRequire", "jobDesc", "Require", "Duty"):
+    elif req_key in ("jobDescription", "job_description", "jobRequire", "jobDesc", "Require", "Duty"):
         req_rule["strip_html"] = True
 
     return {

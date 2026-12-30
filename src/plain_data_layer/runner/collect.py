@@ -45,7 +45,10 @@ def _http_fetch(
     body_bytes: bytes | None = None,
     cookie_jar: http.cookiejar.CookieJar | None = None,
 ) -> tuple[int, str, str]:
-    req = urllib.request.Request(url, data=body_bytes, headers=headers or {}, method=method.upper())
+    eff_headers = dict(headers or {})
+    if "user-agent" not in {k.lower() for k in eff_headers}:
+        eff_headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    req = urllib.request.Request(url, data=body_bytes, headers=eff_headers, method=method.upper())
     handlers: list[Any] = []
     if cookie_jar is not None:
         handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
