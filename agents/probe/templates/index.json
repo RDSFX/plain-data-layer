@@ -1,7 +1,24 @@
 {
   "role": "probe",
-  "updated_at": "2026-12-30T09:30:39.630Z",
+  "updated_at": "2026-12-30T09:59:57.331Z",
   "basic": [
+    {
+      "name": "csrf_session",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/csrf_session/v1",
+          "summary": "L1 带会话 HTTP：执行 CSRF 握手并保留 CookieJar 与 `x-csrf-token`（适用于飞书招聘等站点）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:59:55.494Z"
+          }
+        }
+      ]
+    },
     {
       "name": "embedded_json",
       "kind": "basic",
@@ -37,6 +54,23 @@
       ]
     },
     {
+      "name": "http_post_json",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/http_post_json/v1",
+          "summary": "发送普通 HTTP POST JSON 请求（L0），返回状态码、响应头与解析后的 JSON（适用于北森/飞书/通用 JSON 接口）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:59:54.278Z"
+          }
+        }
+      ]
+    },
+    {
       "name": "read_cursor",
       "kind": "basic",
       "latest_version": "v1",
@@ -52,9 +86,65 @@
           }
         }
       ]
+    },
+    {
+      "name": "strip_replay",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/basic/strip_replay/v1",
+          "summary": "三级 HTTP 剥离重放与列表样例命中判定（`bare` → `+headers` → `+cookies`），定位最轻可用运行维度（L0/L1）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:59:54.878Z"
+          }
+        }
+      ]
     }
   ],
   "composite": [
+    {
+      "name": "beisen_zhiye",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/beisen_zhiye/v1",
+          "summary": "北森招聘（`*.zhiye.com` / `GetJobAdPageList`，如喜茶、迈瑞）L0 两页探测组合模板，校验总数、分页推进与重复首屏。",
+          "depends_on": [
+            "basic/http_post_json/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:59:56.096Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "feishu_hire",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/feishu_hire/v1",
+          "summary": "飞书招聘（`*.jobs.feishu.cn`，如拓竹、延趣游戏）L1 CSRF 会话握手 + `offset/limit` 两页探测组合模板。",
+          "depends_on": [
+            "basic/csrf_session/v1",
+            "basic/http_post_json/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:59:56.718Z"
+          }
+        }
+      ]
+    },
     {
       "name": "jobs_cursor",
       "kind": "composite",
@@ -72,6 +162,25 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:30:35.814Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "page_json_api",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/page_json_api/v1",
+          "summary": "通用 GET JSON 页码分页探测组合模板（适用于小米、腾讯、B 站等公开招聘列表接口），支持独立页码两页复现与重复首屏识别。",
+          "depends_on": [
+            "basic/http_get/v1"
+          ],
+          "last_test": {
+            "passed": true,
+            "at": "2026-12-30T09:59:57.328Z"
           }
         }
       ]

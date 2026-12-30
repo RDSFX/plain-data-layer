@@ -1,0 +1,11 @@
+{
+  "sample_title": "数据分析及研发岗(A005422)",
+  "expected_fields": {
+    "category": "社招",
+    "kind": "全职",
+    "location_contains": "乌鲁木齐市",
+    "department_contains": "乌鲁木齐分行",
+    "post_date": "2026-12-18",
+    "duty_non_empty": true
+  }
+}

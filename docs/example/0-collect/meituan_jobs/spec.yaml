@@ -1,0 +1,52 @@
+source_id: meituan_jobs
+company: "美团"
+display_name: "美团招聘（全渠道）"
+probed_at: "2026-12-17"
+
+# 探测结论：列表与详情接口均通过 Tier 1 纯 HTTP 裸调（P1 静态接口采集）
+# 采用两阶段增量模式：全量拉列表（pageSize=100，约 35 页）+ 按 (jobUnionId, refreshTime) 做 PostgreSQL 增量详情缓存
+strategy: api_static_headless
+downgrade_verified: true
+requires_human_warmup: false
+# 静态列表按 pageNo 分页，首页确定末页。详情仍按预算和缓存串行补拉。
+independent_pages: true
+pagination_integrity: {ordering: unverified, review_budget: 6}
+
+entry_url: "https://zhaopin.meituan.com/web/social"
+detail_url_template: "https://zhaopin.meituan.com/web/position/detail?jobUnionId={jobUnionId}&highlightType=social"
+
+api:
+  list_endpoint: "https://zhaopin.meituan.com/api/official/job/getJobList"
+  detail_endpoint: "https://zhaopin.meituan.com/api/official/job/getJobDetail"
+  headers:
+    Accept: "application/json"
+    Content-Type: "application/json"
+  pagination:
+    max_pages: 80
+    type: "one_based_page_no"
+    page_size: 100
+    request_delay_sec: 0.15
+  list_payload_template:
+    page:
+      pageNo: 1
+      pageSize: 100
+    jobShareType: "1"
+    keywords: ""
+    cityList: []
+    department: []
+    jfJgList: []
+    jobType: []
+    typeCode: []
+    specialCode: []
+  detail_enrichment:
+    enabled: true
+    # 每次运行最多向远程补拉多少条「未缓存或 refreshTime 已更新」的详情（0 表示不设上限）
+    budget_per_run: 50
+    request_delay_sec: 0.15
+    # 详情预算优先级（由共享 0-collect/_common/detail_cache.py 原生支持）：
+    #   uncached = 详情缓存里完全没有该 jobUnionId（新增覆盖）
+    #   stale    = 已缓存但 refreshTime 变化（刷新已有覆盖）
+    priority: ["uncached", "stale"]
+    # 详情请求熔断：连续命中硬阻塞（403/429/503）或连接超时达阈值后即时退出并落盘已抓结果
+    circuit_breaker:
+      consecutive_error_threshold: 3

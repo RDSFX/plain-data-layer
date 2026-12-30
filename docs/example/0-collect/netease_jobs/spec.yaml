@@ -1,0 +1,200 @@
+# Multi-channel recruitment spec for 网易 (社招 + 网易互娱校招/实习 + 雷火校招 + 网易互联网校招 + 云音乐实习)
+# Platform blueprint: generic_p1_json | Strategy: api_static_headless
+source_id: netease_jobs
+company: 网易
+display_name: 网易招聘（全渠道）
+probed_at: '2026-12-19'
+platform: generic_p1_json
+strategy: api_static_headless
+independent_pages: true
+pagination_integrity: {ordering: unverified, review_budget: 6}
+# 三节点与同一主代理串行实测的社招首遍交点。仅限制已绑定额外节点的渠道。
+pagination_scheduling: {min_parallel_pages: 11}
+downgrade_verified: true
+requires_human_warmup: false
+entry_url: https://hr.163.com/job-list.html
+detail_url_template: https://hr.163.com/job-detail.html?id={id}&lang=zh
+api:
+  list_endpoint: https://hr.163.com/api/hr163/position/queryPage
+  method: POST
+  headers:
+    Accept: application/json
+    User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+  items_path: data.list
+  total_path: data.total
+  id_field: id
+  version_field: updateTime
+  pagination:
+    type: page_index
+    page_field: currentPage
+    size_field: pageSize
+    page_size: 100
+    start_value: 1
+    request_delay_sec: 0.2
+  query_template: {}
+  payload_template:
+    currentPage: 1
+    pageSize: 100
+channels:
+  - name: social
+    default_category: 社招
+    schema_flavor: default
+    detail_url_template: https://hr.163.com/job-detail.html?id={id}&lang=zh
+  - name: campus_game_intern_104
+    default_category: 实习
+    sub_company: 网易互娱
+    schema_flavor: campus163
+    id_prefix: game163_104_
+    list_endpoint: https://campus.game.163.com/api/campuspc/position/getJobList
+    method: GET
+    headers:
+      Referer: https://campus.game.163.com/app/job/position?id=104&channel=hy8
+    items_path: data.list
+    total_path: data.total
+    id_field: id
+    replace_query: true
+    query_template:
+      projectId: 104
+    pagination:
+      type: page_index
+      page_field: currentPage
+      size_field: pageSize
+      page_size: 50
+      start_value: 1
+      request_delay_sec: 0.4
+    detail_url_template: https://campus.game.163.com/app/detail/index?id={id}&projectId=104
+  - name: campus_game_intern_75
+    default_category: 实习
+    sub_company: 网易互娱-蛋仔派对
+    schema_flavor: campus163
+    id_prefix: game163_75_
+    list_endpoint: https://campus.game.163.com/api/campuspc/position/getJobList
+    method: GET
+    headers:
+      Referer: https://campus.game.163.com/app/job/position?id=75
+    items_path: data.list
+    total_path: data.total
+    id_field: id
+    replace_query: true
+    query_template:
+      projectId: 75
+    pagination:
+      type: page_index
+      page_field: currentPage
+      size_field: pageSize
+      page_size: 50
+      start_value: 1
+      request_delay_sec: 0.4
+    detail_url_template: https://campus.game.163.com/app/detail/index?id={id}&projectId=75
+  - name: campus_game_campus_102
+    default_category: 校招
+    sub_company: 网易互娱
+    schema_flavor: campus163
+    id_prefix: game163_102_
+    list_endpoint: https://campus.game.163.com/api/campuspc/position/getJobList
+    method: GET
+    headers:
+      Referer: https://campus.game.163.com/app/job/position?id=102
+    items_path: data.list
+    total_path: data.total
+    id_field: id
+    replace_query: true
+    query_template:
+      projectId: 102
+    pagination:
+      type: page_index
+      page_field: currentPage
+      size_field: pageSize
+      page_size: 50
+      start_value: 1
+      request_delay_sec: 0.4
+    detail_url_template: https://campus.game.163.com/app/detail/index?id={id}&projectId=102
+  - name: leihuo_campus_77
+    default_category: 校招
+    sub_company: 网易游戏雷火
+    schema_flavor: leihuo
+    id_prefix: leihuo_
+    list_endpoint: https://xiaozhao.leihuo.netease.com/api/apply/job/list/show
+    method: GET
+    headers:
+      Referer: https://leihuo.163.com/campus/
+    items_path: data.apply_job_list
+    total_path: data.count_number
+    id_field: job_code
+    replace_query: true
+    query_template:
+      job_name: ''
+      project_id: 77
+    pagination:
+      type: page_index
+      page_field: page_number
+      size_field: page_size
+      page_size: 50
+      start_value: 1
+      request_delay_sec: 0.4
+    detail_url_template: https://campus.163.com/app/detail/index?id={id}&projectId=77
+  - name: campus_internet_103
+    default_category: 校招
+    sub_company: 网易互联网
+    schema_flavor: campus163
+    id_prefix: campus163_103_
+    list_endpoint: https://campus.163.com/api/campuspc/position/getJobList
+    method: GET
+    headers:
+      Referer: https://campus.163.com/app/job/position?id=103
+    items_path: data.list
+    total_path: data.total
+    id_field: id
+    replace_query: true
+    query_template:
+      projectId: 103
+    pagination:
+      type: page_index
+      page_field: currentPage
+      size_field: pageSize
+      page_size: 50
+      start_value: 1
+      request_delay_sec: 0.4
+    detail_url_template: https://campus.163.com/app/detail/index?id={id}&projectId=103
+  - name: campus_music_intern_105
+    default_category: 实习
+    sub_company: 网易云音乐
+    schema_flavor: campus163
+    id_prefix: campus163_105_
+    list_endpoint: https://campus.163.com/api/campuspc/position/getJobList
+    method: GET
+    headers:
+      Referer: https://campus.163.com/app/job/position?id=105
+    items_path: data.list
+    total_path: data.total
+    id_field: id
+    replace_query: true
+    query_template:
+      projectId: 105
+    pagination:
+      type: page_index
+      page_field: currentPage
+      size_field: pageSize
+      page_size: 50
+      start_value: 1
+      request_delay_sec: 0.4
+    detail_url_template: https://campus.163.com/app/detail/index?id={id}&projectId=105
+field_map:
+  id: id
+  title: name
+  locations: workPlaceNameList
+  department: firstDepName
+  product: productName
+  post_date: updateTime
+  duty: description
+  require: requirement
+  kind: workType
+  category: null
+  work_year: reqWorkYearsName
+  education: reqEducationName
+  job_function: firstPostTypeName
+  headcount: recruitNum
+  kind_map:
+    '0': 全职
+    '1': 实习
+    '2': 外包/派遣

@@ -1,0 +1,37 @@
+version: 1
+source_id: coinmeta_news
+domain: news
+media_source: CoinMeta 币界网
+default_channel: 全部
+strategy: api_static_headless
+independent_pages: false
+pagination_integrity: {ordering: incremental, review_budget: 0}
+entry_url: https://www.coinmeta.com/zh/flash
+api_url: https://api.shlwsj.asia/bjw-front/pc/newsflash/v1/open/pageV2
+base_url: https://www.coinmeta.com
+page_size: 50
+max_pages: 10
+concurrency: 1
+request_delay_min_ms: 1200
+request_delay_max_ms: 2200
+incremental_merge: true
+stop_on_seen_page: true
+timeout: 20
+headers:
+  User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  Accept: "application/json, text/plain, */*"
+  language: "cn"
+  source: "WEBUS"
+tabs:
+  - 全部
+  - 美股
+  - 精选
+  - 比特币
+  - 宏观
+  - AI科技
+  - 市场
+notes: >
+  Discovered via user-warmed P6 Chrome CDP and downgraded cleanly to P1 public REST JSON API
+  (/bjw-front/pc/newsflash/v1/open/pageV2 with language=cn & source=WEBUS headers, zero cookies/browser).
+  Follows conservative dynamic-stream policy: sequential pagination, 1.2s-2.2s random jitter,
+  incremental merge + early-stop on seen pages, and immediate circuit-breaker on rate limits.

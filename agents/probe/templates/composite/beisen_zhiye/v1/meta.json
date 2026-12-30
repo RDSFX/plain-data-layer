@@ -1,0 +1,14 @@
+{
+  "role": "probe",
+  "kind": "composite",
+  "name": "beisen_zhiye",
+  "version": "v1",
+  "depends_on": [
+    "basic/http_post_json/v1"
+  ],
+  "admitted_at": "2026-12-30T09:59:56.096Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:59:56.096Z"
+  }
+}

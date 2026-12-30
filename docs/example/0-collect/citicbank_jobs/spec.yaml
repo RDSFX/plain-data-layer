@@ -1,0 +1,27 @@
+# Multi-channel recruitment spec for 中信银行 (社招 + 校招/实习 P1 JSON + 静态详情 HTML)
+source_id: citicbank_jobs
+company: 中信银行
+display_name: 中信银行招聘（全渠道）
+probed_at: '2026-12-19'
+platform: citicbank_p1_json
+strategy: api_static_headless
+downgrade_verified: true
+requires_human_warmup: false
+# 各渠道按首页 pageCount（总条数）与实际行数计算末页。无总数时串行。
+independent_pages: true
+pagination_integrity: {ordering: unverified, review_budget: 6}
+entry_url: https://job.citicbank.com/
+detail_url_template: https://job.citicbank.com/static/positionDetail_{id}_{rtype}.html
+api:
+  list_endpoint: https://job.citicbank.com/recruitportal/portal/recruitQuery
+  channels:
+    - name: social
+      recruitment_type: '01'
+      default_category: 社招
+    - name: campus
+      recruitment_type: '02'
+      default_category: 校招
+  max_pages: 100
+  request_delay_sec: 0.15
+  detail_budget: 800
+  detail_delay_sec: 0.08

@@ -1,0 +1,12 @@
+{
+  "sample_title": "开源Agent工作区Lody放开免费版单会话30轮限制，Plus版不再独占核心功能",
+  "expected_fields": {
+    "publish_date": "2026-12-26",
+    "channel": "AI",
+    "media_source": "BlockBeats",
+    "tags_contains": "市场动向",
+    "summary_non_empty": true,
+    "original_url_contains": "x.com/lody_ai/status/2136631840400413056"
+  },
+  "sample_id": "blockbeats_ai_news:384830"
+}

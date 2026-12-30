@@ -1,0 +1,27 @@
+{
+  "source_id": "jin10_news",
+  "sample_id": "jin10_news:20261226090517021800",
+  "sample_title": "金十数据整理：昨日今晨重要新闻汇总（2026-12-26）",
+  "expected_fields": {
+    "media_source": "金十数据",
+    "publish_date": "2026-12-26",
+    "summary_non_empty": true
+  },
+  "expected_raw_payload": {
+    "id": "20261226090517021800",
+    "time": "2026-12-26 09:05:17",
+    "type": 0,
+    "important": 1,
+    "data.title": "金十数据整理：昨日今晨重要新闻汇总（2026-12-26）",
+    "data.content_contains": "国内新闻",
+    "data.exclusive_to": [],
+    "remark_len": 1,
+    "remark_first_title": "金十数据整理：昨日今晨重要新闻汇总（2026-12-26）"
+  },
+  "selection_rule": "选取 `data.title` 与 `data.content` 同时非空、非 VIP 锁定（data.lock 缺失/false）的普通快讯，使 1-process 的标题推导链路无论走哪条规则都产出同一标题。",
+  "notes": [
+    "金十快讯为高频流（小时级数十条），该样例条目会被更新的快讯顶出第 1 页；由于采集器默认 incremental_merge=true，条目一经归档即长期保留在 .data/0-raw/jin10_news/latest.jsonl 中，因此常驻运行的归档可稳定命中该样例。",
+    "仅在 latest.jsonl 被清空重建（如 --no-merge 首跑、只拉 1 页）时样例才会缺失，此时应视为「窗口滚动」而非字段结构漂移。",
+    "`data.title` 仅约 12-15% 条目非空；~30% 为 VIP/Plus 锁定快讯（data.lock=true、content 为空、仅有公开 data.vip_title），另有少量 type=1 数据类快讯（data.name/actual，无 content）。1-process 需按 spec.yaml field_map 的兜底顺序推导 title，并用 extra.is_locked 标记锁定条目，避免把付费墙当成字段缺失。"
+  ]
+}

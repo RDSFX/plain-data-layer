@@ -1,0 +1,14 @@
+{
+  "role": "probe",
+  "kind": "composite",
+  "name": "page_json_api",
+  "version": "v1",
+  "depends_on": [
+    "basic/http_get/v1"
+  ],
+  "admitted_at": "2026-12-30T09:59:57.328Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:59:57.328Z"
+  }
+}

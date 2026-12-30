@@ -1,0 +1,55 @@
+source_id: yanqugame_jobs
+company: "延趣游戏"
+display_name: "延趣游戏招聘（全渠道 · 飞书招聘）"
+probed_at: "2026-12-19"
+
+# 探测结论：飞书招聘双门户（20190618 社招 + xz 校招），走 P2 纯 HTTP + CSRF 会话握手
+strategy: api_static_session_csrf
+independent_pages: false
+pagination_integrity: {ordering: unverified, review_budget: 0}
+downgrade_verified: true
+requires_human_warmup: false
+
+entry_url: "https://yanqugame.jobs.feishu.cn/20190618/position/list"
+detail_url_template: "https://yanqugame.jobs.feishu.cn/20190618/position/{id}/detail"
+
+portals:
+  - website_path: "20190618"
+    default_category: "社招"
+    detail_url_template: "https://yanqugame.jobs.feishu.cn/20190618/position/{id}/detail"
+  - website_path: "xz"
+    default_category: "校招"
+    detail_url_template: "https://yanqugame.jobs.feishu.cn/xz/position/{id}/detail"
+
+api:
+  csrf_endpoint: "https://yanqugame.jobs.feishu.cn/api/v1/csrf/token"
+  csrf_payload:
+    portal_entrance: 1
+  list_endpoint: "https://yanqugame.jobs.feishu.cn/api/v1/search/job/posts"
+  headers:
+    Accept: "application/json, text/plain, */*"
+    Content-Type: "application/json"
+    Referer: "https://yanqugame.jobs.feishu.cn/20190618/"
+    Origin: "https://yanqugame.jobs.feishu.cn"
+    website-path: "20190618"
+    Portal-Channel: "saas-career"
+    Portal-Platform: "pc"
+    accept-language: "zh-CN"
+    User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+  pagination:
+    type: "offset_limit"
+    limit: 50
+    request_delay_sec: 0.25
+  payload_template:
+    keyword: ""
+    limit: 50
+    offset: 0
+    job_category_id_list: []
+    tag_id_list: []
+    location_code_list: []
+    subject_id_list: []
+    recruitment_id_list: []
+    portal_type: 6
+    job_function_id_list: []
+    storefront_id_list: []
+    portal_entrance: 1

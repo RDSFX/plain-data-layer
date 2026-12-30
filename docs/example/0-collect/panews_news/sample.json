@@ -1,0 +1,12 @@
+{
+  "sample_id": "panews_news:01a28dac-1386-7012-902d-97bb9a602a92",
+  "sample_title": "分析师：币安比特币未平仓合约量超过CME，市场经历230亿美元去杠杆",
+  "expected_fields": {
+    "publish_date": "2026-12-19",
+    "channel": "精选",
+    "media_source": "PANews",
+    "tags_contains": "CME",
+    "summary_non_empty": true,
+    "original_url_contains": "x.com/Darkfost_Coc/status/2134221015324508647"
+  }
+}

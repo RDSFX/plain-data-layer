@@ -1,0 +1,11 @@
+{
+  "sample_title": "系统策划（GVG/多人对抗方向）- 天下无限",
+  "expected_fields": {
+    "kind": "全职",
+    "location_contains": "广州市",
+    "department_contains": "网易游戏",
+    "post_date": "2026-12-22",
+    "duty_non_empty": true
+  },
+  "sample_id": "netease_jobs:80581"
+}

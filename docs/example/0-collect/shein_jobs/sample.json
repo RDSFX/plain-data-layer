@@ -1,0 +1,7 @@
+{
+  "sample_title": "多媒体设计实习生",
+  "expected_fields": {
+    "category": "实习",
+    "duty_non_empty": true
+  }
+}

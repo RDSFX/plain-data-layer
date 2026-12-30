@@ -1,0 +1,12 @@
+{
+  "role": "probe",
+  "kind": "basic",
+  "name": "http_post_json",
+  "version": "v1",
+  "depends_on": [],
+  "admitted_at": "2026-12-30T09:59:54.278Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:59:54.278Z"
+  }
+}

@@ -1,0 +1,4 @@
+version: 1
+source_id: tencent_jobs
+route:
+  mode: direct

@@ -1,0 +1,42 @@
+source_id: mindray_jobs
+company: "迈瑞医疗"
+display_name: "迈瑞医疗招聘（全渠道 · 北森）"
+probed_at: "2026-12-17"
+
+# 探测结论：北森（Beisen）自定义域名门户，列表接口 GetJobAdPageList 已直出完整 Duty 与 Require，
+# 经三层剥离重放验证无需 Cookie / 浏览器 / CSRF，锁定为最轻量的 P1 纯静态 HTTP 接口采集
+strategy: api_static_headless
+independent_pages: true
+pagination_integrity: {ordering: unverified, review_budget: 6}
+downgrade_verified: true
+requires_human_warmup: false
+
+entry_url: "https://career.mindray.com/social/jobs"
+detail_url_template: "https://career.mindray.com/social/detail?jobAdId={Id}"
+
+api:
+  list_endpoint: "https://career.mindray.com/api/Jobad/GetJobAdPageList"
+  method: POST
+  headers:
+    Accept: "application/json"
+    Content-Type: "application/json"
+  pagination:
+    max_pages: 50
+    page_index_field: "PageIndex"
+    page_size_field: "PageSize"
+    page_size: 50
+    start_index: 0
+    request_delay_sec: 0.2
+  payload_template:
+    PageIndex: 0
+    PageSize: 50
+    Category: []
+    KeyWords: ""
+    SpecialType: 0
+    PortalId: ""
+    DisplayFields:
+      - "Category"
+      - "Kind"
+      - "LocId"
+      - "PostDate"
+      - "WorkWeChatQrCode"

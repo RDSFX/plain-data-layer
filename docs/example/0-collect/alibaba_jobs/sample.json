@@ -1,0 +1,9 @@
+{
+  "sample_title": "阿里控股-税务专家-税务",
+  "expected_fields": {
+    "location_contains": "杭州市",
+    "post_date": "2026-12-24",
+    "duty_non_empty": true
+  },
+  "sample_id": "alibaba_jobs:100056060003"
+}

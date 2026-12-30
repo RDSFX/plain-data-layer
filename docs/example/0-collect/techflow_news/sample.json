@@ -1,0 +1,11 @@
+{
+  "sample_title": "某地址从 Tornado Cash 累计提取约 896 枚 ETH",
+  "expected_fields": {
+    "publish_date": "2026-12-19",
+    "channel": "加密动态",
+    "media_source": "TechFlow 深潮",
+    "tags_contains": "加密动态",
+    "summary_non_empty": true,
+    "original_url_contains": "x.com/OnchainLens/status/2134218670570381801"
+  }
+}

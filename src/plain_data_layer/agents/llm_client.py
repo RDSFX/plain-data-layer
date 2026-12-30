@@ -26,7 +26,10 @@ def chat_completion(
     """Call OpenAI-compatible /chat/completions endpoint."""
     url = base_url.rstrip("/")
     if not url.endswith("/chat/completions"):
-        url = f"{url}/chat/completions"
+        if url.endswith("/v1") or "/v1/" in url:
+            url = f"{url}/chat/completions"
+        else:
+            url = f"{url}/v1/chat/completions"
 
     payload: dict[str, Any] = {
         "model": model,

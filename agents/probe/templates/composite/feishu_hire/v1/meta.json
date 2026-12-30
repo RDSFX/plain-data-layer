@@ -1,0 +1,15 @@
+{
+  "role": "probe",
+  "kind": "composite",
+  "name": "feishu_hire",
+  "version": "v1",
+  "depends_on": [
+    "basic/csrf_session/v1",
+    "basic/http_post_json/v1"
+  ],
+  "admitted_at": "2026-12-30T09:59:56.718Z",
+  "last_test": {
+    "passed": true,
+    "at": "2026-12-30T09:59:56.718Z"
+  }
+}

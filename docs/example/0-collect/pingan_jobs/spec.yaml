@@ -1,0 +1,57 @@
+source_id: pingan_jobs
+company: "中国平安"
+display_name: "中国平安招聘（全渠道）"
+probed_at: "2026-12-17"
+
+# 探测结论：列表与详情双接口均通过 Tier 1 裸 HTTP 剥离重放（P1 静态接口采集）
+# 采用两阶段增量模式：全量拉列表（pageSize=500，约 27 页）+ 按 (positionId, updatedDate) 做本地 SQLite 详情缓存
+strategy: api_static_headless
+downgrade_verified: true
+requires_human_warmup: false
+# 社招、校招、实习分别读取首页，仅在同一渠道内并发独立页。
+independent_pages: true
+pagination_integrity: {ordering: unverified, review_budget: 6}
+
+entry_url: "https://talent.pingan.com/recruit/social.html"
+detail_url_template: "https://talent.pingan.com/recruit/position.html?positionId={positionId}"
+
+api:
+  list_endpoint: "https://talent.pingan.com/zztj-recruit-talent-webserver/rctt/candidate/position/getPositionList"
+  detail_endpoint: "https://talent.pingan.com/zztj-recruit-talent-webserver/rctt/candidate/position/getPositionDetailById"
+  headers:
+    Accept: "application/json"
+    Content-Type: "application/json"
+  pagination:
+    max_pages: 100
+    type: "one_based_page_num"
+    page_size: 500
+    request_delay_sec: 0.15
+  list_payload_template:
+    keyword: ""
+    businessUnitId: ""
+    addressCode: ""
+    postCategory: ""
+    wecruitPlatform: false
+    tenantId: "CHDUIE8QRPG16AJFM2B9NL0OS3TK574"
+    pageNum: 1
+    pageSize: 500
+    countTotal: true
+  detail_enrichment:
+    enabled: true
+    # 每次运行最多向远程补拉多少条「未缓存或 updatedDate 已更新」的详情（0 表示不设上限）
+    budget_per_run: 50
+    request_delay_sec: 0.15
+
+campus_api:
+  list_endpoint: "https://campus.pingan.com/zztj-recruit-talent-webserver/rctt/candidate/position/campus/positionSearch/queryPositionPage"
+  wecruit_id: "6c1db1bba8c33deab19a733ec785711a"
+  page_size: 100
+  max_pages: 50
+  request_delay_sec: 0.2
+  channels:
+    - position_type: "1"
+      category: "校招"
+      detail_url_template: "https://campus.pingan.com/positionDetail?idPosition={idPosition}&positionType=1"
+    - position_type: "2"
+      category: "实习"
+      detail_url_template: "https://campus.pingan.com/positionDetail?idPosition={idPosition}&positionType=2"

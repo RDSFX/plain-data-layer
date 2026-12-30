@@ -1,0 +1,4 @@
+version: 1
+source_id: panews_news
+route:
+  mode: direct

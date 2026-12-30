@@ -1,0 +1,9 @@
+{
+  "sample_title": "资深3D场景模型（MMO）",
+  "expected_fields": {
+    "kind": "全职",
+    "location_contains": "上海市",
+    "post_date": "2026-12-16",
+    "duty_non_empty": true
+  }
+}

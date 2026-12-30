@@ -1,0 +1,56 @@
+source_id: bambulab_jobs
+company: "拓竹科技"
+display_name: "拓竹科技招聘（全渠道 · 飞书招聘）"
+probed_at: "2026-12-17"
+
+# 探测结论：经本地 Chrome CDP 抓包 + 三级 HTTP 剥离验证，锁定为 P2 静态接口采集（纯 HTTP + CSRF 会话握手）
+# 无需浏览器，无需 _signature；列表接口已含完整 description、requirement 及页面未展示的 publish_time
+strategy: api_static_session_csrf
+independent_pages: false
+pagination_integrity: {ordering: unverified, review_budget: 0}
+downgrade_verified: true
+requires_human_warmup: false
+
+entry_url: "https://bambulab.jobs.feishu.cn/experienced/"
+detail_url_template: "https://bambulab.jobs.feishu.cn/experienced/position/{id}/detail"
+
+portals:
+  - website_path: "experienced"
+    default_category: "社招"
+    detail_url_template: "https://bambulab.jobs.feishu.cn/experienced/position/{id}/detail"
+  - website_path: "campus"
+    default_category: "校招"
+    detail_url_template: "https://bambulab.jobs.feishu.cn/campus/position/{id}/detail"
+
+api:
+  csrf_endpoint: "https://bambulab.jobs.feishu.cn/api/v1/csrf/token"
+  csrf_payload:
+    portal_entrance: 1
+  list_endpoint: "https://bambulab.jobs.feishu.cn/api/v1/search/job/posts"
+  headers:
+    Accept: "application/json, text/plain, */*"
+    Content-Type: "application/json"
+    Referer: "https://bambulab.jobs.feishu.cn/experienced/"
+    Origin: "https://bambulab.jobs.feishu.cn"
+    website-path: "experienced"
+    Portal-Channel: "saas-career"
+    Portal-Platform: "pc"
+    accept-language: "zh-CN"
+    User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+  pagination:
+    type: "offset_limit"
+    limit: 50
+    request_delay_sec: 0.25
+  payload_template:
+    keyword: ""
+    limit: 50
+    offset: 0
+    job_category_id_list: []
+    tag_id_list: []
+    location_code_list: []
+    subject_id_list: []
+    recruitment_id_list: []
+    portal_type: 6
+    job_function_id_list: []
+    storefront_id_list: []
+    portal_entrance: 1

@@ -1,0 +1,28 @@
+version: 1
+source_id: blockbeats_ai_news
+domain: news
+media_source: BlockBeats
+channel: AI
+strategy: ssr_html_static
+independent_pages: false
+pagination_integrity: {ordering: incremental, review_budget: 0}
+entry_url: https://www.theblockbeats.info/newsflash?type=1
+base_url: https://www.theblockbeats.info
+page_param: page
+max_pages: 10
+concurrency: 1
+request_delay_min_ms: 2500
+request_delay_max_ms: 4500
+incremental_merge: true
+stop_on_seen_page: true
+timeout: 20
+headers:
+  User-Agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+  Accept-Language: "zh-CN,zh;q=0.9,en;q=0.8"
+notes: >
+  The "查看更多" button on /newsflash?type=1 links directly to public paginated SSR HTML
+  (/newsflash?type=1&page=2, 3, ...). BlockBeats enforces strict IP rate-limiting on burst
+  requests, so this collector runs strictly sequential (concurrency=1) with 2.5s-4.5s random
+  jitter between pages, incremental early-stop once hitting already-archived pages, and an
+  immediate circuit-breaker on 403/429/timeout without aggressive retries.

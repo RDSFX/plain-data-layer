@@ -1,0 +1,18 @@
+{
+  "description": "用户提供的美团社招探测样例，同时作为后续回归体检基线",
+  "sample_id": "meituan_jobs:5005742990",
+  "sample_title": "自营蔬菜批市采购",
+  "expected_fields": {
+    "category": "社招",
+    "kind": "全职",
+    "locations_contains": ["北京市", "武汉市", "长沙市"],
+    "department": "食杂零售-快驴事业部",
+    "work_year": "2年",
+    "post_date": "2026-12-17",
+    "department_intro_non_empty": true,
+    "duty_non_empty": true,
+    "require_non_empty": true,
+    "precedence_non_empty": true,
+    "highlight_non_empty": true
+  }
+}
