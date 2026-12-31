@@ -1,12 +1,10 @@
-"""Standalone real Google Chrome (NO Chromium) CDP runtime with full L0 -> L2 headless -> L3 headed downgrade probing."""
+"""Chrome CDP runtime: browser discovery, page probing, MokaHR collection, and sub-module re-exports."""
 
 from __future__ import annotations
 
-import base64
 import contextlib
-import copy
-import http.cookiejar
 import json
+import logging
 import math
 import os
 import re
@@ -19,17 +17,94 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
-from .crypto_decrypt import decrypt_aes_cbc_pkcs7, fetch_html_init_data
-from .diagnostics import classify_http_response
-from .utils import (
-    extract_html_table_rows,
-    extract_item_id,
-    extract_ssr_json_candidates,
-    is_jsonp_text,
-    parse_json_or_jsonp,
+from .cdp_downgrade import (
+    _VOLATILE_OR_SENSITIVE_X_HEADERS,
+    _append_query_params,
+    _apply_csrf_handshake,
+    _filter_safe_replay_headers,
+    _http_request_raw,
+    _mutate_page2_request,
+    _set_dotted_key,
+    verify_http_api_downgrade,
 )
+from .cdp_js_trace import (
+    JS_REVERSE_TRACE_JS,
+    _CRYPTO_SIGNAL_PATTERNS,
+    _extract_caller_from_stack,
+    _fetch_script_snippet,
+    analyze_ciphertext_payload,
+    trace_js_decrypt_via_cdp,
+)
+from .cdp_mapping import (
+    _DETAIL_REQUIRE_KEYS,
+    _JOB_LIST_API_HINTS,
+    _METADATA_API_HINTS,
+    _SCHEMA_META_ARRAY_KEYS,
+    _STRICT_METADATA_HINTS,
+    _extract_list_candidates,
+    _find_detail_require_path,
+    _infer_scalar_type,
+    _is_encrypted_json_envelope,
+    _is_metadata_api_url,
+    _read_dotted,
+    _score_candidate_api,
+    build_detail_config_from_capture,
+    build_mokahr_templates,
+    diff_page_requests,
+    infer_generic_mapping_from_sample,
+    infer_job_mapping_from_sample,
+    infer_mapping_from_sample,
+)
+from .diagnostics import classify_http_response
+from .utils import extract_html_table_rows, extract_item_id, extract_ssr_json_candidates, is_jsonp_text, parse_json_or_jsonp
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "JS_REVERSE_TRACE_JS",
+    "MOKA_OBSERVER_JS",
+    "_CRYPTO_SIGNAL_PATTERNS",
+    "_DETAIL_REQUIRE_KEYS",
+    "_JOB_LIST_API_HINTS",
+    "_METADATA_API_HINTS",
+    "_SCHEMA_META_ARRAY_KEYS",
+    "_STRICT_METADATA_HINTS",
+    "_VOLATILE_OR_SENSITIVE_X_HEADERS",
+    "_append_query_params",
+    "_apply_csrf_handshake",
+    "_extract_caller_from_stack",
+    "_extract_list_candidates",
+    "_fetch_script_snippet",
+    "_filter_safe_replay_headers",
+    "_find_detail_require_path",
+    "_http_request_raw",
+    "_infer_scalar_type",
+    "_is_encrypted_json_envelope",
+    "_is_metadata_api_url",
+    "_mutate_page2_request",
+    "_read_dotted",
+    "_score_candidate_api",
+    "_set_dotted_key",
+    "analyze_ciphertext_payload",
+    "build_detail_config_from_capture",
+    "build_mokahr_templates",
+    "collect_mokahr_pages",
+    "diff_page_requests",
+    "find_free_port",
+    "find_google_chrome",
+    "infer_generic_mapping_from_sample",
+    "infer_job_mapping_from_sample",
+    "infer_mapping_from_sample",
+    "launch_chrome",
+    "launch_headed_chrome",
+    "probe_site_via_cdp",
+    "run_full_downgrade_probe",
+    "trace_js_decrypt_via_cdp",
+    "verify_cdp_endpoint",
+    "verify_http_api_downgrade",
+]
 
 
 def find_google_chrome(explicit_path: str | None = None) -> str | None:
@@ -174,1276 +249,6 @@ MOKA_OBSERVER_JS = """
 })();
 """
 
-
-def build_mokahr_templates(entry_url: str) -> tuple[str, str]:
-    base = entry_url.split("#", 1)[0].rstrip("/")
-    return (
-        f"{base}#/jobs?page={{page}}&pageSize={{page_size}}",
-        f"{base}#/job/{{id}}",
-    )
-
-
-_SCHEMA_META_ARRAY_KEYS = {"columns", "columnmap", "headers", "fields", "schema", "fieldlist"}
-
-
-def _read_dotted(obj: Any, path: str) -> Any:
-    if not isinstance(obj, dict) or not path:
-        return None
-    if path in obj:
-        return obj[path]
-    cur: Any = obj
-    for part in path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        else:
-            return None
-    return cur
-
-
-def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | None, str | None, str | None]:
-    """Find best record list, declared total, and dotted paths inside a JSON payload."""
-    if isinstance(payload, list):
-        dict_items = [x for x in payload if isinstance(x, dict)]
-        return (dict_items, len(dict_items), "items", "total") if dict_items else ([], None, None, None)
-    if not isinstance(payload, dict):
-        return [], None, None, None
-    best_items: list[dict[str, Any]] = []
-    best_items_path: str | None = None
-    total_candidates: list[tuple[int, str, int]] = []
-    total_keys = (
-        "total", "Total", "totalCount", "TotalCount", "count", "Count",
-        "jobTotal", "recordsTotal", "totalNum", "totalSize", "totalElements",
-        "tc", "total_count", "total_num", "totalRecord", "totalRows", "recordsFiltered",
-    )
-
-    def walk(obj: Any, prefix: str = "", depth: int = 0) -> None:
-        nonlocal best_items, best_items_path
-        if depth > 6:
-            return
-        if isinstance(obj, dict):
-            for tk in total_keys:
-                v = obj.get(tk)
-                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-                    tpath = f"{prefix}.{tk}" if prefix else tk
-                    total_candidates.append((v, tpath, depth))
-            for k, v in obj.items():
-                if k.lower() in _SCHEMA_META_ARRAY_KEYS:
-                    continue
-                nxt = f"{prefix}.{k}" if prefix else k
-                walk(v, nxt, depth + 1)
-        elif isinstance(obj, list) and len(obj) >= 2 and all(isinstance(x, dict) for x in obj[:3]):
-            if len(obj) > len(best_items):
-                best_items = obj
-                best_items_path = prefix
-
-    walk(payload)
-
-    declared_total: int | None = None
-    total_path: str | None = None
-    if total_candidates:
-        items_parent = best_items_path.rsplit(".", 1)[0] if (best_items_path and "." in best_items_path) else ""
-        item_len = len(best_items)
-
-        def _rank_total(cand: tuple[int, str, int]) -> tuple[int, int, int, int]:
-            val, tpath, depth = cand
-            t_parent = tpath.rsplit(".", 1)[0] if "." in tpath else ""
-            # Strongly prefer positive totals >= current page item count over bogus 0s (e.g. Beisen Total=0, Count=74)
-            ge_items = 1 if (val > 0 and val >= item_len) else 0
-            positive = 1 if val > 0 else 0
-            same_parent = 1 if (t_parent == items_parent) else 0
-            return (ge_items, positive, same_parent, -depth)
-
-        best_cand = max(total_candidates, key=_rank_total)
-        declared_total, total_path = best_cand[0], best_cand[1]
-
-    return best_items, declared_total, best_items_path, total_path
-
-
-def _is_encrypted_json_envelope(payload: Any) -> tuple[bool, str]:
-    """Detect encrypted/opaque payloads like {'data': '<long base64/ciphertext>'}."""
-    if not isinstance(payload, dict):
-        return False, ""
-    for k in ("data", "Data", "result", "payload", "body", "cipher", "encrypted"):
-        v = payload.get(k)
-        if isinstance(v, str) and len(v) >= 120 and " " not in v[:80]:
-            return True, k
-    return False, ""
-
-
-_STRICT_METADATA_HINTS = (
-    "/enum", "enumtype", "gettiny", "workplace", "footer", "branding",
-    "jobtypelist", "jobcategorylist", "countrycitylist", "getcompanylist",
-    "region/hot", "category/unified", "/dict", "callingcode", "privacy",
-    "i18n", "announcement", "banner", "/config",
-)
-_METADATA_API_HINTS = (
-    "category", "city", "cities", "enum", "department", "privacy", "country",
-    "callingcode", "filter", "areas", "module", "banner", "config", "dict",
-    "group-by", "recent", "hot", "recommend", "notice", "announcement", "login",
-    "csrf", "token", "captcha", "track", "log", "metric", "lang", "i18n",
-    "workplace", "footer", "branding", "companylist",
-)
-_JOB_LIST_API_HINTS = (
-    "jobs/v2", "jobpage", "getjobadpagelist", "position/list", "position/search",
-    "getpositionlist", "positionlist", "positions", "job/list", "getjoblist",
-    "searchjobpage", "post/query", "joblist", "search/job", "job/search",
-    "recruit/job", "/api/apply/v2/jobs", "recruitquery", "querypage",
-)
-
-
-def _is_metadata_api_url(url: str) -> bool:
-    low = (url or "").lower()
-    path_only = low.split("?", 1)[0]
-    if path_only.endswith(".json"):
-        return True
-    if any(h in low for h in _STRICT_METADATA_HINTS):
-        return True
-    if any(h in path_only for h in _JOB_LIST_API_HINTS):
-        return False
-    return any(h in path_only for h in _METADATA_API_HINTS)
-
-
-def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int, int]:
-    low = str(api.get("url") or "").lower()
-    path_only = low.split("?", 1)[0]
-    is_meta = 1 if _is_metadata_api_url(low) else 0
-    is_job = 0 if is_meta else (1 if any(h in path_only for h in _JOB_LIST_API_HINTS) else 0)
-    item_cnt = int(api.get("item_count") or 0)
-    dec_total = api.get("declared_total")
-    # Genuine paginated job boards almost always report declared_total > page item_count!
-    is_paginated_total = 1 if (isinstance(dec_total, int) and dec_total > max(item_cnt, 5)) else 0
-    sample = api.get("sample_item") if isinstance(api.get("sample_item"), dict) else {}
-    skeys = {k.lower().replace("_", "") for k in sample.keys()}
-    has_job_schema = 1 if (
-        any(t in skeys for t in ("title", "jobtitle", "positionname", "recruitpostname", "jobadname", "name"))
-        and any(
-            d in skeys
-            for d in (
-                "requirement", "jobdescription", "description", "responsibility", "duty",
-                "locations", "cityinfos", "cityzhnames", "worklocation", "addressname", "jobunionid", "atspositionid",
-            )
-        )
-    ) else 0
-    has_items = 1 if item_cnt >= 2 else 0
-    primary = (is_paginated_total * 5) + (is_job * 4) + (has_job_schema * 2) - (is_meta * 8) + has_items
-    size_score = min(item_cnt, 50) * 100 + int(api.get("body_length") or 0) // 500
-    return (primary, 0 if api.get("is_encrypted") else 1, int(dec_total or 0), size_score)
-
-
-def infer_job_mapping_from_sample(
-    sample: dict[str, Any] | None,
-) -> dict[str, dict[str, Any]]:
-    """Infer clean field mapping directly from a probed real item sample across common ATS & nested row schemas."""
-    if not isinstance(sample, dict):
-        return {
-            "job_id": {"source": "list", "path": "id"},
-            "title": {"source": "list", "path": "title"},
-            "cities": {"source": "list", "path": "locations"},
-            "require": {"source": "list", "path": "jobDescription", "strip_html": True},
-        }
-
-    # Support 1-level row wrapper dicts (e.g. Java DataTable `itemMap`, Strapi `attributes`, GraphQL `job`/`position`)
-    path_prefix = ""
-    target_obj = sample
-    top_norm = {k.lower().replace("_", "") for k in sample.keys()}
-    has_top_job_keys = any(
-        k in top_norm
-        for k in ("title", "jobtitle", "positionname", "positionshowname", "recruitpostname", "jobadname", "name", "releasename")
-    )
-    if not has_top_job_keys:
-        for wrap_k in ("itemMap", "attributes", "job", "position", "record", "fields", "data"):
-            wv = sample.get(wrap_k)
-            if isinstance(wv, dict) and len(wv) >= 3:
-                target_obj = wv
-                path_prefix = f"{wrap_k}."
-                break
-
-    keys = list(target_obj.keys())
-    key_set = set(keys)
-    norm_map = {k.lower().replace("_", ""): k for k in keys}
-
-    def _non_empty(k: str) -> bool:
-        v = target_obj.get(k)
-        if v is None:
-            return False
-        if isinstance(v, str):
-            return bool(v.strip())
-        if isinstance(v, (list, dict)):
-            return len(v) > 0
-        return True
-
-    def pick(cands: list[str], default: str, *, substr_hints: tuple[str, ...] = (), exclude: tuple[str, ...] = ()) -> str:
-        # First pass: prefer candidates that exist AND have a non-empty value in the real sample!
-        for require_non_empty in (True, False):
-            for c in cands:
-                if c in key_set and (not require_non_empty or _non_empty(c)):
-                    return c
-            for c in cands:
-                cn = c.lower().replace("_", "")
-                if cn in norm_map and (not require_non_empty or _non_empty(norm_map[cn])):
-                    return norm_map[cn]
-            if substr_hints:
-                for k in keys:
-                    kl = k.lower()
-                    if any(h in kl for h in substr_hints) and not any(ex in kl for ex in exclude):
-                        if not require_non_empty or _non_empty(k):
-                            return k
-        return default
-
-    def _with_hints(_field_name: str, base: list[str]) -> list[str]:
-        return base
-
-    id_key = pick(
-        _with_hints("job_id", ["id", "ID", "jobId", "PostId", "JobAdId", "jobUnionId", "atsPositionId", "positionId", "code", "Id"]),
-        "id",
-    )
-    title_key = pick(
-        _with_hints("title", [
-            "title", "RecruitPostName", "JobAdName", "jobTitle", "positionShowName",
-            "positionName", "RELEASENAME", "POSTNAME", "posting_name", "name", "postName",
-        ]),
-        "title",
-    )
-    loc_key = pick(
-        _with_hints("cities", [
-            "locations", "cityInfos", "cityZhNames", "workPlaceNameList", "workPlaceList",
-            "city_list", "cityList", "workLocations", "workLocation", "WORKADDR", "workAddr",
-            "addressName", "LocNames", "LocationName", "cityName", "workCity", "city", "cities", "location",
-        ]),
-        "locations",
-        substr_hints=("city", "loc", "place", "addr"),
-        exclude=("id", "code", "count", "num", "type", "flexibility", "option"),
-    )
-    req_key = pick(
-        _with_hints("require", [
-            "job_description", "jobDescription", "positionDescription", "requirement", "Requirement",
-            "jobRequire", "jobRequirement", "Responsibility", "Require", "Duty", "jobDuty",
-            "workContent", "qualification", "description", "jobDesc", "summary", "CONTENT", "content",
-        ]),
-        "jobDescription",
-    )
-    req_rule: dict[str, Any] = {"source": "list", "path": f"{path_prefix}{req_key}"}
-    raw_req = target_obj.get(req_key)
-    if isinstance(raw_req, str) and ("<" in raw_req and ">" in raw_req):
-        req_rule["strip_html"] = True
-    elif req_key in ("jobDescription", "job_description", "jobRequire", "jobDesc", "Require", "Duty"):
-        req_rule["strip_html"] = True
-
-    return {
-        "job_id": {"source": "list", "path": f"{path_prefix}{id_key}"},
-        "title": {"source": "list", "path": f"{path_prefix}{title_key}"},
-        "cities": {"source": "list", "path": f"{path_prefix}{loc_key}"},
-        "require": req_rule,
-    }
-
-
-def _infer_scalar_type(val: Any) -> str:
-    if isinstance(val, bool):
-        return "bool"
-    if isinstance(val, int):
-        return "int"
-    if isinstance(val, float):
-        return "float"
-    return "string"
-
-
-def infer_generic_mapping_from_sample(
-    sample: dict[str, Any] | None,
-    items: list[dict[str, Any]] | None = None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, str], str]:
-    """Infer generic field mapping, target_fields types, and unique single/composite id_spec."""
-    if not isinstance(sample, dict) or not sample:
-        return (
-            {
-                "item_id": {"source": "list", "path": "id"},
-                "title": {"source": "list", "path": "title"},
-            },
-            {"item_id": "string", "title": "string"},
-            "id",
-        )
-
-    pool = [x for x in (items or [sample]) if isinstance(x, dict)]
-    if not pool:
-        pool = [sample]
-
-    scalar_keys = [
-        k for k, v in sample.items()
-        if not isinstance(v, (dict, list)) and v is not None
-    ]
-
-    def _is_unique_spec(spec: str) -> tuple[bool, int, int]:
-        ids = [extract_item_id(it, spec) for it in pool]
-        non_empty = [x for x in ids if x is not None]
-        return (len(non_empty) == len(pool) and len(set(non_empty)) == len(pool)), len(set(non_empty)), len(non_empty)
-
-    id_cands = (
-        "id", "ID", "Id", "record_id", "item_id", "code", "Code", "c",
-        "symbol", "stockCode", "secid", "uid", "key", "uuid", "no", "sn",
-    )
-    tie_breakers = ("tm", "time", "timestamp", "dt", "date", "t", "type", "seq", "idx")
-
-    chosen_spec = ""
-    best_score: tuple[int, int, int] = (-1, -1, -1)
-
-    present_id_cands = [k for k in id_cands if k in scalar_keys]
-    # 1. Try single common ID key
-    for k in present_id_cands:
-        uniq, ucnt, ncnt = _is_unique_spec(k)
-        if uniq:
-            chosen_spec = k
-            break
-        if (ucnt, ncnt, 0) > best_score:
-            best_score = (ucnt, ncnt, 0)
-            chosen_spec = k
-
-    # 2. If single key had duplicates, combine with tie-breaker / remaining scalar keys
-    if chosen_spec and not _is_unique_spec(chosen_spec)[0]:
-        ordered_extra = [k for k in tie_breakers if k in scalar_keys and k != chosen_spec]
-        ordered_extra.extend([k for k in scalar_keys if k != chosen_spec and k not in ordered_extra])
-        parts = [chosen_spec]
-        for ek in ordered_extra:
-            cand = "+".join(parts + [ek])
-            uniq, ucnt, ncnt = _is_unique_spec(cand)
-            if ucnt > best_score[0] or (uniq and not _is_unique_spec("+".join(parts))[0]):
-                parts.append(ek)
-                best_score = (ucnt, ncnt, -len(parts))
-                chosen_spec = cand
-            if uniq or len(parts) >= 3:
-                break
-
-    # 3. No common ID key present: pick first 1..3 non-empty scalar keys
-    if not chosen_spec:
-        parts = []
-        for sk in scalar_keys[:4]:
-            cand = "+".join(parts + [sk]) if parts else sk
-            uniq, ucnt, ncnt = _is_unique_spec(cand)
-            parts.append(sk)
-            chosen_spec = cand
-            if uniq or len(parts) >= 3:
-                break
-        if not chosen_spec:
-            chosen_spec = next(iter(sample.keys()), "id")
-
-    mapping: dict[str, dict[str, Any]] = {"item_id": {"source": "list", "path": chosen_spec}}
-    target_fields: dict[str, str] = {"item_id": "string"}
-
-    # Detect nested wrapper dicts (e.g. Jin10 `data.title` / `data.content`, Strapi `attributes.*`)
-    wrap_keys = ("data", "attributes", "item", "article", "content")
-    title_cands = ("title", "vip_title", "headline", "name", "n", "subject", "stockName", "secName", "label")
-    body_cands = ("content", "text", "summary", "description", "body")
-
-    def _val_non_empty(v: Any) -> bool:
-        if v is None:
-            return False
-        if isinstance(v, str):
-            return bool(v.strip())
-        if isinstance(v, (list, dict)):
-            return len(v) > 0
-        return True
-
-    title_path: str | None = None
-    body_path: str | None = None
-
-    top_title = next((k for k in title_cands if k in sample and not isinstance(sample[k], (dict, list))), None)
-    top_body = next((k for k in body_cands if k in sample and not isinstance(sample[k], (dict, list))), None)
-    if top_title:
-        title_path = top_title
-    if top_body:
-        body_path = top_body
-
-    nested_wrappers: list[tuple[str, dict[str, Any]]] = [
-        (wk, sample[wk]) for wk in wrap_keys if isinstance(sample.get(wk), dict) and sample[wk]
-    ]
-    if not title_path:
-        for wk, wv in nested_wrappers:
-            nt = next((k for k in title_cands if k in wv and not isinstance(wv[k], (dict, list))), None)
-            if nt:
-                title_path = f"{wk}.{nt}"
-                break
-    if not body_path:
-        for wk, wv in nested_wrappers:
-            nb = next((k for k in body_cands if k in wv and not isinstance(wv[k], (dict, list))), None)
-            if nb:
-                body_path = f"{wk}.{nb}"
-                break
-
-    if title_path:
-        t_rule: dict[str, Any] = {"source": "list", "path": title_path}
-        any_title_empty = any(not _val_non_empty(_read_dotted(it, title_path)) for it in pool)
-        if body_path and (any_title_empty or not _val_non_empty(_read_dotted(sample, title_path))):
-            t_rule["derive_title_from"] = body_path
-        mapping["title"] = t_rule
-        target_fields["title"] = "string"
-    elif body_path:
-        mapping["title"] = {"source": "list", "path": body_path, "derive_title_from": body_path}
-        target_fields["title"] = "string"
-
-    raw_added = 0
-    for k, v in sample.items():
-        if raw_added >= 16:
-            break
-        if k in ("item_id", "title") or isinstance(v, (dict, list)):
-            continue
-        mapping[k] = {"source": "list", "path": k}
-        target_fields[k] = _infer_scalar_type(v)
-        raw_added += 1
-
-    # Also expand 1-level nested wrapper scalar fields (e.g. data.content -> content, data.source -> source)
-    for wk, wv in nested_wrappers:
-        for nk, nv in wv.items():
-            if raw_added >= 16:
-                break
-            if isinstance(nv, (dict, list)) or nk in mapping or nk in ("item_id", "title"):
-                continue
-            if not _val_non_empty(nv) and not any(_val_non_empty(_read_dotted(it, f"{wk}.{nk}")) for it in pool):
-                continue
-            f_rule: dict[str, Any] = {"source": "list", "path": f"{wk}.{nk}"}
-            if nk in ("content", "description", "summary", "text", "body"):
-                f_rule["strip_html"] = True
-            mapping[nk] = f_rule
-            target_fields[nk] = _infer_scalar_type(nv)
-            raw_added += 1
-
-    return mapping, target_fields, chosen_spec
-
-
-def infer_mapping_from_sample(
-    sample: dict[str, Any] | None,
-    items: list[dict[str, Any]] | None = None,
-    *,
-    domain: str = "general",
-) -> dict[str, Any]:
-    """Direct single-sample structural field inference (no cross-source persistence or sniffing)."""
-    if not isinstance(sample, dict) or not sample:
-        return {
-            "mapping_hint": {},
-            "inferred_fields": None,
-            "id_field": "id",
-        }
-    if domain == "recruitment":
-        mapping = infer_job_mapping_from_sample(sample)
-        return {
-            "mapping_hint": mapping,
-            "inferred_fields": None,
-            "id_field": mapping["job_id"]["path"],
-        }
-    mapping, target_fields, id_field = infer_generic_mapping_from_sample(sample, items)
-    return {
-        "mapping_hint": mapping,
-        "inferred_fields": target_fields,
-        "id_field": id_field,
-    }
-
-
-def _http_request_raw(
-    url: str,
-    *,
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    body_bytes: bytes | None = None,
-    timeout_sec: float = 20.0,
-    proxy_url: str | None = None,
-    cookie_jar: http.cookiejar.CookieJar | None = None,
-) -> tuple[int, str, str]:
-    hdrs = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
-        **(headers or {}),
-    }
-    handlers: list[Any] = []
-    if cookie_jar is not None:
-        handlers.append(urllib.request.HTTPCookieProcessor(cookie_jar))
-    if proxy_url and "127.0.0.1" not in url and "localhost" not in url:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-    opener = urllib.request.build_opener(*handlers)
-    last_res: tuple[int, str, str] = (0, "", "NETWORK_ERROR: unknown")
-    for attempt in range(2):
-        req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method.upper())
-        try:
-            with opener.open(req, timeout=timeout_sec) as resp:
-                status = getattr(resp, "status", 200)
-                ctype = resp.headers.get("Content-Type", "")
-                text = resp.read().decode("utf-8", errors="replace")
-                # Retry once on transient cross-border mid-stream truncation of JSON responses
-                if attempt == 0 and status == 200 and "json" in ctype.lower():
-                    try:
-                        json.loads(text)
-                    except Exception:
-                        time.sleep(0.4)
-                        last_res = (status, ctype, text)
-                        continue
-                return status, ctype, text
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-            ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
-            return exc.code, ctype, body
-        except Exception as exc:
-            last_res = (0, "", f"NETWORK_ERROR: {exc}")
-            if attempt == 0:
-                time.sleep(0.4)
-                continue
-            return last_res
-    return last_res
-
-
-_DETAIL_REQUIRE_KEYS = (
-    "jobRequire", "jobRequirement", "requirement", "Requirement", "Require",
-    "qualification", "qualifications", "job_description", "jobDescription",
-    "positionDescription", "jobDesc", "description", "Description",
-    "responsibility", "Responsibility", "Duty", "jobDuty", "workContent", "content",
-)
-
-_VOLATILE_OR_SENSITIVE_X_HEADERS = (
-    "x-request-id", "x-trace-id", "x-correlation-id", "x-forwarded-", "x-real-ip",
-    "x-b3-", "x-amzn-", "x-client-data", "x-csrf-token", "x-csrf", "x-xsrf-token",
-)
-
-
-def _filter_safe_replay_headers(raw_hdrs: dict[str, Any] | None, *, include_csrf: bool = False) -> dict[str, str]:
-    """Preserve standard & non-sensitive custom x-* app headers (e.g. X-AppKey, X-UserType, website-path)."""
-    out: dict[str, str] = {}
-    for k, v in (raw_hdrs or {}).items():
-        if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
-            continue
-        kl = k.lower()
-        if kl in (
-            "content-type", "accept", "referer", "origin", "use-http-status",
-            "website-path", "portal-channel", "x-requested-with",
-        ):
-            out[k] = v
-        elif include_csrf and kl in ("x-csrf-token", "x-csrf", "x-xsrf-token"):
-            out[k] = v
-        elif kl.startswith("x-") and not any(kl == b or kl.startswith(b) for b in _VOLATILE_OR_SENSITIVE_X_HEADERS):
-            if len(v) <= 256:
-                out[k] = v
-    return out
-
-
-def _set_dotted_key(obj: dict[str, Any], dotted_key: str, value: Any) -> None:
-    parts = dotted_key.split(".")
-    cur: Any = obj
-    for p in parts[:-1]:
-        if not isinstance(cur.get(p), dict):
-            cur[p] = {}
-        cur = cur[p]
-    cur[parts[-1]] = value
-
-
-def _find_detail_require_path(payload: Any) -> tuple[str | None, str]:
-    """Locate the best dotted path to a non-empty requirement/description string inside a detail JSON response."""
-    best_path: str | None = None
-    best_val = ""
-    best_score = -1
-
-    def walk(obj: Any, prefix: str = "", depth: int = 0) -> None:
-        nonlocal best_path, best_val, best_score
-        if depth > 4:
-            return
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                nxt = f"{prefix}.{k}" if prefix else k
-                if isinstance(v, str) and len(v.strip()) >= 12:
-                    kl = k.lower()
-                    score = -1
-                    for idx, cand in enumerate(_DETAIL_REQUIRE_KEYS):
-                        if kl == cand.lower():
-                            score = 100 - idx
-                            break
-                    if score < 0 and any(tok in kl for tok in ("require", "qualif", "desc", "duty", "responsib")):
-                        score = 40
-                    if score > best_score:
-                        best_score = score
-                        best_path = nxt
-                        best_val = v.strip()
-                elif isinstance(v, dict):
-                    walk(v, nxt, depth + 1)
-
-    walk(payload)
-    return best_path, best_val
-
-
-def diff_page_requests(req1: dict[str, Any], req2: dict[str, Any]) -> dict[str, Any] | None:
-    """Discover pagination parameter & step by diffing a real Page-1 XHR against a Page-2 click XHR."""
-    m1 = str(req1.get("method") or "GET").upper()
-    m2 = str(req2.get("method") or "GET").upper()
-    if m1 != m2:
-        return None
-    u1, u2 = urlsplit(str(req1.get("url") or "")), urlsplit(str(req2.get("url") or ""))
-    if u1.path != u2.path:
-        return None
-
-    if m1 == "GET":
-        q1 = dict(parse_qsl(u1.query, keep_blank_values=True))
-        q2 = dict(parse_qsl(u2.query, keep_blank_values=True))
-        for k in set(q1) | set(q2):
-            v1, v2 = q1.get(k, ""), q2.get(k, "")
-            if v1 != v2 and v2.isdigit():
-                i2 = int(v2)
-                if v1.isdigit():
-                    i1 = int(v1)
-                    if i2 > i1:
-                        if i2 - i1 == 1:
-                            return {"kind": "query_page", "param": k, "page_base": i1}
-                        return {"kind": "query_offset", "param": k, "step": i2 - i1}
-                elif v1 == "" and i2 == 2:
-                    return {"kind": "query_page", "param": k, "page_base": 1}
-        return None
-
-    if m1 == "POST":
-        try:
-            b1 = json.loads(req1.get("post_data") or "{}")
-            b2 = json.loads(req2.get("post_data") or "{}")
-        except Exception:
-            return None
-        if isinstance(b1, dict) and isinstance(b2, dict):
-            def _scan_dict(d1: dict[str, Any], d2: dict[str, Any], prefix: str = "") -> dict[str, Any] | None:
-                for k in set(d1) | set(d2):
-                    v1, v2 = d1.get(k), d2.get(k)
-                    full_k = f"{prefix}.{k}" if prefix else k
-                    if isinstance(v2, int) and not isinstance(v2, bool):
-                        if isinstance(v1, int) and not isinstance(v1, bool) and v2 > v1:
-                            if v2 - v1 == 1:
-                                return {"kind": "body_page", "param": full_k, "page_base": v1, "base_body": b1}
-                            return {"kind": "body_offset", "param": full_k, "step": v2 - v1, "base_body": b1}
-                        if v1 is None and v2 == 2:
-                            return {"kind": "body_page", "param": full_k, "page_base": 1, "base_body": b1}
-                    elif isinstance(v1, dict) and isinstance(v2, dict) and not prefix:
-                        nested = _scan_dict(v1, v2, prefix=k)
-                        if nested:
-                            return nested
-                return None
-
-            return _scan_dict(b1, b2)
-    return None
-
-
-def build_detail_config_from_capture(detail_xhr: dict[str, Any], sample_id: str) -> dict[str, Any] | None:
-    """Build declarative detail endpoint config from a captured first-detail click XHR and sample business ID."""
-    if not detail_xhr or not sample_id:
-        return None
-    url = str(detail_xhr.get("url") or "")
-    method = str(detail_xhr.get("method") or "GET").upper()
-    req_path = detail_xhr.get("require_path") or ""
-    if not url:
-        return None
-    u = urlsplit(url)
-    sid = str(sample_id)
-
-    if method == "GET":
-        if sid in u.path:
-            ep = u.path.replace(sid, "{id}") + (f"?{u.query}" if u.query else "")
-            return {
-                "detail_http_method": "GET",
-                "detail_endpoint": ep,
-                "require_path": req_path,
-            }
-        pairs = parse_qsl(u.query, keep_blank_values=True)
-        for idx, (k, v) in enumerate(pairs):
-            if v == sid:
-                # Build template endpoint preserving other query params
-                other = [(ok, ov) for ok, ov in pairs if ok != k]
-                qs_prefix = f"{urlencode(other)}&" if other else ""
-                ep = f"{u.path}?{qs_prefix}{k}={{id}}"
-                return {
-                    "detail_http_method": "GET",
-                    "detail_endpoint": ep,
-                    "require_path": req_path,
-                }
-        # Generic fallback: if sample_id is numeric/UUID and detail URL path ends with a sibling ID segment (e.g. Eightfold /jobs/<pid>?domain=...)
-        segs = u.path.split("/")
-        if sid.isdigit() and len(sid) >= 5:
-            for si in range(len(segs) - 1, -1, -1):
-                if segs[si].isdigit() and abs(len(segs[si]) - len(sid)) <= 3 and len(segs[si]) >= 5:
-                    new_segs = list(segs)
-                    new_segs[si] = "{id}"
-                    ep = "/".join(new_segs) + (f"?{u.query}" if u.query else "")
-                    return {
-                        "detail_http_method": "GET",
-                        "detail_endpoint": ep,
-                        "require_path": req_path,
-                    }
-    elif method == "POST":
-        try:
-            body_obj = json.loads(detail_xhr.get("post_data") or "{}")
-        except Exception:
-            body_obj = {}
-        if isinstance(body_obj, dict):
-            tpl = copy.deepcopy(body_obj)
-            matched = False
-            for k, v in tpl.items():
-                if str(v) == sid:
-                    tpl[k] = "{id}"
-                    matched = True
-            if matched:
-                ep = u.path + (f"?{u.query}" if u.query else "")
-                return {
-                    "detail_http_method": "POST",
-                    "detail_endpoint": ep,
-                    "detail_body_template": tpl,
-                    "require_path": req_path,
-                }
-    return None
-
-
-def _mutate_page2_request(
-    url: str,
-    method: str,
-    post_data: str | None,
-) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """Try building a page-2 request by incrementing known page/offset keys in query or JSON body."""
-    m = method.upper()
-    _PAGE_KEYS = (
-        "page", "pageindex", "pageno", "pagenum", "currentpage", "page_index",
-        "page_no", "page_num", "current", "currpage", "curpage", "pagenumber",
-    )
-    if m == "GET":
-        u = urlsplit(url)
-        pairs = parse_qsl(u.query, keep_blank_values=True)
-        for idx, (k, v) in enumerate(pairs):
-            kl = k.lower()
-            if kl in _PAGE_KEYS and v.isdigit():
-                new_pairs = list(pairs)
-                new_pairs[idx] = (k, str(int(v) + 1))
-                return urlunsplit((u.scheme, u.netloc, u.path, urlencode(new_pairs), "")), None, {"kind": "query_page", "param": k, "page_base": int(v)}
-            if kl in ("offset", "start") and v.isdigit():
-                step = 20
-                for ok, ov in pairs:
-                    if ok.lower() in ("limit", "pagesize", "size", "count") and ov.isdigit():
-                        step = int(ov)
-                        break
-                new_pairs = list(pairs)
-                new_pairs[idx] = (k, str(int(v) + step))
-                return urlunsplit((u.scheme, u.netloc, u.path, urlencode(new_pairs), "")), None, {"kind": "query_offset", "param": k, "step": step}
-        return None, None, None
-
-    if m == "POST" and post_data:
-        stripped_pd = post_data.strip()
-        # Form-urlencoded POST body support (e.g. page=1&size=20)
-        if not stripped_pd.startswith("{") and "=" in stripped_pd:
-            pairs = parse_qsl(stripped_pd, keep_blank_values=True)
-            if pairs:
-                for idx, (k, v) in enumerate(pairs):
-                    kl = k.lower()
-                    if kl in _PAGE_KEYS and v.isdigit():
-                        new_pairs = list(pairs)
-                        new_pairs[idx] = (k, str(int(v) + 1))
-                        return url, urlencode(new_pairs), {
-                            "kind": "form_page",
-                            "param": k,
-                            "page_base": int(v),
-                            "base_body": dict(pairs),
-                            "body_format": "form",
-                        }
-                    if kl in ("offset", "start") and v.isdigit():
-                        step = 20
-                        for ok, ov in pairs:
-                            if ok.lower() in ("limit", "pagesize", "size", "count") and ov.isdigit():
-                                step = int(ov)
-                                break
-                        new_pairs = list(pairs)
-                        new_pairs[idx] = (k, str(int(v) + step))
-                        return url, urlencode(new_pairs), {
-                            "kind": "form_offset",
-                            "param": k,
-                            "step": step,
-                            "base_body": dict(pairs),
-                            "body_format": "form",
-                        }
-            return None, None, None
-        try:
-            obj = json.loads(post_data)
-        except Exception:
-            return None, None, None
-        if not isinstance(obj, dict):
-            return None, None, None
-        def _find_body_pag(d: dict[str, Any], prefix: str = "") -> tuple[str | None, str | None, dict[str, Any] | None]:
-            for k in list(d.keys()):
-                kl = k.lower()
-                v = d[k]
-                full_k = f"{prefix}.{k}" if prefix else k
-                if kl in _PAGE_KEYS and isinstance(v, int) and not isinstance(v, bool):
-                    obj2 = copy.deepcopy(obj)
-                    _set_dotted_key(obj2, full_k, v + 1)
-                    return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_page", "param": full_k, "page_base": v, "base_body": obj}
-                if kl in ("offset", "start") and isinstance(v, int) and not isinstance(v, bool):
-                    step = 20
-                    for ok in ("limit", "pageSize", "page_size", "size", "count", "PageSize"):
-                        if isinstance(d.get(ok), int) and d[ok] > 0:
-                            step = d[ok]
-                            break
-                    obj2 = copy.deepcopy(obj)
-                    _set_dotted_key(obj2, full_k, v + step)
-                    return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_offset", "param": full_k, "step": step, "base_body": obj}
-            if prefix.count(".") < 2:
-                for k, v in d.items():
-                    if isinstance(v, dict) and k.lower() in (
-                        "page", "pagination", "pageinfo", "pager", "pageparam", "paging",
-                        "variables", "params", "filter", "query", "search", "payload", "data",
-                    ):
-                        res = _find_body_pag(v, prefix=f"{prefix}.{k}" if prefix else k)
-                        if res[0]:
-                            return res
-            return None, None, None
-
-        return _find_body_pag(obj)
-    return None, None, None
-
-
-def _apply_csrf_handshake(
-    csrf_cfg: dict[str, Any],
-    *,
-    base_url: str,
-    cookie_jar: http.cookiejar.CookieJar,
-    proxy_url: str | None = None,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Run L1 CSRF handshake and return (extra_headers, extra_query_params)."""
-    ep = str(csrf_cfg.get("endpoint") or "")
-    url = ep if ep.startswith("http") else f"{base_url.rstrip('/')}{ep}"
-    method = str(csrf_cfg.get("method") or "GET").upper()
-    hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/html", **(csrf_cfg.get("headers") or {})}
-    body_b = json.dumps(csrf_cfg.get("body") or {}).encode("utf-8") if method == "POST" else None
-    st, _, text = _http_request_raw(url, method=method, headers=hdrs, body_bytes=body_b, proxy_url=proxy_url, cookie_jar=cookie_jar)
-    tok = None
-    if st == 200 and csrf_cfg.get("token_path"):
-        try:
-            j = json.loads(text)
-            cur: Any = j
-            for part in str(csrf_cfg["token_path"]).split("."):
-                cur = cur.get(part) if isinstance(cur, dict) else None
-            if cur:
-                tok = str(cur)
-        except Exception:
-            pass
-    if not tok and csrf_cfg.get("cookie_name"):
-        for ck in cookie_jar:
-            if ck.name.lower() == str(csrf_cfg["cookie_name"]).lower():
-                tok = ck.value
-                break
-    out_h: dict[str, str] = {}
-    out_q: dict[str, str] = {}
-    if tok:
-        if csrf_cfg.get("header_name"):
-            out_h[str(csrf_cfg["header_name"])] = tok
-        if csrf_cfg.get("query_param"):
-            out_q[str(csrf_cfg["query_param"])] = tok
-    return out_h, out_q
-
-
-def _append_query_params(url: str, extra: dict[str, str]) -> str:
-    if not extra:
-        return url
-    u = urlsplit(url)
-    pairs = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k not in extra]
-    pairs.extend(extra.items())
-    return urlunsplit((u.scheme, u.netloc, u.path, urlencode(pairs), ""))
-
-
-def verify_http_api_downgrade(
-    api_info: dict[str, Any],
-    *,
-    entry_url: str = "",
-    interactive_pag_meta: dict[str, Any] | None = None,
-    detail_capture: dict[str, Any] | None = None,
-    detail_candidates: list[dict[str, Any]] | None = None,
-    csrf_hints: dict[str, Any] | None = None,
-    proxy_url: str | None = None,
-    domain: str = "recruitment",
-    exclude_endpoints: list[str] | None = None,
-) -> dict[str, Any]:
-    """Test whether a captured XHR/Fetch API (GET or POST JSON) can be replayed directly in isolated L0 or L1 CSRF HTTP."""
-    url = str(api_info.get("url") or "")
-    method = str(api_info.get("method") or "GET").upper()
-    post_data = api_info.get("post_data")
-    safe_headers = _filter_safe_replay_headers(api_info.get("req_headers"), include_csrf=False)
-    if method == "POST" and "content-type" not in {k.lower() for k in safe_headers}:
-        safe_headers["Content-Type"] = "application/json"
-
-    body_bytes = post_data.encode("utf-8") if (method == "POST" and isinstance(post_data, str)) else None
-    cookie_jar: http.cookiejar.CookieJar | None = None
-    active_csrf_cfg: dict[str, Any] | None = None
-    extra_q: dict[str, str] = {}
-    used_level = "L0"
-
-    st1, ctype1, text1 = _http_request_raw(url, method=method, headers=safe_headers, body_bytes=body_bytes, proxy_url=proxy_url)
-
-    # Check if L0 failed/returned empty and L1 CSRF or CookieJar session handshake is available!
-    need_csrf = st1 != 200
-    if not need_csrf:
-        try:
-            j_tmp = parse_json_or_jsonp(text1)
-            it_tmp, _, _, _ = _extract_list_candidates(j_tmp)
-            is_enc_tmp, _ = _is_encrypted_json_envelope(j_tmp)
-            if not it_tmp and not is_enc_tmp:
-                need_csrf = True
-        except Exception:
-            need_csrf = True
-
-    if need_csrf and (csrf_hints or entry_url):
-        parsed_api = urlsplit(url)
-        base_u = f"{parsed_api.scheme}://{parsed_api.netloc}"
-        cand_csrfs: list[dict[str, Any]] = []
-        # 1) Explicit captured CSRF endpoint (e.g. Bilibili /api/auth/v1/csrf/token or Feishu /api/v1/csrf/token)
-        for ce in (csrf_hints or {}).get("endpoints") or []:
-            cand_csrfs.append(ce)
-        # 2) Cookie XSRF-TOKEN -> query param _csrf or header X-XSRF-TOKEN (e.g. Alibaba)
-        q_keys = dict(parse_qsl(parsed_api.query, keep_blank_values=True))
-        if "_csrf" in q_keys and entry_url:
-            cand_csrfs.append({
-                "endpoint": entry_url.split("#", 1)[0],
-                "method": "GET",
-                "cookie_name": "XSRF-TOKEN",
-                "query_param": "_csrf",
-            })
-        for ck_name in ("XSRF-TOKEN", "csrfToken", "atsx-csrf-token"):
-            if ck_name in ((csrf_hints or {}).get("cookies") or []) and entry_url:
-                cand_csrfs.append({
-                    "endpoint": entry_url.split("#", 1)[0],
-                    "method": "GET",
-                    "cookie_name": ck_name,
-                    "header_name": "X-XSRF-TOKEN" if ck_name == "XSRF-TOKEN" else "x-csrf-token",
-                })
-        # 3) Plain L1 CookieJar session handshake (e.g. Beisen / Aliyun WAF acw_tc cookie from entry_url)
-        if entry_url:
-            cand_csrfs.append({
-                "endpoint": entry_url.split("#", 1)[0],
-                "method": "GET",
-                "session_only": True,
-            })
-
-        for ccfg in cand_csrfs:
-            cj = http.cookiejar.CookieJar()
-            ch, cq = _apply_csrf_handshake(ccfg, base_url=base_u, cookie_jar=cj, proxy_url=proxy_url)
-            if not ch and not cq and not (ccfg.get("session_only") and len(cj) > 0):
-                continue
-            test_u = _append_query_params(url, cq)
-            st_t, ct_t, tx_t = _http_request_raw(
-                test_u,
-                method=method,
-                headers={**safe_headers, **ch},
-                body_bytes=body_bytes,
-                proxy_url=proxy_url,
-                cookie_jar=cj,
-            )
-            if st_t == 200:
-                try:
-                    jt = parse_json_or_jsonp(tx_t)
-                    it_t, _, _, _ = _extract_list_candidates(jt)
-                    if it_t:
-                        st1, ctype1, text1 = st_t, ct_t, tx_t
-                        cookie_jar = cj
-                        active_csrf_cfg = ccfg
-                        safe_headers = {**safe_headers, **ch}
-                        extra_q = cq
-                        used_level = "L1"
-                        break
-                except Exception:
-                    pass
-
-    diag1 = classify_http_response(st1, text1, ctype1)
-
-    base_rec: dict[str, Any] = {
-        "level": f"{used_level}_http_replay",
-        "method": method,
-        "url": url,
-        "http_status": st1,
-        "body_length": len(text1),
-        "csrf_used": active_csrf_cfg is not None,
-    }
-
-    if st1 != 200:
-        return {
-            **base_rec,
-            "ok": False,
-            "result": "http_failed",
-            "diagnostic": diag1,
-            "reason": f"纯 HTTP {method} 复放返回 HTTP {st1}（诊断={diag1['category']}），无法降级到 {used_level}。",
-        }
-
-    try:
-        j1 = parse_json_or_jsonp(text1)
-    except Exception:
-        return {
-            **base_rec,
-            "ok": False,
-            "result": "non_json",
-            "reason": f"纯 HTTP {method} 复放返回非 JSON/JSONP 响应（Content-Type={ctype1}），无法降级到 {used_level}。",
-        }
-    is_jsonp1 = is_jsonp_text(text1)
-
-    is_enc, enc_key = _is_encrypted_json_envelope(j1)
-    items1, total1, items_path, total_path = _extract_list_candidates(j1)
-    if not items1 and is_enc:
-        return {
-            **base_rec,
-            "ok": False,
-            "result": "encrypted_response",
-            "encrypted_key": enc_key,
-            "response_preview": text1[:180],
-            "reason": f"纯 HTTP {method} 返回 HTTP 200 但响应字段 `{enc_key}` 为前端加密密文（长度 {len(text1)}B），脱离浏览器无法明文解析。",
-        }
-    if not items1:
-        return {
-            **base_rec,
-            "ok": False,
-            "result": "no_list_items",
-            "response_preview": text1[:180],
-            "reason": f"纯 HTTP {method} 返回 JSON 中未提取到有效职位列表数组。",
-        }
-
-    inf_res = infer_mapping_from_sample(items1[0], items1, domain=domain)
-    mapping_hint = inf_res["mapping_hint"]
-    inferred_fields = inf_res["inferred_fields"]
-    id_field = inf_res["id_field"]
-    ids1 = [rid for it in items1 if (rid := extract_item_id(it, id_field))]
-    if domain == "recruitment" and not ids1:
-        fb_inf = infer_mapping_from_sample(items1[0], items1, domain="general")
-        mapping_hint = fb_inf["mapping_hint"]
-        inferred_fields = fb_inf["inferred_fields"]
-        id_field = fb_inf["id_field"]
-        ids1 = [rid for it in items1 if (rid := extract_item_id(it, id_field))]
-
-    # Try page-2 replay using heuristic OR interactive page-2 click diff!
-    url2, body2, pag_meta = _mutate_page2_request(url, method, post_data)
-    if not pag_meta and interactive_pag_meta:
-        pag_meta = dict(interactive_pag_meta)
-        kind = pag_meta.get("kind")
-        param = pag_meta.get("param")
-        if kind == "query_page" and param:
-            u = urlsplit(url)
-            pairs = [(k, str(int(pag_meta["page_base"]) + 1) if k == param else v) for k, v in parse_qsl(u.query, keep_blank_values=True)]
-            if param not in dict(pairs):
-                pairs.append((param, str(int(pag_meta["page_base"]) + 1)))
-            url2 = urlunsplit((u.scheme, u.netloc, u.path, urlencode(pairs), ""))
-        elif kind == "query_offset" and param:
-            u = urlsplit(url)
-            pairs = [(k, str(int(pag_meta["step"])) if k == param else v) for k, v in parse_qsl(u.query, keep_blank_values=True)]
-            if param not in dict(pairs):
-                pairs.append((param, str(int(pag_meta["step"]))))
-            url2 = urlunsplit((u.scheme, u.netloc, u.path, urlencode(pairs), ""))
-        elif kind in ("body_page", "body_offset") and param and isinstance(pag_meta.get("base_body"), dict):
-            b2 = copy.deepcopy(pag_meta["base_body"])
-            cur_v: Any = b2
-            for part in param.split("."):
-                cur_v = cur_v.get(part) if isinstance(cur_v, dict) else 0
-            nxt_v = int(pag_meta["page_base"]) + 1 if kind == "body_page" else int(cur_v or 0) + int(pag_meta["step"])
-            _set_dotted_key(b2, param, nxt_v)
-            url2, body2 = url, json.dumps(b2, ensure_ascii=False)
-
-    page2_verified = False
-    single_page_exhausted = False
-    ids2: list[str] = []
-    if url2:
-        st2, _, text2 = _http_request_raw(
-            _append_query_params(url2, extra_q),
-            method=method,
-            headers=safe_headers,
-            body_bytes=body2.encode("utf-8") if isinstance(body2, str) else None,
-            proxy_url=proxy_url,
-            cookie_jar=cookie_jar,
-        )
-        if st2 == 200:
-            try:
-                j2 = parse_json_or_jsonp(text2)
-                items2, _, _, _ = _extract_list_candidates(j2)
-                ids2 = [rid for it in items2 if (rid := extract_item_id(it, id_field))]
-                if ids2 and not set(ids2).issubset(set(ids1)):
-                    page2_verified = True
-                elif not items2 and len(items1) >= 2:
-                    page2_verified = True
-                    single_page_exhausted = True
-            except Exception:
-                pass
-    elif (total1 is not None and len(items1) >= total1) or len(items1) >= 2:
-        page2_verified = True
-        if total1 is None or len(items1) >= total1:
-            single_page_exhausted = True
-
-    # If sample_item lacks inline require AND detail capture(s) were caught -> verify detail API over L0/L1 HTTP!
-    detail_cfg_verified: dict[str, Any] | None = None
-    req_key = (mapping_hint.get("require") or {}).get("path", "")
-    has_inline_req = bool(_read_dotted(items1[0], req_key)) if req_key else True
-    det_pool: list[dict[str, Any]] = []
-    if detail_capture:
-        det_pool.append(detail_capture)
-    for dc_item in (detail_candidates or []):
-        if dc_item and dc_item not in det_pool:
-            det_pool.append(dc_item)
-    if not has_inline_req and det_pool and ids1:
-        for det_cand in det_pool:
-            dc = None
-            matched_id = ids1[0]
-            for cand_id in ids1[:10]:
-                dc = build_detail_config_from_capture(det_cand, cand_id)
-                if dc:
-                    matched_id = cand_id
-                    break
-            if not dc:
-                continue
-            det_u_parts = urlsplit(str(det_cand.get("url") or url))
-            base_url_d = f"{det_u_parts.scheme}://{det_u_parts.netloc}"
-            d_ep = dc["detail_endpoint"].replace("{id}", matched_id)
-            d_url = _append_query_params(f"{base_url_d}{d_ep}", extra_q)
-            d_method = dc["detail_http_method"]
-            d_body = None
-            if d_method == "POST":
-                dtpl = copy.deepcopy(dc.get("detail_body_template") or {})
-                for dk, dv in list(dtpl.items()):
-                    if dv == "{id}":
-                        dtpl[dk] = matched_id
-                d_body = json.dumps(dtpl, ensure_ascii=False).encode("utf-8")
-            det_hdrs = {**_filter_safe_replay_headers(det_cand.get("req_headers")), **safe_headers}
-            st_d, _, text_d = _http_request_raw(
-                d_url,
-                method=d_method,
-                headers=det_hdrs,
-                body_bytes=d_body,
-                proxy_url=proxy_url,
-                cookie_jar=cookie_jar,
-            )
-            if st_d == 200:
-                try:
-                    jd = json.loads(text_d)
-                    rp, rv = _find_detail_require_path(jd)
-                    if rp and rv:
-                        list_origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
-                        ep_raw = dc["detail_endpoint"]
-                        if extra_q:
-                            du_ep = urlsplit(ep_raw)
-                            kept_dq = [
-                                (k, v)
-                                for k, v in parse_qsl(du_ep.query, keep_blank_values=True)
-                                if k not in extra_q
-                            ]
-                            q_str = "&".join(f"{k}={{id}}" if v == "{id}" else urlencode([(k, v)]) for k, v in kept_dq)
-                            ep_raw = du_ep.path + (f"?{q_str}" if q_str else "")
-                        ep_store = ep_raw if base_url_d == list_origin else f"{base_url_d}{ep_raw}"
-                        detail_cfg_verified = {**dc, "detail_endpoint": ep_store, "require_path": rp}
-                        mapping_hint["require"] = {"source": "detail", "path": rp, "strip_html": True}
-                        break
-                except Exception:
-                    pass
-
-    parsed_u = urlsplit(url)
-    site_cfg: dict[str, Any] | None = None
-    if page2_verified and pag_meta:
-        base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
-        strip_q_keys = set(extra_q.keys())
-        if method == "GET" and pag_meta["kind"] in ("query_page", "query_offset"):
-            kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k != pag_meta["param"] and k not in strip_q_keys]
-            ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
-            eff_step = int(pag_meta.get("step", len(items1) or 20)) if pag_meta["kind"] == "query_offset" else (len(items1) or int(pag_meta.get("step", 20)))
-            site_cfg = {
-                "base_url": base_url,
-                "http_method": "GET",
-                "first_page_format": "json",
-                "page_endpoint": ep,
-                "page_param": pag_meta["param"] if pag_meta["kind"] == "query_page" else None,
-                "page_base": int(pag_meta.get("page_base", 1)),
-                "offset_param": pag_meta["param"] if pag_meta["kind"] == "query_offset" else None,
-                "offset_step": eff_step,
-                "items_path": items_path or "items",
-                "total_path": total_path or "total",
-                "item_id_field": id_field,
-                "details_required": detail_cfg_verified is not None,
-                "pagination": {"mode": "offset_auto", "max_pages": 300},
-                "retry_timeout": 1,
-            }
-        elif method == "POST" and pag_meta["kind"] in ("body_page", "body_offset", "form_page", "form_offset"):
-            kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k not in strip_q_keys]
-            ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
-            is_offset_k = pag_meta["kind"] in ("body_offset", "form_offset")
-            is_form_k = pag_meta["kind"] in ("form_page", "form_offset")
-            eff_step = int(pag_meta.get("step", len(items1) or 20)) if is_offset_k else (len(items1) or int(pag_meta.get("step", 20)))
-            site_cfg = {
-                "base_url": base_url,
-                "http_method": "POST",
-                "first_page_format": "json",
-                "page_endpoint": ep,
-                "request_headers": {k: v for k, v in safe_headers.items() if k.lower() not in ("x-csrf-token", "x-csrf", "x-xsrf-token")},
-                "request_body_template": pag_meta["base_body"],
-                "page_body_key": pag_meta["param"] if not is_offset_k else None,
-                "page_base": int(pag_meta.get("page_base", 1)),
-                "offset_body_key": pag_meta["param"] if is_offset_k else None,
-                "offset_step": eff_step,
-                "items_path": items_path or "items",
-                "total_path": total_path or "total",
-                "item_id_field": id_field,
-                "details_required": detail_cfg_verified is not None,
-                "pagination": {"mode": "page", "pages": [1]} if single_page_exhausted else {"mode": "offset_auto", "max_pages": 300},
-                "retry_timeout": 1,
-            }
-            if is_form_k:
-                site_cfg["body_format"] = "form"
-        if site_cfg and active_csrf_cfg:
-            site_cfg["csrf_handshake"] = active_csrf_cfg
-        if site_cfg and detail_cfg_verified:
-            site_cfg["detail_http_method"] = detail_cfg_verified["detail_http_method"]
-            site_cfg["detail_endpoint"] = detail_cfg_verified["detail_endpoint"]
-            if detail_cfg_verified.get("detail_body_template"):
-                site_cfg["detail_body_template"] = detail_cfg_verified["detail_body_template"]
-    elif page2_verified and not pag_meta and ((total1 is not None and len(items1) >= total1) or single_page_exhausted):
-        base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
-        strip_q_keys = set(extra_q.keys())
-        kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k not in strip_q_keys]
-        ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
-        site_cfg = {
-            "base_url": base_url,
-            "http_method": method,
-            "first_page_format": "json",
-            "page_endpoint": ep,
-            "request_headers": {k: v for k, v in safe_headers.items() if k.lower() not in ("x-csrf-token", "x-csrf", "x-xsrf-token")},
-            "items_path": items_path or "items",
-            "total_path": total_path or "total",
-            "item_id_field": id_field,
-            "details_required": detail_cfg_verified is not None,
-            "pagination": {"mode": "page", "pages": [1]},
-            "retry_timeout": 1,
-        }
-        if method == "POST" and post_data:
-            try:
-                site_cfg["request_body_template"] = json.loads(post_data)
-            except Exception:
-                pass
-        if active_csrf_cfg:
-            site_cfg["csrf_handshake"] = active_csrf_cfg
-        if detail_cfg_verified:
-            site_cfg["detail_http_method"] = detail_cfg_verified["detail_http_method"]
-            site_cfg["detail_endpoint"] = detail_cfg_verified["detail_endpoint"]
-            if detail_cfg_verified.get("detail_body_template"):
-                site_cfg["detail_body_template"] = detail_cfg_verified["detail_body_template"]
-
-    if site_cfg and is_jsonp1:
-        site_cfg["first_page_format"] = "jsonp"
-
-    return {
-        **base_rec,
-        "ok": bool(items1) and page2_verified and site_cfg is not None,
-        "used_level": used_level,
-        "is_jsonp": is_jsonp1,
-        "result": "plaintext_reproduced" if (items1 and page2_verified) else "plaintext_single_page_only",
-        "page1_count": len(items1),
-        "page2_count": len(ids2),
-        "first_ids": ids1[:5],
-        "second_ids": ids2[:5],
-        "unique_2pages_count": len(dict.fromkeys(ids1 + ids2)),
-        "page2_verified": page2_verified,
-        "detail_verified": detail_cfg_verified is not None,
-        "declared_total": total1,
-        "items_path": items_path,
-        "total_path": total_path,
-        "item_id_field": id_field,
-        "inferred_fields": inferred_fields,
-        "sample_item": items1[0],
-        "mapping_hint": mapping_hint,
-        "site_config": site_cfg,
-        "reason": (
-            f"纯 HTTP {used_level} ({method}{' + CSRF' if active_csrf_cfg else ''}{' + 详情接口' if detail_cfg_verified else ''}) 成功复现明文列表与第 2 页不重复翻页（第 1 页 {len(items1)} 条，第 2 页 {len(ids2)} 条，声明总数 {total1}），运行期无需浏览器。"
-            if (items1 and page2_verified and site_cfg)
-            else f"纯 HTTP {used_level} ({method}) 取回明文 {len(items1)} 条，但未能自动验证第 2 页翻页参数。"
-        ),
-    }
-
-
 def _wait_moka_batch(page: Any, prev_len: int, timeout_sec: float = 15.0) -> dict[str, Any] | None:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
@@ -1452,7 +257,7 @@ def _wait_moka_batch(page: Any, prev_len: int, timeout_sec: float = 15.0) -> dic
             if cur_len > prev_len:
                 return page.evaluate("(i) => window.__MOKA_LIST_BATCHES__[i]", cur_len - 1)
         except Exception:
-            pass
+            logger.debug("cdp_runtime best-effort skipped near: %s", 'return page.evaluate("(i) => window.__MOKA_LIST_BATCHES__[i]', exc_info=True)
         time.sleep(0.25)
     return None
 
@@ -1669,7 +474,7 @@ def probe_site_via_cdp(
                                     }
                                 )
                     except Exception:
-                        pass
+                        logger.debug("cdp_runtime best-effort skipped near: %s", ')', exc_info=True)
 
                 page.on("response", on_response)
 
@@ -1678,7 +483,7 @@ def probe_site_via_cdp(
                     try:
                         new_p.on("response", on_response)
                     except Exception:
-                        pass
+                        logger.debug("cdp_runtime best-effort skipped near: %s", 'new_p.on("response", on_response)', exc_info=True)
 
                 ctx.on("page", _on_popup)
                 target_p1 = page_url_tpl.format(page=1, page_size=30) if is_mokahr else entry_url
@@ -1861,7 +666,7 @@ def probe_site_via_cdp(
                                 active_page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
                                 time.sleep(0.5)
                             except Exception:
-                                pass
+                                logger.debug("cdp_runtime best-effort skipped near: %s", 'time.sleep(0.5)', exc_info=True)
                             prev_api_len = len(captured_apis)
                             page2_selectors = [
                                 "button:has-text('下一页'):not([disabled])",
@@ -1913,7 +718,7 @@ def probe_site_via_cdp(
                                     active_page.evaluate("() => window.scrollTo(0, 0)")
                                     time.sleep(0.3)
                                 except Exception:
-                                    pass
+                                    logger.debug("cdp_runtime best-effort skipped near: %s", 'time.sleep(0.3)', exc_info=True)
                                 prev_det_len = len(detail_candidates)
                                 first_title = str(_read_dotted(top_list["sample_item"], p1_title_field) or "").strip()
                                 clicked_det = False
@@ -1924,7 +729,7 @@ def probe_site_via_cdp(
                                             tloc.click(timeout=2500)
                                             clicked_det = True
                                     except Exception:
-                                        pass
+                                        logger.debug("cdp_runtime best-effort skipped near: %s", 'clicked_det = True', exc_info=True)
                                 if not clicked_det:
                                     for dsel in (
                                         "a[href*='jobDetail']",
@@ -1983,7 +788,7 @@ def probe_site_via_cdp(
                                 ev["header_name"] = seen_csrf_hdr
                         csrf_hints = {"endpoints": csrf_events[:5], "cookies": ck_names[:30]}
                     except Exception:
-                        pass
+                        logger.debug("cdp_runtime best-effort skipped near: %s", 'csrf_hints = {"endpoints": csrf_events[:5], "cookies": ck_na', exc_info=True)
 
                     try:
                         json_parse_hits = page.evaluate("() => window.__JSON_PARSE_HITS__ || []")
@@ -2002,16 +807,16 @@ def probe_site_via_cdp(
                     try:
                         pp.close()
                     except Exception:
-                        pass
+                        logger.debug("cdp_runtime close skipped (%s)", "pp.close()")
                 try:
                     page.close()
                 except Exception:
-                    pass
+                    logger.debug("cdp_runtime close skipped (%s)", "page.close()")
         finally:
             try:
                 browser.close()
             except Exception:
-                pass
+                logger.debug("cdp_runtime close skipped (%s)", "browser.close()")
 
     diag = classify_http_response(
         page_status,
@@ -2161,7 +966,7 @@ def run_full_downgrade_probe(
             try:
                 progress_cb(msg)
             except Exception:
-                pass
+                logger.debug("cdp_runtime best-effort skipped near: %s", 'progress_cb(msg)', exc_info=True)
 
     # Step 1: High-capability headed Google Chrome CDP + JS injection observer
     emit("正在通过有头 Google Chrome CDP 抓取 XHR/JSONP 接口、验证翻页与字段结构...")
@@ -2448,417 +1253,16 @@ def collect_mokahr_pages(
                     try:
                         page.close()
                     except Exception:
-                        pass
+                        logger.debug("cdp_runtime close skipped (%s)", "page.close()")
             finally:
                 try:
                     browser.close()
                 except Exception:
-                    pass
+                    logger.debug("cdp_runtime close skipped (%s)", "browser.close()")
 
     return {
         "browser": browser_ver,
         "headless": headless,
         "declared_total": declared_total,
         "pages": page_results,
-    }
-
-
-JS_REVERSE_TRACE_JS = """
-(() => {
-  window.__JS_REVERSE_TRACES__ = [];
-  window.__WEBCRYPTO_CALLS__ = [];
-  const _origParse = JSON.parse;
-  JSON.parse = function(text, reviver) {
-    const res = _origParse.call(this, text, reviver);
-    try {
-      if (res && typeof res === 'object' && !Array.isArray(res) && window.__JS_REVERSE_TRACES__.length < 6) {
-        const d = res.data || res.Data || res;
-        const looksLikeJobs = (
-          (d && typeof d === 'object' && Array.isArray(d.jobs) && d.jobs.length > 0) ||
-          (d && typeof d === 'object' && Array.isArray(d.items) && d.items.length >= 2) ||
-          (d && typeof d === 'object' && Array.isArray(d.list) && d.list.length >= 2)
-        );
-        if (looksLikeJobs) {
-          window.__JS_REVERSE_TRACES__.push({
-            stack: (new Error('pdl_decrypt_trace')).stack || '',
-            plaintext_length: typeof text === 'string' ? text.length : 0,
-            top_keys: Object.keys(d).slice(0, 10),
-          });
-        }
-      }
-    } catch (e) {}
-    return res;
-  };
-  try {
-    if (window.crypto && window.crypto.subtle && window.crypto.subtle.decrypt) {
-      const _origSubtle = window.crypto.subtle.decrypt.bind(window.crypto.subtle);
-      window.crypto.subtle.decrypt = function(alg, key, data) {
-        try {
-          window.__WEBCRYPTO_CALLS__.push({
-            algorithm: typeof alg === 'string' ? alg : (alg && alg.name) || 'unknown',
-            iv_len: alg && alg.iv ? alg.iv.byteLength : null,
-            data_len: data ? data.byteLength : null,
-            stack: (new Error('webcrypto_decrypt')).stack || '',
-          });
-        } catch (e) {}
-        return _origSubtle(alg, key, data);
-      };
-    }
-  } catch (e) {}
-})();
-"""
-
-_CRYPTO_SIGNAL_PATTERNS = [
-    ("CryptoJS", r"CryptoJS\b"),
-    ("AES", r"\bAES\b|AES-(?:CBC|GCM|ECB|CTR)|aes-"),
-    ("WebCrypto", r"crypto\.subtle\.decrypt"),
-    ("SM4", r"\bsm4\b|SM4"),
-    ("RSA", r"JSEncrypt|RSA_PKCS1|RSA-OAEP"),
-    ("CBC", r"\bmode\.CBC\b|AES-CBC|\bCBC\b"),
-    ("ECB", r"\bmode\.ECB\b|AES-ECB|\bECB\b"),
-    ("Pkcs7", r"Pkcs7|PKCS7|pkcs7"),
-    ("atob", r"\batob\("),
-    ("decrypt_fn", r"\bdecrypt(?:Data|Response|Body|Text|AES|Payload)?\b"),
-]
-
-
-def analyze_ciphertext_payload(cipher_text: str, js_snippet: str = "") -> dict[str, Any]:
-    """Fingerprint an encrypted string payload (encoding, byte length, AES 16B alignment) & JS crypto signals."""
-    raw = (cipher_text or "").strip()
-    encoding = "unknown"
-    decoded_len: int | None = None
-    aes_aligned = False
-    salted = False
-    if raw and re.fullmatch(r"[0-9a-fA-F]+", raw) and len(raw) % 2 == 0:
-        encoding = "hex"
-        dec = bytes.fromhex(raw)
-        decoded_len = len(dec)
-        aes_aligned = decoded_len > 0 and decoded_len % 16 == 0
-        salted = dec.startswith(b"Salted__")
-    elif raw:
-        try:
-            # Pad base64 if truncated preview
-            padded = raw + "=" * (-len(raw) % 4)
-            dec = base64.b64decode(padded, validate=False)
-            if dec:
-                encoding = "base64"
-                decoded_len = len(dec)
-                aes_aligned = decoded_len > 0 and decoded_len % 16 == 0
-                salted = dec.startswith(b"Salted__")
-        except Exception:
-            pass
-    signals = [name for name, pat in _CRYPTO_SIGNAL_PATTERNS if js_snippet and re.search(pat, js_snippet)]
-    return {
-        "encoding": encoding,
-        "raw_length": len(raw),
-        "decoded_bytes": decoded_len,
-        "aes_block_aligned": aes_aligned,
-        "openssl_salted": salted,
-        "js_crypto_signals": signals,
-    }
-
-
-def _extract_caller_from_stack(stack_text: str) -> dict[str, Any] | None:
-    for ln in (stack_text or "").splitlines():
-        m = re.search(r"(https?://[^\s\)]+):(\d+):(\d+)", ln)
-        if m:
-            return {
-                "script_url": m.group(1),
-                "line": int(m.group(2)),
-                "column": int(m.group(3)),
-                "raw_frame": ln.strip(),
-            }
-    return None
-
-
-def _fetch_script_snippet(script_url: str, line: int, col: int, radius: int = 450) -> tuple[str, list[str]]:
-    """Fetch caller JS bundle over HTTP and return a bounded snippet around (line, col) + global bundle signals."""
-    st, _, code = _http_request_raw(script_url, method="GET", timeout_sec=15.0)
-    if st != 200 or not code:
-        return "", []
-    lines = code.splitlines()
-    snippet = ""
-    if 1 <= line <= len(lines):
-        target_ln = lines[line - 1]
-        start = max(0, col - 1 - radius)
-        end = min(len(target_ln), col - 1 + radius)
-        snippet = target_ln[start:end]
-    bundle_signals = [name for name, pat in _CRYPTO_SIGNAL_PATTERNS if re.search(pat, code[:800_000])]
-    return snippet, bundle_signals
-
-
-def trace_js_decrypt_via_cdp(
-    entry_url: str,
-    *,
-    encrypted_api: dict[str, Any] | None = None,
-    is_mokahr: bool = False,
-    wait_sec: float = 12.0,
-    proxy_url: str | None = None,
-) -> dict[str, Any]:
-    """Read-only JS reverse tracer: captures JSON.parse & WebCrypto decrypt stacks + caller JS bundle snippet."""
-    from playwright.sync_api import sync_playwright
-
-    page_url_tpl, _ = build_mokahr_templates(entry_url)
-    target_url = page_url_tpl.format(page=1, page_size=30) if is_mokahr else entry_url
-    traces: list[dict[str, Any]] = []
-    webcrypto_calls: list[dict[str, Any]] = []
-    script_urls: list[str] = []
-    live_cipher = ""
-    live_top_keys: list[str] = []
-    dynamic_key_field: str | None = None
-    dynamic_key_val = ""
-    enc_key = (encrypted_api or {}).get("encrypted_key") or "data"
-
-    # Re-fetch full live ciphertext sample & inspect ALL top-level JSON keys (Playbook Rule 4: key often sits after data!)
-    if encrypted_api and encrypted_api.get("url"):
-        st_c, _, body_c = _http_request_raw(
-            encrypted_api["url"],
-            method=str(encrypted_api.get("method") or "POST"),
-            headers=encrypted_api.get("req_headers") or {"Content-Type": "application/json"},
-            body_bytes=(encrypted_api["post_data"].encode("utf-8") if isinstance(encrypted_api.get("post_data"), str) else None),
-            proxy_url=proxy_url,
-        )
-        if st_c == 200:
-            try:
-                jc = json.loads(body_c)
-                if isinstance(jc, dict):
-                    live_top_keys = list(jc.keys())
-                    if isinstance(jc.get(enc_key), str):
-                        live_cipher = jc[enc_key]
-                    # Check sibling short string fields (16/24/32 bytes, e.g. MokaHR 'necromancer')
-                    for k, v in jc.items():
-                        if k != enc_key and isinstance(v, str) and len(v.encode("utf-8")) in (16, 24, 32):
-                            dynamic_key_field = k
-                            dynamic_key_val = v
-                            break
-            except Exception:
-                pass
-
-    # Fast L1 offline decryption probe BEFORE spinning up browser: check HTML init-data aesIv + sibling key_field!
-    offline_verified = False
-    offline_site_cfg: dict[str, Any] | None = None
-    offline_mapping_hint: dict[str, Any] | None = None
-    offline_proof: dict[str, Any] | None = None
-
-    if live_cipher and dynamic_key_field and dynamic_key_val and encrypted_api:
-        try:
-            init_data = fetch_html_init_data(entry_url, input_id="init-data", timeout_sec=15.0, proxy_url=proxy_url)
-            aes_iv = str(init_data.get("aesIv") or "")
-            if len(aes_iv.encode("utf-8")) == 16:
-                pt1 = decrypt_aes_cbc_pkcs7(live_cipher, dynamic_key_val, aes_iv)
-                j1 = json.loads(pt1)
-                items1, total1, items_path, total_path = _extract_list_candidates(j1)
-                if items1:
-                    mp = infer_job_mapping_from_sample(items1[0])
-                    id_f = mp["job_id"]["path"]
-                    ids1 = {str(x.get(id_f)) for x in items1 if isinstance(x, dict) and x.get(id_f)}
-                    # Verify Page 2 in pure L1 HTTP with offline decrypt!
-                    url2, body2, pag_meta = _mutate_page2_request(
-                        str(encrypted_api["url"]),
-                        str(encrypted_api.get("method") or "POST"),
-                        encrypted_api.get("post_data"),
-                    )
-                    ids2: set[str] = set()
-                    p2_ok = False
-                    if url2:
-                        st2, _, raw2 = _http_request_raw(
-                            url2,
-                            method=str(encrypted_api.get("method") or "POST"),
-                            headers=encrypted_api.get("req_headers") or {"Content-Type": "application/json"},
-                            body_bytes=body2.encode("utf-8") if isinstance(body2, str) else None,
-                        )
-                        if st2 == 200:
-                            jraw2 = json.loads(raw2)
-                            k2 = str(jraw2.get(dynamic_key_field) or "")
-                            c2 = jraw2.get(enc_key)
-                            if k2 and isinstance(c2, str):
-                                j2 = json.loads(decrypt_aes_cbc_pkcs7(c2, k2, aes_iv))
-                                items2, _, _, _ = _extract_list_candidates(j2)
-                                ids2 = {str(x.get(id_f)) for x in items2 if isinstance(x, dict) and x.get(id_f)}
-                                p2_ok = bool(ids2) and not ids2.issubset(ids1)
-                    elif total1 is not None and len(items1) >= total1:
-                        p2_ok = True
-
-                    if p2_ok and pag_meta:
-                        parsed_api = urlsplit(str(encrypted_api["url"]))
-                        clean_entry = entry_url.split("#", 1)[0]
-                        base_req_body = pag_meta.get("base_body") or json.loads(encrypted_api.get("post_data") or "{}")
-                        req_key = mp["require"]["path"]
-                        has_inline_req = bool(items1[0].get(req_key))
-                        need_moka_detail = (not has_inline_req) and ("ats-apply/website/jobs/v2" in parsed_api.path)
-                        if need_moka_detail:
-                            mp["require"] = {"source": "detail", "path": "data.jobDescription", "strip_html": True}
-                        offline_verified = True
-                        offline_mapping_hint = mp
-                        site_id_val = base_req_body.get("siteId")
-                        try:
-                            site_id_int: Any = int(site_id_val)
-                        except (TypeError, ValueError):
-                            site_id_int = site_id_val
-                        offline_site_cfg = {
-                            "base_url": f"{parsed_api.scheme}://{parsed_api.netloc}",
-                            "entry_url": entry_url,
-                            "http_method": str(encrypted_api.get("method") or "POST").upper(),
-                            "first_page_format": "json",
-                            "page_endpoint": parsed_api.path + (f"?{parsed_api.query}" if parsed_api.query else ""),
-                            "request_headers": {
-                                **(encrypted_api.get("req_headers") or {}),
-                                "Content-Type": "application/json",
-                                "Accept": "application/json",
-                            },
-                            "request_body_template": base_req_body,
-                            "page_body_key": pag_meta["param"] if pag_meta.get("kind") == "body_page" else None,
-                            "page_base": int(pag_meta.get("page_base", 1)),
-                            "offset_body_key": pag_meta["param"] if pag_meta.get("kind") == "body_offset" else None,
-                            "offset_step": int(pag_meta.get("step", 30)),
-                            "items_path": items_path or "data.jobs",
-                            "total_path": total_path or "data.jobStats.total",
-                            "item_id_field": id_f,
-                            "details_required": need_moka_detail,
-                            **(
-                                {
-                                    "detail_http_method": "POST",
-                                    "detail_endpoint": "/api/outer/ats-apply/website/job",
-                                    "detail_body_template": {
-                                        "orgId": base_req_body.get("orgId"),
-                                        "siteId": site_id_int,
-                                        "jobId": "{id}",
-                                        "locale": base_req_body.get("locale") or "zh-CN",
-                                    },
-                                }
-                                if need_moka_detail
-                                else {}
-                            ),
-                            "pagination": {"mode": "offset_auto", "max_pages": 200},
-                            "response_decrypt": {
-                                "algorithm": "aes_cbc_pkcs7",
-                                "data_field": enc_key,
-                                "key_field": dynamic_key_field,
-                                "iv_source": "html_init_data",
-                                "iv_url": clean_entry,
-                                "iv_field": "aesIv",
-                                "input_id": "init-data",
-                            },
-                            "retry_timeout": 1,
-                        }
-                        offline_proof = {
-                            "algorithm": f"AES-{len(dynamic_key_val.encode('utf-8'))*8}-CBC-PKCS7",
-                            "data_field": enc_key,
-                            "key_field": dynamic_key_field,
-                            "iv_source": "html_init_data (CookieJar GET -> #init-data -> aesIv)",
-                            "page1_count": len(items1),
-                            "page2_count": len(ids2),
-                            "overlap_count": len(ids1 & ids2),
-                            "declared_total": total1,
-                            "sample_id": items1[0].get(id_f),
-                        }
-        except Exception:
-            pass
-
-    if offline_verified and offline_proof and offline_site_cfg:
-        cipher_analysis = analyze_ciphertext_payload(live_cipher)
-        return {
-            "ok": True,
-            "error": None,
-            "browser": "none (pure L1 HTTP verified)",
-            "entry_url": entry_url,
-            "encrypted_api_url": (encrypted_api or {}).get("url", ""),
-            "response_top_keys": live_top_keys,
-            "cipher_analysis": cipher_analysis,
-            "offline_proof": offline_proof,
-            "offline_site_config": offline_site_cfg,
-            "offline_mapping_hint": offline_mapping_hint,
-            "stack_traces": [],
-            "webcrypto_calls": [],
-            "caller": None,
-            "caller_snippet": "",
-            "script_urls": [],
-            "reproducible_offline": True,
-            "recommendation": (
-                f"离线解密验证通过！算法={offline_proof['algorithm']}，密钥来自响应字段 `{dynamic_key_field}`，"
-                f"IV 来自 L1 CookieJar GET 页面 `#init-data` 的 `aesIv`；纯 HTTP 离线连续解密第 1 页（{offline_proof['page1_count']} 条）"
-                f"与第 2 页（{offline_proof['page2_count']} 条，重复 {offline_proof['overlap_count']} 条，声明总数 {offline_proof['declared_total']}），"
-                "可直接降级为 L1 纯 HTTP 运行，运行期零浏览器！"
-            ),
-        }
-
-    browser_ver = ""
-    error_msg: str | None = None
-    try:
-        with launch_chrome(proxy_url=proxy_url, headless=False) as cdp_url:
-            ver = verify_cdp_endpoint(cdp_url)
-            browser_ver = ver["browser"]
-            with sync_playwright() as pw:
-                browser = pw.chromium.connect_over_cdp(cdp_url.strip().rstrip("/"), timeout=15000)
-                try:
-                    ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-                    page = ctx.new_page()
-                    try:
-                        page.add_init_script(JS_REVERSE_TRACE_JS)
-                        page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-                        deadline = time.monotonic() + wait_sec
-                        while time.monotonic() < deadline:
-                            try:
-                                traces = page.evaluate("() => window.__JS_REVERSE_TRACES__ || []")
-                                if traces:
-                                    break
-                            except Exception:
-                                pass
-                            time.sleep(0.35)
-                        try:
-                            webcrypto_calls = page.evaluate("() => window.__WEBCRYPTO_CALLS__ || []")
-                            script_urls = page.evaluate(
-                                "() => Array.from(document.querySelectorAll('script[src]')).map(s => s.src).slice(0, 20)"
-                            )
-                        except Exception:
-                            pass
-                    finally:
-                        try:
-                            page.close()
-                        except Exception:
-                            pass
-                finally:
-                    try:
-                        browser.close()
-                    except Exception:
-                        pass
-    except Exception as exc:
-        error_msg = str(exc)
-
-    caller = None
-    for tr in traces:
-        caller = _extract_caller_from_stack(tr.get("stack", ""))
-        if caller:
-            break
-
-    caller_snippet = ""
-    bundle_signals: list[str] = []
-    if caller:
-        caller_snippet, bundle_signals = _fetch_script_snippet(caller["script_url"], caller["line"], caller["column"])
-
-    cipher_analysis = analyze_ciphertext_payload(live_cipher, caller_snippet)
-    all_signals = sorted(set(cipher_analysis.get("js_crypto_signals", [])) | set(bundle_signals))
-    cipher_analysis["bundle_crypto_signals"] = all_signals
-
-    return {
-        "ok": error_msg is None and (bool(traces) or bool(live_cipher)),
-        "error": error_msg,
-        "browser": browser_ver,
-        "entry_url": entry_url,
-        "encrypted_api_url": (encrypted_api or {}).get("url", ""),
-        "cipher_analysis": cipher_analysis,
-        "stack_traces": traces[:3],
-        "webcrypto_calls": webcrypto_calls[:5],
-        "caller": caller,
-        "caller_snippet": caller_snippet[:900],
-        "script_urls": script_urls[:10],
-        # Never claim offline decryption without an actual verified offline decryptor round-trip!
-        "reproducible_offline": False,
-        "recommendation": (
-            f"已定位解密调用栈 {caller['script_url']}:{caller['line']}:{caller['column']}，"
-            f"密文为 {cipher_analysis['encoding']}（解码 {cipher_analysis['decoded_bytes']}B，AES 16字节对齐={cipher_analysis['aes_block_aligned']}），"
-            f"脚本检测到加密特征 {all_signals or ['自定义打包混淆']}；尚未提取独立离线密钥，建议保留当前已验证浏览器 JS 注入方案或由人工进一步审计上述脚本位置。"
-            if caller
-            else f"已完成密文指纹分析（{cipher_analysis['encoding']}，解码 {cipher_analysis['decoded_bytes']}B，AES 16字节对齐={cipher_analysis['aes_block_aligned']}），但未捕获到外部脚本调用栈，建议保留已验证浏览器方案。"
-        ),
     }

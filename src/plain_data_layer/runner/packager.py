@@ -34,8 +34,10 @@ def _copy_runner_runtime(dest_src_dir: Path) -> None:
     if dest_runner.exists():
         shutil.rmtree(dest_runner)
     dest_runner.mkdir(parents=True, exist_ok=True)
-    for fname in ("__init__.py", "utils.py", "diagnostics.py", "crypto_decrypt.py", "cdp_runtime.py", "pagination_scheduler.py", "collect.py", "clean.py", "inspect.py", "engine.py", "cli.py"):
-        shutil.copy2(runner_src / fname, dest_runner / fname)
+    for src_py in sorted(runner_src.glob("*.py")):
+        if src_py.name == "packager.py":
+            continue
+        shutil.copy2(src_py, dest_runner / src_py.name)
     # Minimal standalone __init__ without packager import to keep package runtime slim
     (dest_runner / "__init__.py").write_text(
         'from .engine import run, replay\n__all__ = ["run", "replay"]\n',
