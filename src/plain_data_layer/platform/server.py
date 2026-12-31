@@ -8,12 +8,13 @@ import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from ..agents.runtime import CollaborativeOrchestrator
 from ..agents.sandbox import SandboxPermissionError
 from .routes import RequestContext, dispatch_route
 from .service import PlatformService
+from .store import StorageUnavailable
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -30,13 +31,26 @@ def create_server(
     enable_pg: bool | None = None,
     auth_token: str | None = None,
 ) -> tuple[ThreadingHTTPServer, PlatformService]:
+    required_token = (auth_token or "").strip()
+    if required_token and not (required_token.isascii() and required_token.isprintable()):
+        raise ValueError("API token must contain only printable ASCII characters")
+
     service = PlatformService(project_root, data_dir=data_dir, pg_dsn=pg_dsn, enable_pg=enable_pg)
     orchestrator = CollaborativeOrchestrator(service)
-    required_token = (auth_token or "").strip() or None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def end_headers(self) -> None:
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            super().end_headers()
 
         def _send_json(self, code: int, payload: Any) -> None:
             raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -52,7 +66,7 @@ def create_server(
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             if download_name:
-                self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(download_name, safe='')}")
             self.end_headers()
             self.wfile.write(data)
 
@@ -64,19 +78,21 @@ def create_server(
             return json.loads(raw) if raw.strip() else {}
 
         def _handle_error(self, exc: Exception) -> None:
-            if isinstance(exc, SandboxPermissionError):
+            if isinstance(exc, StorageUnavailable):
+                self._send_json(503, {"error": "storage_unavailable", "message": str(exc)})
+            elif isinstance(exc, SandboxPermissionError):
                 self._send_json(403, {"error": "forbidden", "message": str(exc)})
             elif isinstance(exc, (KeyError, FileNotFoundError)):
                 self._send_json(404, {"error": "not_found", "message": str(exc)})
             elif isinstance(exc, ValueError):
                 self._send_json(400, {"error": "bad_request", "message": str(exc)})
             else:
-                self._send_json(500, {"error": "internal_error", "message": str(exc)})
+                self._send_json(500, {"error": "internal_error", "message": "Internal server error"})
 
-        def _check_auth(self, path: str, qs: dict[str, list[str]]) -> bool:
+        def _check_auth(self, path: str) -> bool:
             if not required_token:
                 return True
-            if path in ("/", "/index.html", "/api/health") or path.startswith("/assets/"):
+            if self.command == "GET" and (path in ("/", "/index.html", "/api/health") or path.startswith("/assets/")):
                 return True
             candidate = ""
             auth_hdr = (self.headers.get("Authorization") or "").strip()
@@ -84,7 +100,7 @@ def create_server(
                 candidate = auth_hdr[7:].strip()
             if not candidate:
                 candidate = (self.headers.get("X-API-Token") or "").strip()
-            if candidate and hmac.compare_digest(candidate, required_token):
+            if candidate and candidate.isascii() and hmac.compare_digest(candidate, required_token):
                 return True
             raw = json.dumps(
                 {"error": "unauthorized", "message": "Invalid or missing API token"},
@@ -125,7 +141,7 @@ def create_server(
             parsed = urlsplit(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
-            if not self._check_auth(path, qs):
+            if not self._check_auth(path):
                 return
             try:
                 if method == "GET" and self._serve_static(path):

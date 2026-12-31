@@ -1,10 +1,14 @@
+// Never reuse credentials persisted by an older console.
+try { localStorage.removeItem("pdl-api-token"); } catch {}
+let apiToken = "";
+
 /* Shared UI helper object adapted from docs/example/data-flow/web/shared/base.js */
 const df = {
   el: (id) => document.getElementById(id),
   esc: (x) =>
     String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])),
   icon: (name, small = false) =>
-    `<svg class="ico${small ? " mini" : ""}" aria-hidden="true"><use href="#df-${name}"/></svg>`,
+    `<svg class="ico${small ? " mini" : ""}" aria-hidden="true"><use href="#df-${df.esc(name)}"/></svg>`,
   num: (n) => (n == null || Number.isNaN(Number(n)) ? "—" : Number(n).toLocaleString("en-US")),
   duration: (ms) => {
     if (ms == null) return "—";
@@ -16,21 +20,24 @@ const df = {
     const s = String(iso).replace("T", " ").replace("Z", "");
     return compact ? s.slice(5, 16) : s.slice(0, 19);
   },
-  status: (text, tone = "") => `<span class="df-status ${tone}">${df.esc(text)}</span>`,
+  status: (text, tone = "") => `<span class="df-status ${df.esc(tone)}">${df.esc(text)}</span>`,
   tag: (text, tone = "", iconName = "") =>
-    `<span class="df-tag ${tone}">${iconName ? df.icon(iconName, true) : ""}${df.esc(text)}</span>`,
+    `<span class="df-tag ${df.esc(tone)}">${iconName ? df.icon(iconName, true) : ""}${df.esc(text)}</span>`,
   metrics: (items) =>
     items
       .map(([label, value, iconName, tone = "", note = "", attrs = ""]) => {
         const tag = attrs ? "button" : "div";
-        return `<${tag} class="df-metric" ${attrs}><span>${df.icon(iconName)}${df.esc(label)}</span><strong class="${tone}">${value ?? "—"}${note ? `<em>${df.esc(note)}</em>` : ""}</strong></${tag}>`;
+        return `<${tag} class="df-metric" ${attrs}><span>${df.icon(iconName)}${df.esc(label)}</span><strong class="${df.esc(tone)}">${df.esc(value ?? "—")}${note ? `<em>${df.esc(note)}</em>` : ""}</strong></${tag}>`;
       })
       .join(""),
   empty: (title = "暂无数据", hint = "", iconName = "layers", action = "") =>
     `<div class="df-empty"><span class="df-empty-icon">${df.icon(iconName)}</span><div class="df-empty-copy"><b>${df.esc(title)}</b>${hint ? `<p>${df.esc(hint)}</p>` : ""}</div>${action}</div>`,
 
-  /* 7-slot data-flow pager with explicit callback string (e.g. "setPipePage('recruitment',") or fn name */
-  pager(total, page, size, onPageExpr, unit = "条", compact = false) {
+  args(...values) {
+    return 'data-args="' + df.esc(JSON.stringify(values)) + '"';
+  },
+
+  pager(total, page, size, onPage, unit = "条", compact = false, ...args) {
     const cls = compact ? "df-pager compact" : "df-pager";
     if (!total) return `<div class="${cls}"><span class="df-range">共 0 ${unit}</span></div>`;
     const last = Math.max(1, Math.ceil(total / size));
@@ -41,12 +48,10 @@ const df = {
       ? `<span class="df-range">${df.num(from)}–${df.num(to)} / ${df.num(total)} ${unit}</span>`
       : `<span class="df-range">显示 ${df.num(from)}–${df.num(to)}，共 ${df.num(total)} ${unit}</span>`;
     if (last === 1) return `<div class="${cls}">${range}<span class="df-page-meta">${compact ? "1 / 1" : "第 1 / 1 页"}</span></div>`;
-    const call = (n) =>
-      onPageExpr.endsWith("(") || onPageExpr.endsWith(",") ? `${onPageExpr}${n})` : `${onPageExpr}(${n})`;
     const btn = (n, label, aria, active = false) =>
       active
         ? `<span aria-current="page" aria-label="${aria}">${label}</span>`
-        : `<button type="button" aria-label="${aria}" ${n < 1 || n > last ? "disabled" : ""} onclick="${call(n)}">${label}</button>`;
+        : `<button type="button" aria-label="${aria}" ${n < 1 || n > last ? "disabled" : ""} data-click="${df.esc(onPage)}" ${df.args(...args, n)}>${label}</button>`;
     const start = last <= 7 || cur <= 4 ? 1 : Math.min(cur - 1, last - 4);
     const end = last <= 7 || cur >= last - 3 ? last : Math.max(5, cur + 1);
     const gap = '<span class="df-gap" aria-hidden="true">…</span>';
@@ -112,7 +117,7 @@ const df = {
     }
     box.style.width = width;
     box.innerHTML = `<div class="df-sheet-head"><h3 title="${df.esc(title)}">${df.esc(title)}</h3>
-      <button type="button" class="df-close" aria-label="关闭" onclick="this.closest('dialog').close()">${df.icon("close")}</button></div>
+      <button type="button" class="df-close" aria-label="关闭" data-click="closeDrawer">${df.icon("close")}</button></div>
       <div class="df-sheet-body">${bodyHtml}</div>`;
     if (!box.open) box.showModal();
     return box;
@@ -132,20 +137,15 @@ const df = {
     }
   },
 
-  getApiToken() {
-    try {
-      return (localStorage.getItem("pdl-api-token") || "").trim();
-    } catch {
-      return "";
-    }
-  },
+  getApiToken() { return apiToken; },
+  setApiToken(tok) { apiToken = String(tok ?? "").trim(); },
 
-  setApiToken(tok) {
-    const val = String(tok ?? "").trim();
-    try {
-      if (val) localStorage.setItem("pdl-api-token", val);
-      else localStorage.removeItem("pdl-api-token");
-    } catch {}
+  request(path, opts) {
+    const url = new URL(path, location.origin);
+    if (url.origin !== location.origin || !url.pathname.startsWith("/api/") || url.username || url.password) {
+      throw new Error("无效的 API 地址");
+    }
+    return fetch(url, { ...opts, redirect: "error", mode: "same-origin" });
   },
 
   authHeaders(extra = {}) {
@@ -159,7 +159,7 @@ const df = {
   },
 
   async download(url, fallbackName = "export.zip", _retried = false) {
-    const res = await fetch(url, { headers: df.authHeaders() });
+    const res = await df.request(url, { headers: df.authHeaders() });
     if (res.status === 401 && !_retried) {
       const entered = await df.promptApiToken();
       if (entered) return df.download(url, fallbackName, true);
@@ -170,7 +170,11 @@ const df = {
     }
     const cd = res.headers.get("Content-Disposition") || "";
     const m = cd.match(/filename="?([^";]+)"?/i);
-    const filename = m ? m[1] : fallbackName;
+    const utf8 = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    let filename = m ? m[1] : fallbackName;
+    if (utf8) {
+      try { filename = decodeURIComponent(utf8[1]); } catch {}
+    }
     const blob = await res.blob();
     const objUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -188,7 +192,7 @@ const df = {
 
     const run = async (retried = false) => {
       try {
-        const res = await fetch(url, {
+        const res = await df.request(url, {
           headers: df.authHeaders({ Accept: "text/event-stream" }),
           signal: ctrl.signal,
         });
@@ -246,7 +250,7 @@ const df = {
         <p>当前服务已启用 API Token 鉴权，请输入令牌以继续访问控制台。</p>
         <div style="margin:10px 0;"><input type="password" name="api_token" class="df-input" placeholder="输入 PDL_API_TOKEN" autocomplete="off" style="width:100%;" autofocus></div>
         <footer><button class="btn sm" value="cancel">取消</button>
-        <button class="btn sm primary" value="accept">保存并重试</button></footer></form>`;
+        <button class="btn sm primary" value="accept">重试（仅本页有效）</button></footer></form>`;
       document.body.append(box);
       const inp = box.querySelector('input[name="api_token"]');
       if (inp) inp.value = df.getApiToken();
@@ -274,7 +278,7 @@ const df = {
       if (token) headers.Authorization = `Bearer ${token}`;
     }
     const { _retriedAuth, ...fetchOpts } = opts;
-    const res = await fetch(path, {
+    const res = await df.request(path, {
       ...fetchOpts,
       headers,
     });

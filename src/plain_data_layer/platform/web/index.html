@@ -4,16 +4,6 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>plain-data-layer · 协作采集控制台</title>
-  <script>
-    (function () {
-      let mode = "light";
-      try {
-        const saved = localStorage.getItem("pdl-theme");
-        if (saved === "dark" || saved === "light") mode = saved;
-      } catch {}
-      document.documentElement.dataset.theme = mode;
-    })();
-  </script>
   <link rel="stylesheet" href="/assets/tokens.css" />
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
@@ -108,7 +98,7 @@
       </nav>
 
       <div class="df-rail-foot">
-        <button type="button" class="rail-pg-btn" onclick="switchView('services')" title="点击管理 PostgreSQL 连接与同步">
+        <button type="button" class="rail-pg-btn" data-click="switchView" data-args='["services"]' title="点击管理 PostgreSQL 连接与迁移预览">
           <span id="railPgDot" class="pg-dot warn"></span>
           <span id="railPgText">PG 检测中</span>
         </button>
@@ -135,29 +125,29 @@
         <div class="controls-bar">
           <!-- Pipelines bar -->
           <div id="pipePolicyBar" class="pipe-policy">
-            <select id="pipeMode" aria-label="跨源执行方式" onchange="setPipeMode(this.value)">
+            <select id="pipeMode" aria-label="跨源执行方式" data-change="setPipeModeFromInput">
               <option value="serial">跨源串行</option>
               <option value="concurrent">跨源并发</option>
             </select>
             <button type="button" class="btn sm" popovertarget="pipeSettings">
               <svg class="ico mini"><use href="#df-settings"/></svg> 执行设置
             </button>
-            <button type="button" id="stopAllBtn" class="btn sm danger" onclick="cancelAllPipelineRuns()" disabled>停止全部</button>
+            <button type="button" id="stopAllBtn" class="btn sm danger" data-click="cancelAllPipelineRuns" disabled>停止全部</button>
           </div>
           <!-- Nodes bar -->
           <div id="nodeControlsBar" class="row-gap hidden">
-            <button type="button" class="btn sm" onclick="openImportNodeDrawer()"><svg class="ico mini"><use href="#df-upload"/></svg>导入节点</button>
-            <button type="button" class="btn sm primary" onclick="openChainNodeDrawer()"><svg class="ico mini"><use href="#df-pair"/></svg>新建链式组合</button>
-            <button type="button" class="btn sm" onclick="reloadSingbox()">重载 sing-box</button>
+            <button type="button" class="btn sm" data-click="openImportNodeDrawer"><svg class="ico mini"><use href="#df-upload"/></svg>导入节点</button>
+            <button type="button" class="btn sm primary" data-click="openChainNodeDrawer"><svg class="ico mini"><use href="#df-pair"/></svg>新建链式组合</button>
+            <button type="button" class="btn sm" data-click="reloadSingbox">重载 sing-box</button>
           </div>
           <!-- Services bar -->
           <div id="serviceControlsBar" class="row-gap hidden">
-            <button type="button" class="btn sm" onclick="syncLocalToPg()"><svg class="ico mini"><use href="#df-db"/></svg>同步本地到 PG</button>
-            <button type="button" class="btn sm primary" onclick="openNewScheduleDrawer()"><svg class="ico mini"><use href="#df-add"/></svg>新建定时任务</button>
+            <button type="button" class="btn sm" data-click="previewLocalToPg"><svg class="ico mini"><use href="#df-db"/></svg>预览迁移差异</button>
+            <button type="button" class="btn sm primary" data-click="openNewScheduleDrawer"><svg class="ico mini"><use href="#df-add"/></svg>新建定时任务</button>
           </div>
           <!-- Orchestrations bar -->
           <div id="orchControlsBar" class="row-gap hidden">
-            <button type="button" class="btn sm primary" onclick="openNewOrchDrawer()"><svg class="ico mini"><use href="#df-add"/></svg>新建编排</button>
+            <button type="button" class="btn sm primary" data-click="openNewOrchDrawer"><svg class="ico mini"><use href="#df-add"/></svg>新建编排</button>
           </div>
           <button id="refreshBtn" class="btn sm" aria-label="刷新状态">
             <svg class="ico mini"><use href="#df-refresh"/></svg>刷新
@@ -172,8 +162,8 @@
         <div id="pipeSettings" class="pipe-options" popover>
           <h3>执行设置</h3>
           <div class="df-seg">
-            <button type="button" id="modeSerialBtn" class="active" onclick="setPipeMode('serial')">跨源串行</button>
-            <button type="button" id="modeConcBtn" onclick="setPipeMode('concurrent')">跨源并发</button>
+            <button type="button" id="modeSerialBtn" class="active" data-click="setPipeMode" data-args='["serial"]'>跨源串行</button>
+            <button type="button" id="modeConcBtn" data-click="setPipeMode" data-args='["concurrent"]'>跨源并发</button>
           </div>
           <div id="concGroup" class="df-field">
             <label for="maxWorkersInput">最大并发数据源数</label>
@@ -212,10 +202,10 @@
               <span id="batchBackendPill" class="pill">—</span>
             </div>
             <div class="filter-bar">
-              <select id="insFilterSource" onchange="insBatchPage=1; loadBatchesPage()" style="flex:1;min-width:90px;">
+              <select id="insFilterSource" data-change="resetBatches" style="flex:1;min-width:90px;">
                 <option value="">全部数据源</option>
               </select>
-              <select id="insFilterExit" onchange="insBatchPage=1; loadBatchesPage()" style="width:94px;">
+              <select id="insFilterExit" data-change="resetBatches" style="width:94px;">
                 <option value="">全部状态</option>
                 <option value="0">通过 (0)</option>
                 <option value="2">带告警放行 (2)</option>
@@ -241,17 +231,17 @@
             <div id="insBatchSummary" class="filter-bar muted-sm">请选择左侧批次查看覆盖率、缺失分类与记录明细。</div>
             <div class="filter-bar" style="padding-block:0;">
               <div class="df-tabs" style="width:100%;">
-                <button type="button" class="active" data-instab="records" onclick="switchInsTab('records')">清洗记录</button>
-                <button type="button" data-instab="fields" onclick="switchInsTab('fields')">字段与变更</button>
-                <button type="button" data-instab="pagination" onclick="switchInsTab('pagination')">分页决策</button>
-                <button type="button" data-instab="diag" onclick="switchInsTab('diag')">诊断与修复</button>
+                <button type="button" class="active" data-instab="records" data-click="switchInsTab" data-args='["records"]'>清洗记录</button>
+                <button type="button" data-instab="fields" data-click="switchInsTab" data-args='["fields"]'>字段与变更</button>
+                <button type="button" data-instab="pagination" data-click="switchInsTab" data-args='["pagination"]'>分页决策</button>
+                <button type="button" data-instab="diag" data-click="switchInsTab" data-args='["diag"]'>诊断与修复</button>
               </div>
             </div>
             <div id="ins-tab-records" class="subtab-panel active">
               <div class="filter-bar">
-                <input id="insRecSearch" type="search" placeholder="搜索记录 ID / 标题 / 字段值" oninput="debounceInsRecords()" style="flex:1;" />
+                <input id="insRecSearch" type="search" placeholder="搜索记录 ID / 标题 / 字段值" data-input="debounceInsRecords" style="flex:1;" />
                 <label class="inline-check muted-xs">
-                  <input id="insRecAnomOnly" type="checkbox" onchange="insRecPage=1; loadBatchRecordsPage()" />仅看异常
+                  <input id="insRecAnomOnly" type="checkbox" data-change="resetRecords" />仅看异常
                 </label>
               </div>
               <div class="df-table-wrap">
@@ -281,9 +271,9 @@
             </div>
             <div class="filter-bar" style="padding-block:0;">
               <div class="df-tabs" style="width:100%;">
-                <button type="button" class="active" data-provtab="record" onclick="switchProvTab('record')">记录与引用</button>
-                <button type="button" data-provtab="attempts" onclick="switchProvTab('attempts')">尝试链路</button>
-                <button type="button" data-provtab="raw" onclick="switchProvTab('raw')">原始响应</button>
+                <button type="button" class="active" data-provtab="record" data-click="switchProvTab" data-args='["record"]'>记录与引用</button>
+                <button type="button" data-provtab="attempts" data-click="switchProvTab" data-args='["attempts"]'>尝试链路</button>
+                <button type="button" data-provtab="raw" data-click="switchProvTab" data-args='["raw"]'>原始响应</button>
               </div>
             </div>
             <div id="prov-tab-record" class="subtab-panel active">
@@ -304,15 +294,15 @@
         <div class="wb-shell">
           <aside id="wbCurtain" class="df-card pane wb-curtain" aria-label="会话与操作栏">
             <div class="wb-curtain-actions">
-              <button type="button" id="openComposerBtn" class="btn primary sm wb-dispatch-btn" onclick="openWorkbenchComposerModal()">
+              <button type="button" id="openComposerBtn" class="btn primary sm wb-dispatch-btn" data-click="openWorkbenchComposerModal">
                 <svg class="ico mini"><use href="#df-bot"/></svg>
                 <span id="openComposerBtnLabel">任务派发</span>
               </button>
               <div class="wb-curtain-btn-row">
-                <button type="button" id="wbNewSessBtn" class="btn sm" onclick="createNewAgentSession()">
+                <button type="button" id="wbNewSessBtn" class="btn sm" data-click="createNewAgentSession">
                   <svg class="ico mini"><use href="#df-add"/></svg>新建会话
                 </button>
-                <button type="button" id="wbRefreshBtn" class="btn sm" onclick="refreshAll(true)">
+                <button type="button" id="wbRefreshBtn" class="btn sm" data-click="refreshAll" data-args='[true]'>
                   <svg class="ico mini"><use href="#df-refresh"/></svg>刷新
                 </button>
               </div>
@@ -337,7 +327,7 @@
                   <button type="button" id="deleteAgentSessBtn" class="btn xs">删除会话</button>
                   <div class="del-hover-pop" role="menu" aria-label="删除会话确认">
                     <span class="muted-xs">删除当前会话？</span>
-                    <button type="button" class="btn xs danger" onclick="deleteCurrentAgentSessionNow()">确认删除</button>
+                    <button type="button" class="btn xs danger" data-click="deleteCurrentAgentSessionNow">确认删除</button>
                   </div>
                 </div>
               </div>
@@ -373,7 +363,7 @@
                     <h2>子会话</h2>
                     <span id="subActiveBadge" class="pill">等待派发</span>
                   </div>
-                  <button type="button" class="btn xs" onclick="openHandoffFilesModal()">交接文件</button>
+                  <button type="button" class="btn xs" data-click="openHandoffFilesModal">交接文件</button>
                 </div>
                 <div id="subSessionTabs" class="sub-tabs"></div>
                 <div id="subChatFeed" class="pane-scroll chat-feed"></div>
@@ -394,8 +384,8 @@
               <span class="pill" id="orchTotalPill">0</span>
             </div>
             <div class="filter-bar">
-              <input id="orchSearchInput" type="search" placeholder="搜索编排名称或 ID" oninput="orchPage=1; renderOrchList()" style="flex:1;min-width:90px;" />
-              <select id="orchCatFilter" onchange="orchPage=1; renderOrchList()" style="width:94px;">
+              <input id="orchSearchInput" type="search" placeholder="搜索编排名称或 ID" data-input="resetOrchList" style="flex:1;min-width:90px;" />
+              <select id="orchCatFilter" data-change="resetOrchList" style="width:94px;">
                 <option value="all">全部</option>
                 <option value="builtin">系统沉淀</option>
                 <option value="custom_only">自定义</option>
@@ -413,22 +403,22 @@
                 <span id="orchCanvasBadge" class="pill hidden"></span>
               </div>
               <div class="row-gap">
-                <button type="button" id="orchSaveBtn" class="btn xs primary" onclick="saveCurrentOrch()" disabled>保存编排</button>
-                <button type="button" id="orchCloneBtn" class="btn xs" onclick="cloneCurrentOrch()" disabled>克隆</button>
-                <button type="button" id="orchResetBtn" class="btn xs hidden" onclick="resetCurrentOrch()">恢复默认</button>
-                <button type="button" id="orchDeleteBtn" class="btn xs danger hidden" onclick="deleteCurrentOrch()">删除</button>
+                <button type="button" id="orchSaveBtn" class="btn xs primary" data-click="saveCurrentOrch" disabled>保存编排</button>
+                <button type="button" id="orchCloneBtn" class="btn xs" data-click="cloneCurrentOrch" disabled>克隆</button>
+                <button type="button" id="orchResetBtn" class="btn xs hidden" data-click="resetCurrentOrch">恢复默认</button>
+                <button type="button" id="orchDeleteBtn" class="btn xs danger hidden" data-click="deleteCurrentOrch">删除</button>
               </div>
             </div>
             <div id="orchMetaBar" class="filter-bar" style="gap:8px;">
-              <input id="orchMetaName" type="text" placeholder="编排名称" style="width:170px;" oninput="if(orchDraft){orchDraft.name=this.value;markOrchDirty();}" />
-              <input id="orchMetaDesc" type="text" placeholder="编排说明" style="flex:1;min-width:120px;" oninput="if(orchDraft){orchDraft.description=this.value;markOrchDirty();}" />
-              <label class="inline-check muted-xs"><input id="orchMetaEnabled" type="checkbox" onchange="if(orchDraft){orchDraft.enabled=this.checked;markOrchDirty();}" />启用</label>
+              <input id="orchMetaName" type="text" placeholder="编排名称" style="width:170px;" data-input="setOrchName" />
+              <input id="orchMetaDesc" type="text" placeholder="编排说明" style="flex:1;min-width:120px;" data-input="setOrchDescription" />
+              <label class="inline-check muted-xs"><input id="orchMetaEnabled" type="checkbox" data-change="setOrchEnabled" />启用</label>
             </div>
             <div id="orchFlowCanvas" class="pane-scroll orch-flow"></div>
             <div class="filter-bar" style="border-top:1px solid var(--df-line);border-bottom:0;gap:6px;flex-wrap:wrap;">
               <span class="muted-xs" style="font-weight:600;">+ 添加环节：</span>
               <select id="orchAddRoleSelect" style="min-width:150px;"></select>
-              <button type="button" class="btn xs" onclick="addOrchStepFromSelect()">追加到末尾</button>
+              <button type="button" class="btn xs" data-click="addOrchStepFromSelect">追加到末尾</button>
               <span id="orchDirtyPill" class="pill pill-warn hidden" style="margin-left:auto;">未保存修改</span>
             </div>
           </div>
@@ -437,9 +427,9 @@
           <div class="df-card pane">
             <div class="filter-bar" style="padding-block:0;">
               <div class="df-tabs" style="width:100%;">
-                <button type="button" class="active" data-orchtab="step" onclick="switchOrchTab('step')">环节属性</button>
-                <button type="button" data-orchtab="prompt" onclick="switchOrchTab('prompt')">提问模板</button>
-                <button type="button" data-orchtab="run" onclick="switchOrchTab('run')">运行编排</button>
+                <button type="button" class="active" data-orchtab="step" data-click="switchOrchTab" data-args='["step"]'>环节属性</button>
+                <button type="button" data-orchtab="prompt" data-click="switchOrchTab" data-args='["prompt"]'>提问模板</button>
+                <button type="button" data-orchtab="run" data-click="switchOrchTab" data-args='["run"]'>运行编排</button>
               </div>
             </div>
             <div id="orch-tab-step" class="subtab-panel active">
@@ -460,8 +450,8 @@
         <div id="nodeMetrics" class="df-metrics"></div>
         <div class="df-card pane">
           <div class="filter-bar">
-            <input id="nodeSearchInput" type="search" placeholder="搜索节点 ID、名称或地址" oninput="nodePage=1; renderNodes()" style="width:240px;" />
-            <select id="nodeModeFilter" onchange="nodePage=1; renderNodes()">
+            <input id="nodeSearchInput" type="search" placeholder="搜索节点 ID、名称或地址" data-input="resetNodes" style="width:240px;" />
+            <select id="nodeModeFilter" data-change="resetNodes">
               <option value="">全部模式</option>
               <option value="direct">直连 (direct)</option>
               <option value="proxy">HTTP 代理 (proxy)</option>
@@ -488,9 +478,9 @@
         <div id="svcMetrics" class="df-metrics six"></div>
         <div class="df-tabbar">
           <div class="df-tabs">
-            <button type="button" class="active" data-svctab="pg" onclick="switchSvcTab('pg')">PostgreSQL 与基础服务</button>
-            <button type="button" data-svctab="schedules" onclick="switchSvcTab('schedules')">定时任务 <span class="df-count" id="svcSchCount">0</span></button>
-            <button type="button" data-svctab="history" onclick="switchSvcTab('history')">执行历史</button>
+            <button type="button" class="active" data-svctab="pg" data-click="switchSvcTab" data-args='["pg"]'>PostgreSQL 与基础服务</button>
+            <button type="button" data-svctab="schedules" data-click="switchSvcTab" data-args='["schedules"]'>定时任务 <span class="df-count" id="svcSchCount">0</span></button>
+            <button type="button" data-svctab="history" data-click="switchSvcTab" data-args='["history"]'>执行历史</button>
           </div>
           <span id="svcDbBackendBadge" class="pill">—</span>
         </div>
@@ -523,16 +513,16 @@
                     <span class="inline-check"><input id="pgEnabled" type="checkbox" checked />启用 PostgreSQL 后端</span>
                   </label>
                   <div class="wide row-gap" style="margin-top:4px;">
-                    <button type="button" class="btn sm" onclick="testPgConnection()">测试连接</button>
+                    <button type="button" class="btn sm" data-click="testPgConnection">测试连接</button>
                     <button type="submit" class="btn sm primary">保存并重连</button>
-                    <button type="button" class="btn sm" onclick="syncLocalToPg()">同步本地数据至 PG</button>
+                    <button type="button" class="btn sm" data-click="previewLocalToPg">预览迁移差异（只读）</button>
                   </div>
                 </form>
                 <div class="stack-xs" style="margin-top:6px;">
                   <div class="muted-xs" style="font-weight:600;">使用 Docker Compose 一键启动本地 PostgreSQL：</div>
                   <div class="cmd-copy-row">
                     <pre class="code-box">docker compose up -d postgres</pre>
-                    <button type="button" class="btn xs" onclick="df.copy('docker compose up -d postgres', this)">复制</button>
+                    <button type="button" class="btn xs" data-click="copyCompose">复制</button>
                   </div>
                 </div>
               </div>
@@ -541,7 +531,8 @@
             <div class="df-card pane">
               <div class="pane-head">
                 <h2>数据库表概览与行数</h2>
-                <button type="button" class="btn xs" onclick="refreshDbStatus()">刷新状态</button>
+                <button type="button" class="btn xs" data-click="reconnectDb">重连原库</button>
+                <button type="button" class="btn xs" data-click="refreshDbStatus">刷新状态</button>
               </div>
               <div class="df-table-wrap">
                 <table class="df-table">
@@ -558,7 +549,7 @@
           <div class="df-card pane">
             <div class="pane-head">
               <h2>流水线定时任务（Cron · UTC+8）</h2>
-              <button type="button" class="btn sm primary" onclick="openNewScheduleDrawer()"><svg class="ico mini"><use href="#df-add"/></svg>新建定时任务</button>
+              <button type="button" class="btn sm primary" data-click="openNewScheduleDrawer"><svg class="ico mini"><use href="#df-add"/></svg>新建定时任务</button>
             </div>
             <div class="df-table-wrap">
               <table class="df-table">
@@ -574,20 +565,20 @@
         <div id="svc-tab-history" class="subtab-panel">
           <div class="df-card pane">
             <div class="filter-bar">
-              <select id="histSourceFilter" onchange="histPage=1; loadHistoryPage()"><option value="">全部数据源</option></select>
-              <select id="histModeFilter" onchange="histPage=1; loadHistoryPage()">
+              <select id="histSourceFilter" data-change="resetHistory"><option value="">全部数据源</option></select>
+              <select id="histModeFilter" data-change="resetHistory">
                 <option value="">全部模式</option>
                 <option value="run">formal run</option>
                 <option value="trial">trial</option>
                 <option value="replay">replay</option>
               </select>
-              <select id="histExitFilter" onchange="histPage=1; loadHistoryPage()">
+              <select id="histExitFilter" data-change="resetHistory">
                 <option value="">全部退出码</option>
                 <option value="0">通过 (0)</option>
                 <option value="2">带告警放行 (2)</option>
                 <option value="3">执行失败 (3)</option>
               </select>
-              <input id="histSearchInput" type="search" placeholder="搜索 run_id / label" oninput="debounceHist()" style="flex:1;min-width:140px;" />
+              <input id="histSearchInput" type="search" placeholder="搜索 run_id / label" data-input="debounceHist" style="flex:1;min-width:140px;" />
             </div>
             <div class="df-table-wrap">
               <table class="df-table">
@@ -627,9 +618,9 @@
         <div id="subtab-cfg-custom" class="subtab-panel">
           <div class="df-card pane">
             <div class="filter-bar">
-              <input id="customAgentSearch" type="search" placeholder="搜索自定义 Agent ID 或名称" oninput="customAgentPage=1; renderCustomAgents()" style="width:240px;" />
+              <input id="customAgentSearch" type="search" placeholder="搜索自定义 Agent ID 或名称" data-input="resetCustomAgents" style="width:240px;" />
               <span class="muted-xs" style="margin-left:auto;">严格受 Sandbox 沙箱约束 · 可继承主控模型或单独覆盖</span>
-              <button type="button" class="btn primary sm" onclick="openCustomAgentDrawer()">+ 新建个性化 Agent</button>
+              <button type="button" class="btn primary sm" data-click="openCustomAgentDrawer">+ 新建个性化 Agent</button>
             </div>
             <div class="df-table-wrap">
               <table class="df-table">
@@ -646,12 +637,12 @@
             <div class="pane-head">
               <div class="row-gap">
                 <h2>系统提示词版本</h2>
-                <select id="promptRoleSelect"></select>
+                <select id="promptRoleSelect" data-change="renderPromptEditor"></select>
                 <span id="promptMeta" class="muted-xs"></span>
               </div>
               <div class="row-gap">
                 <input id="promptNote" type="text" placeholder="版本变更说明" style="width:180px;" />
-                <button class="btn primary sm" onclick="savePrompt()">以设计者身份启用新版</button>
+                <button class="btn primary sm" data-click="savePrompt">以设计者身份启用新版</button>
               </div>
             </div>
             <div class="pane-scroll" style="display:flex;flex-direction:column;">
@@ -663,13 +654,13 @@
         <div id="subtab-cfg-templates" class="subtab-panel">
           <div class="df-card pane">
             <div class="filter-bar">
-              <select id="templateRoleSelect"></select>
-              <select id="templateKindFilter" onchange="tplPage=1; renderTemplates()">
+              <select id="templateRoleSelect" data-change="resetTemplates"></select>
+              <select id="templateKindFilter" data-change="resetTemplates">
                 <option value="">全部类型</option>
                 <option value="basic">basic 基础模板</option>
                 <option value="composite">composite 组合模板</option>
               </select>
-              <input id="templateSearchInput" type="search" placeholder="搜索模板名称或摘要" oninput="tplPage=1; renderTemplates()" style="flex:1;max-width:260px;" />
+              <input id="templateSearchInput" type="search" placeholder="搜索模板名称或摘要" data-input="resetTemplates" style="flex:1;max-width:260px;" />
               <span class="muted-xs" style="margin-left:auto;">独立单测门禁 · 入库不覆盖旧版本</span>
             </div>
             <div class="df-table-wrap">
@@ -692,7 +683,7 @@
         <h3 id="wbComposerTitle">任务派发</h3>
         <span id="wbOrchLockBadge" class="pill">开始前可选</span>
       </div>
-      <button type="button" class="df-close" aria-label="关闭任务派发" onclick="closeWorkbenchComposerModal()">
+      <button type="button" class="df-close" aria-label="关闭任务派发" data-click="closeWorkbenchComposerModal">
         <svg class="ico mini"><use href="#df-close"/></svg>
       </button>
     </div>
@@ -704,10 +695,10 @@
             <label class="inline-check muted-xs">
               <input id="inUseLlm" type="checkbox" checked /><span>启用 LLM</span>
             </label>
-            <button type="button" class="df-link-btn" onclick="closeWorkbenchComposerModal(); switchView('orchestrations')" title="前往编排设计器编辑提问模板">管理编排</button>
+            <button type="button" class="df-link-btn" data-click="manageOrch" title="前往编排设计器编辑提问模板">管理编排</button>
           </div>
         </div>
-        <select id="wbOrchSelect" aria-label="选择会话编排" onchange="onWorkbenchOrchChange(this.value)"></select>
+        <select id="wbOrchSelect" aria-label="选择会话编排" data-change="onWorkbenchOrchChangeFromInput"></select>
         <div id="wbOrchStepChips" class="wb-step-chips"></div>
       </div>
       <div class="pane-scroll composer-body">
@@ -717,9 +708,9 @@
       <div class="composer-foot">
         <div id="taskHint" class="muted-xs composer-hint"></div>
         <div class="composer-actions">
-          <button type="button" id="previewTargetBtn" class="btn xs" onclick="previewTarget()">预览 target</button>
+          <button type="button" id="previewTargetBtn" class="btn xs" data-click="previewTarget">预览 target</button>
           <button type="button" id="taskResetBtn" class="btn xs">清空</button>
-          <button type="button" class="btn xs" style="margin-left:auto;" onclick="closeWorkbenchComposerModal()">取消</button>
+          <button type="button" class="btn xs" style="margin-left:auto;" data-click="closeWorkbenchComposerModal">取消</button>
           <button type="submit" id="intakeSubmitBtn" class="btn primary sm">提交到主会话</button>
         </div>
       </div>
@@ -730,7 +721,7 @@
   <div id="toast" class="toast" popover="manual">
     <span class="df-symbol"></span>
     <span role="status" aria-live="polite"></span>
-    <button type="button" class="df-close" aria-label="关闭提示" onclick="try{this.parentElement.hidePopover()}catch{this.parentElement.classList.remove('fallback-open')}">
+    <button type="button" class="df-close" aria-label="关闭提示" data-click="dismissToast">
       <svg class="ico mini"><use href="#df-close"/></svg>
     </button>
   </div>

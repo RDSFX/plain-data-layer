@@ -484,7 +484,10 @@ function updateRailPgBadge(db) {
     txt.textContent = "PG 未知";
     return;
   }
-  if (db.connected) {
+  if (db.read_only || db.backend === "json_read_only") {
+    dot.className = "pg-dot warn";
+    txt.textContent = "JSON 缓存（只读）";
+  } else if (db.connected) {
     dot.className = "pg-dot ok";
     txt.textContent = `PG 已连接 (${db.latency_ms ?? 0}ms)`;
   } else if (!db.enabled) {
@@ -492,7 +495,7 @@ function updateRailPgBadge(db) {
     txt.textContent = "PG 已禁用 (JSON)";
   } else {
     dot.className = "pg-dot warn";
-    txt.textContent = "PG 离线 (回退)";
+    txt.textContent = "PG 离线";
   }
 }
 
@@ -600,7 +603,7 @@ function renderPipelineMetrics(st) {
     ["记录总数", df.num(totalRecords), "layers"],
     ["运行中", runningCnt, "pulse", runningCnt > 0 ? "blue" : ""],
     ["体检正常", okCnt, "ok", "green"],
-    ["需关注", attnCnt, "warn", "amber", "", `id="attentionMetric" aria-pressed="${pipeState.attentionOnly}" onclick="togglePipeAttention()"`],
+    ["需关注", attnCnt, "warn", "amber", "", `id="attentionMetric" aria-pressed="${pipeState.attentionOnly}" data-click="togglePipeAttention"`],
   ]);
 }
 
@@ -632,7 +635,7 @@ function renderPipeChooser(list) {
     .map(
       (d) => `<div class="pipe-choice">
         <label>
-          <input type="checkbox" ${pipeState.hiddenDomains.has(d.domain) ? "" : "checked"} onchange="toggleDomainVisible('${df.esc(d.domain)}', this.checked)" />
+          <input type="checkbox" ${pipeState.hiddenDomains.has(d.domain) ? "" : "checked"} data-change="toggleDomainVisibleFromInput" ${df.args(d.domain)} />
           <span class="truncate">${df.esc(d.name)}</span>
           <span class="df-count">${(d.sources || []).length}</span>
         </label>
@@ -715,15 +718,15 @@ function renderPipelines(st) {
       pipeState.attentionOnly ? "当前未发现带告警或执行失败的渠道。" : "前往 Agent 协作台接入新数据源即可在流水线查看。",
       pipeState.attentionOnly ? "ok" : "db",
       pipeState.attentionOnly
-        ? '<button type="button" class="btn sm" onclick="togglePipeAttention()">清除筛选</button>'
-        : '<button type="button" class="btn sm primary" onclick="switchView(\'workbench\')">前往 Agent 协作台</button>'
+        ? '<button type="button" class="btn sm" data-click="togglePipeAttention">清除筛选</button>'
+        : `<button type="button" class="btn sm primary" data-click="switchView" ${df.args('workbench')}>前往 Agent 协作台</button>`
     )}</div>`;
     return;
   }
 
   const schList = st.schedules || [];
   const attnBar = pipeState.attentionOnly
-    ? `<div class="df-notice attention-bar"><span>仅显示带告警与执行失败的数据源</span><button type="button" class="btn xs" onclick="togglePipeAttention()">清除筛选</button></div>`
+    ? `<div class="df-notice attention-bar"><span>仅显示带告警与执行失败的数据源</span><button type="button" class="btn xs" data-click="togglePipeAttention">清除筛选</button></div>`
     : "";
 
   const expandedPipeCount = visibleDomains.filter((d) => !(overview && pipeState.foldedDomains.has(d.domain))).length || 1;
@@ -755,9 +758,9 @@ function renderPipelines(st) {
                 const m = sourceMetrics(s);
                 const attn = needsAttention(s);
                 const mono = (s.name || s.source_id || "?").slice(0, 1).toUpperCase();
-                const openAttr = `onclick="openPipeDrawer('${df.esc(domId)}','${df.esc(s.source_id)}')"`;
+                const openAttr = `data-click="openPipeDrawer" ${df.args(domId, s.source_id)}`;
                 return `<tr class="${attn ? "alert-row" : ""}">
-                  <td style="width:36px;text-align:center;"><input type="checkbox" ${busy ? "disabled" : ""} ${selected.has(s.source_id) ? "checked" : ""} onchange="togglePipeSource('${df.esc(domId)}','${df.esc(s.source_id)}',this.checked)" /></td>
+                  <td style="width:36px;text-align:center;"><input type="checkbox" ${busy ? "disabled" : ""} ${selected.has(s.source_id) ? "checked" : ""} data-change="togglePipeSourceFromInput" ${df.args(domId, s.source_id)} /></td>
                   <td>
                     <button type="button" class="pipe-name" ${openAttr}>
                       <b class="${domId === "news" ? "news" : ""}">${df.esc(mono)}</b>
@@ -774,8 +777,8 @@ function renderPipelines(st) {
                   <td class="muted-xs">${df.esc(df.time(m.evalAt, true))}</td>
                   <td class="act">
                     <div class="pipe-tools">
-                      <button type="button" class="blue" ${busy || m.running ? "disabled" : ""} onclick="runSourceNow('${df.esc(s.source_id)}')" title="单跑采集">${df.icon("play", true)}</button>
-                      ${m.batch ? `<button type="button" onclick="openBatchInInspector('${df.esc(m.batch.run_id)}')">体检</button>` : ""}
+                      <button type="button" class="blue" ${busy || m.running ? "disabled" : ""} data-click="runSourceNow" ${df.args(s.source_id)} title="单跑采集">${df.icon("play", true)}</button>
+                      ${m.batch ? `<button type="button" data-click="openBatchInInspector" ${df.args(m.batch.run_id)}>体检</button>` : ""}
                       <button type="button" ${openAttr} title="详情与版本切换">${df.icon("more", true)}</button>
                     </div>
                   </td>
@@ -785,21 +788,21 @@ function renderPipelines(st) {
           : `<tr><td colspan="8">${df.empty("本大类暂无数据源", "可通过 Agent 协作台接入新数据源。", "db")}</td></tr>`;
 
         const progBar = prog
-          ? `<div class="df-notice"><span>执行中 · ${prog.completed}/${prog.total}</span><div class="row-gap"><progress max="${prog.total || 1}" value="${prog.completed}"></progress><button type="button" class="btn xs danger" onclick="cancelDomainRun('${df.esc(domId)}')">停止</button></div></div>`
+          ? `<div class="df-notice"><span>执行中 · ${prog.completed}/${prog.total}</span><div class="row-gap"><progress max="${prog.total || 1}" value="${prog.completed}"></progress><button type="button" class="btn xs danger" data-click="cancelDomainRun" ${df.args(domId)}>停止</button></div></div>`
           : "";
 
         return `<section class="pipe-group${folded ? " folded" : ""}">
           <div class="pipe-head">
             <div class="row-gap">
-              <button type="button" class="pipe-fold" aria-expanded="${!folded}" onclick="togglePipeGroup('${df.esc(domId)}')">
+              <button type="button" class="pipe-fold" aria-expanded="${!folded}" data-click="togglePipeGroup" ${df.args(domId)}>
                 ${df.icon("down", true)}${df.esc(d.name)} <span class="df-count">${visibleSrcs.length}</span>
               </button>
               <span class="muted-xs">${df.num(releasedRecords)} 条已放行 · ${domSchedules} 个定时</span>
-              <button type="button" class="df-link-btn" onclick="openAggDrawer('${df.esc(domId)}')">聚合看板 ${df.icon("up", true)}</button>
+              <button type="button" class="df-link-btn" data-click="openAggDrawer" ${df.args(domId)}>聚合看板 ${df.icon("up", true)}</button>
             </div>
             <div class="row-gap">
-              <button type="button" class="btn sm" onclick="openNewScheduleDrawer('${df.esc(domId)}')">${df.icon("cal", true)}定时</button>
-              <button type="button" class="btn sm primary" ${busy || !visibleSrcs.length ? "disabled" : ""} onclick="runDomainPipelines('${df.esc(domId)}')">
+              <button type="button" class="btn sm" data-click="openNewScheduleDrawer" ${df.args(domId)}>${df.icon("cal", true)}定时</button>
+              <button type="button" class="btn sm primary" ${busy || !visibleSrcs.length ? "disabled" : ""} data-click="runDomainPipelines" ${df.args(domId)}>
                 ${df.icon("play", true)}执行${checkedInView ? "已选" : "全部"} (${checkedInView || visibleSrcs.length})
               </button>
             </div>
@@ -809,7 +812,7 @@ function renderPipelines(st) {
             <table class="df-table">
               <thead>
                 <tr>
-                  <th style="width:36px;text-align:center;"><input type="checkbox" ${busy || !visibleSrcs.length ? "disabled" : ""} ${checkedInView && checkedInView === visibleSrcs.length ? "checked" : ""} onchange="togglePipeSelectAll('${df.esc(domId)}',this.checked)" /></th>
+                  <th style="width:36px;text-align:center;"><input type="checkbox" ${busy || !visibleSrcs.length ? "disabled" : ""} ${checkedInView && checkedInView === visibleSrcs.length ? "checked" : ""} data-change="togglePipeSelectAllFromInput" ${df.args(domId)} /></th>
                   <th>数据源</th>
                   <th class="num">记录数</th>
                   <th>体检</th>
@@ -822,7 +825,7 @@ function renderPipelines(st) {
               <tbody>${rowsHtml}</tbody>
             </table>
           </div>
-          ${df.pager(visibleSrcs.length, page, pipePageSize, `setPipePage('${df.esc(domId)}',`, "个数据源")}
+          ${df.pager(visibleSrcs.length, page, pipePageSize, "setPipePage", "个数据源", false, domId)}
         </section>`;
       })
       .join("");
@@ -853,7 +856,7 @@ function openPipeDrawer(domain, sid) {
     <div class="drawer-kv"><small>流程版本</small>
       <span class="row-gap">
         <select id="drawerVerSelect" style="min-height:28px;">${verOpts}</select>
-        <button type="button" class="btn xs" onclick="switchSourceVersion('${df.esc(sid)}')">切换</button>
+        <button type="button" class="btn xs" data-click="switchSourceVersion" ${df.args(sid)}>切换</button>
       </span>
     </div>
     <div class="drawer-kv"><small>已放行批次</small><span class="df-id">${df.esc(s.active_batch_id || "无")}</span></div>
@@ -865,10 +868,10 @@ function openPipeDrawer(domain, sid) {
       <div class="muted-xs">正在加载分页决策预估...</div>
     </div>
     <div class="row-gap" style="margin-top:8px;">
-      <button type="button" class="btn sm primary" onclick="df.el('pipeDrawer').close(); runSourceNow('${df.esc(sid)}')">${df.icon("play", true)}单跑采集</button>
-      ${m.batch ? `<button type="button" class="btn sm" onclick="df.el('pipeDrawer').close(); openBatchInInspector('${df.esc(m.batch.run_id)}')">体检与溯源</button>` : ""}
-      <button type="button" class="btn sm" onclick="df.download('/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}', '${df.esc(sid)}_${df.esc(s.active_version || "v1")}.zip').catch((e) => df.toast(e.message, true))">导出包 (.zip)</button>
-      ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" onclick="df.el('pipeDrawer').close(); initiateRevision('${df.esc(sid)}','${df.esc(m.batch.run_id)}')">人工修正</button>` : ""}
+      <button type="button" class="btn sm primary" data-click="runDrawerSource" ${df.args(sid)}>${df.icon("play", true)}单跑采集</button>
+      ${m.batch ? `<button type="button" class="btn sm" data-click="inspectDrawerBatch" ${df.args(m.batch.run_id)}>体检与溯源</button>` : ""}
+      <button type="button" class="btn sm" data-click="downloadSource" ${df.args(sid, s.active_version || "v1")}>导出包 (.zip)</button>
+      ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" data-click="reviseDrawerSource" ${df.args(sid, m.batch.run_id)}>人工修正</button>` : ""}
     </div>`
   );
   loadDrawerPaginationPreview(sid);
@@ -900,7 +903,7 @@ async function loadDrawerPaginationPreview(sid) {
           </div>
         </div>
         <div class="row-gap" style="margin-top:8px;">
-          <button type="button" class="btn xs primary" onclick="saveSourcePaginationConfig('${df.esc(sid)}')">保存分页配置</button>
+          <button type="button" class="btn xs primary" data-click="saveSourcePaginationConfig" ${df.args(sid)}>保存分页配置</button>
         </div>
       </div>`;
   } catch (err) {
@@ -950,10 +953,10 @@ async function loadAggDrawerPage(page = 1) {
       const rows = (pairs || [])
         .slice(0, 4)
         .map(
-          ([k, v]) => `<div class="bar-row"><span class="truncate" style="width:54px;">${df.esc(k)}</span><div class="bar-fill" style="width:${Math.round((v / maxv) * 60)}px;"></div><span class="muted-xs">${v}</span></div>`
+          ([k, v]) => `<div class="bar-row"><span class="truncate" style="width:54px;">${df.esc(k)}</span><div class="bar-fill" style="width:${Math.round((v / maxv) * 60)}px;"></div><span class="muted-xs">${df.esc(v)}</span></div>`
         )
         .join("");
-      return `<div class="agg-stat"><div class="agg-stat-title">${title}</div>${rows || '<div class="muted-xs">暂无</div>'}</div>`;
+      return `<div class="agg-stat"><div class="agg-stat-title">${df.esc(title)}</div>${rows || '<div class="muted-xs">暂无</div>'}</div>`;
     };
     const items = data.items || [];
     const rowsHtml = items.length
@@ -974,9 +977,9 @@ async function loadAggDrawerPage(page = 1) {
       `聚合看板 · ${aggState.domain}（共 ${df.num(data.total_records)} 条）`,
       `
       <div class="row-gap">
-        <button type="button" class="btn xs ${aggState.domain === "recruitment" ? "primary" : ""}" onclick="openAggDrawer('recruitment')">招聘职位</button>
-        <button type="button" class="btn xs ${aggState.domain === "news" ? "primary" : ""}" onclick="openAggDrawer('news')">新闻快讯</button>
-        <input type="search" id="aggSearchInput" value="${df.esc(aggState.q)}" placeholder="过滤关键词/标题" style="margin-left:auto;width:170px;" onkeydown="if(event.key==='Enter'){aggState.q=this.value.trim();loadAggDrawerPage(1);}" />
+        <button type="button" class="btn xs ${aggState.domain === "recruitment" ? "primary" : ""}" data-click="openAggDrawer" ${df.args('recruitment')}>招聘职位</button>
+        <button type="button" class="btn xs ${aggState.domain === "news" ? "primary" : ""}" data-click="openAggDrawer" ${df.args('news')}>新闻快讯</button>
+        <input type="search" id="aggSearchInput" value="${df.esc(aggState.q)}" placeholder="过滤关键词/标题" style="margin-left:auto;width:170px;" data-keydown="searchAggregate" />
       </div>
       <div class="agg-bars-grid">
         ${makeBars("按数据源", dims.by_source)}
@@ -1144,7 +1147,7 @@ async function loadBatchesPage(page = insBatchPage) {
     df.el("batchList").innerHTML = items.length
       ? items
           .map(
-            (b) => `<div class="batch-item ${selectedBatchId === b.run_id ? "selected" : ""}" onclick="loadBatchDetail('${df.esc(b.run_id)}')">
+            (b) => `<div class="batch-item ${selectedBatchId === b.run_id ? "selected" : ""}" data-click="loadBatchDetail" ${df.args(b.run_id)}>
               <div class="batch-item-top">
                 <strong class="truncate">${df.esc(b.source_id)} <span class="muted-xs">${df.esc(b.flow_version)}</span></strong>
                 ${exitStatusHtml(b.exit_code)}
@@ -1177,20 +1180,22 @@ async function loadBatchDetail(runId) {
 
     const revBtn = df.el("initiateRevisionBtn");
     revBtn.disabled = false;
-    revBtn.onclick = () => initiateRevision(runMeta.source_id, runMeta.run_id);
+    revBtn.dataset.click = "initiateRevision";
+    revBtn.dataset.args = JSON.stringify([runMeta.source_id, runMeta.run_id]);
 
     const repBtn = df.el("replayBatchBtn");
     repBtn.disabled = false;
-    repBtn.onclick = () => replayBatch(runMeta.source_id, runMeta.run_id);
+    repBtn.dataset.click = "replayBatch";
+    repBtn.dataset.args = revBtn.dataset.args;
 
     df.el("insBatchSummary").innerHTML = `
       ${exitStatusHtml(q.exit_code)}
-      <span class="pill">任务 ${q.logical_tasks ?? 0}</span>
-      <span class="pill">尝试 ${q.attempts ?? 0}</span>
-      <span class="pill">恢复 ${q.recovered_timeouts ?? 0}</span>
-      <span class="pill">唯一 ${q.unique_records ?? 0}</span>
+      <span class="pill">任务 ${df.esc(q.logical_tasks ?? 0)}</span>
+      <span class="pill">尝试 ${df.esc(q.attempts ?? 0)}</span>
+      <span class="pill">恢复 ${df.esc(q.recovered_timeouts ?? 0)}</span>
+      <span class="pill">唯一 ${df.esc(q.unique_records ?? 0)}</span>
       <span class="pill">耗时 ${df.duration(runMeta.duration_ms)}</span>
-      <span class="pill">模型 ${runMeta.model_calls ?? 0}</span>
+      <span class="pill">模型 ${df.esc(runMeta.model_calls ?? 0)}</span>
     `;
 
     // Fields & Changes tab
@@ -1252,7 +1257,7 @@ async function loadBatchRecordsPage(page = insRecPage) {
               <td class="truncate" style="max-width:170px;">${df.esc(r.title || r.name || rid)}</td>
               <td class="muted-xs truncate" style="max-width:100px;">${df.esc(loc)}</td>
               <td class="num">${hasAnom ? df.status("异常", "amber") : df.status("正常", "green")}</td>
-              <td class="act"><button type="button" class="btn xs" onclick="loadProvenance('${df.esc(selectedBatchId)}','${df.esc(rid)}')">溯源</button></td>
+              <td class="act"><button type="button" class="btn xs" data-click="loadProvenance" ${df.args(selectedBatchId, rid)}>溯源</button></td>
             </tr>`;
           })
           .join("")
@@ -1330,8 +1335,8 @@ function initiateRevision(sourceId, batchId) {
        <textarea id="revIssueInput" rows="4">核查异常缺失字段并离线重放修正</textarea>
      </label>
      <div class="row-gap">
-       <button type="button" class="btn sm primary" onclick="submitRevision('${df.esc(sourceId)}','${df.esc(batchId)}')">创建修正会话</button>
-       <button type="button" class="btn sm" onclick="df.el('revDrawer').close()">取消</button>
+       <button type="button" class="btn sm primary" data-click="submitRevision" ${df.args(sourceId, batchId)}>创建修正会话</button>
+       <button type="button" class="btn sm" data-click="closeRevision">取消</button>
      </div>`
   );
 }
@@ -1389,7 +1394,7 @@ function renderPromptTemplateFields(container, tpl, idPrefix) {
       const defVal = f.default ?? "";
       const ph = df.esc(f.placeholder || "");
       if (f.type === "checkbox") {
-        return `<label class="opt-in-box"><input id="${df.esc(elId)}" type="checkbox" ${defVal ? "checked" : ""} onchange="if('${idPrefix}'==='wb'){ renderExpectedFlow(); renderWorkbenchOrchStepChips(); }" /><span>${df.esc(f.label)}</span></label>`;
+        return `<label class="opt-in-box"><input id="${df.esc(elId)}" type="checkbox" ${defVal ? "checked" : ""} data-change="updateFlowWithChips" ${df.args(idPrefix)} /><span>${df.esc(f.label)}</span></label>`;
       }
       if (f.type === "textarea" || f.type === "json") {
         return `<label class="${cls}">${df.esc(f.label)}<textarea id="${df.esc(elId)}" rows="${f.type === "json" ? 1 : 2}" placeholder="${ph}" ${reqAttr}>${df.esc(defVal)}</textarea></label>`;
@@ -1403,7 +1408,7 @@ function renderPromptTemplateFields(container, tpl, idPrefix) {
       }
       if (f.type === "custom_agent_select") {
         const emptyOpt = enabledCustom.length ? "" : '<option value="">暂无已启用自定义 Agent</option>';
-        return `<label class="${cls}">${df.esc(f.label)}<select id="${df.esc(elId)}" ${reqAttr} onchange="if('${idPrefix}'==='wb') renderExpectedFlow()">${emptyOpt}${customOpts}</select></label>`;
+        return `<label class="${cls}">${df.esc(f.label)}<select id="${df.esc(elId)}" ${reqAttr} data-change="updateFlow" ${df.args(idPrefix)}>${emptyOpt}${customOpts}</select></label>`;
       }
       if (f.type === "session_select") {
         const emptyOpt = sessionsCache.length ? "" : '<option value="">暂无会话</option>';
@@ -1533,12 +1538,12 @@ function renderSessions(sessions) {
           const st = s.status || "idle";
           const dotCls = st === "running" || st === "active" ? "running" : st === "completed" ? "ok" : st === "blocked" || st === "waiting_local_browser" || st === "awaiting_approval" ? "blocked" : st === "error" ? "error" : "";
           const selCls = selectedSession === s.session_id ? "selected" : "";
-          return `<button type="button" class="wb-sess-item ${selCls}" onclick="openSession('${df.esc(s.session_id)}')">
+          return `<button type="button" class="wb-sess-item ${selCls}" data-click="openSession" ${df.args(s.session_id)}>
             <div class="row-gap" style="justify-content:space-between;flex-wrap:nowrap;">
               <strong class="truncate" style="font-size:12.5px;">${df.esc(s.title || s.session_id)}</strong>
               <span class="st-dot ${dotCls}" style="flex:none;"></span>
             </div>
-            <div class="muted-xs truncate">${s.ticket_count || 0} 工单 · ${df.esc(st)}${s.orchestration_name ? " · " + df.esc(s.orchestration_name) : ""}</div>
+            <div class="muted-xs truncate">${df.esc(s.ticket_count || 0)} 工单 · ${df.esc(st)}${s.orchestration_name ? " · " + df.esc(s.orchestration_name) : ""}</div>
           </button>`;
         })
         .join("")
@@ -1632,7 +1637,7 @@ function renderExpectedFlow() {
     roles = (orchObj.steps || []).filter((s) => s.enabled !== false).map((s) => s.role);
   }
   feed.innerHTML = `<div style="font-weight:600;font-size:12.5px;">预计派发的专职 Agent</div>` +
-    roles.map((r) => `<div class="role-preview-row"><span class="role-badge role-${r}">${df.esc(ROLE_SHORT[r] || r)}</span><div><div style="font-weight:600;font-size:12.5px;">${df.esc(ROLE_NAMES[r] || r)}</div><div class="muted-xs">agents/${df.esc(r)}/work/tkt_${df.esc(r)}_*</div></div></div>`).join("");
+    roles.map((r) => `<div class="role-preview-row"><span class="role-badge role-${df.esc(r)}">${df.esc(ROLE_SHORT[r] || r)}</span><div><div style="font-weight:600;font-size:12.5px;">${df.esc(ROLE_NAMES[r] || r)}</div><div class="muted-xs">agents/${df.esc(r)}/work/tkt_${df.esc(r)}_*</div></div></div>`).join("");
 }
 
 function focusTicket(ticketId) {
@@ -1648,18 +1653,18 @@ function buildLocalBrowserCardHtml(d, sid) {
   return `<div class="local-browser-card">
     <strong style="color:var(--df-warning);">请求接入用户本地无痕 Google Chrome (--incognito)</strong>
     <div class="muted-xs">原因：${df.esc(d.reason || "云端有头 CDP 受阻")}</div>
-    <div class="cmd-copy-row"><pre class="code-box">${df.esc(winCmd)}</pre><button type="button" class="btn xs" onclick='df.copy(${JSON.stringify(winCmd)}, this)'>复制</button></div>
-    <div class="cmd-copy-row"><pre class="code-box">${df.esc(tunCmd)}</pre><button type="button" class="btn xs" onclick='df.copy(${JSON.stringify(tunCmd)}, this)'>复制</button></div>
+    <div class="cmd-copy-row"><pre class="code-box">${df.esc(winCmd)}</pre><button type="button" class="btn xs" data-click="copyText" ${df.args(winCmd)}>复制</button></div>
+    <div class="cmd-copy-row"><pre class="code-box">${df.esc(tunCmd)}</pre><button type="button" class="btn xs" data-click="copyText" ${df.args(tunCmd)}>复制</button></div>
     <div class="row-gap">
       <input data-local-cdp="${df.esc(sid)}" type="text" value="${df.esc(d.default_cdp_url || "http://127.0.0.1:19222")}" style="flex:1;min-width:160px;" />
       <label class="inline-check muted-xs"><input data-local-incog="${df.esc(sid)}" type="checkbox" />已确认无痕模式启动</label>
-      <button type="button" class="btn primary xs" onclick="attachLocalBrowser('${df.esc(sid)}')">继续探测</button>
+      <button type="button" class="btn primary xs" data-click="attachLocalBrowser" ${df.args(sid)}>继续探测</button>
     </div>
   </div>`;
 }
 async function attachLocalBrowser(sid) {
-  const cdpInput = document.querySelector(`[data-local-cdp="${sid}"]`);
-  const chk = document.querySelector(`[data-local-incog="${sid}"]`);
+  const cdpInput = document.querySelector(`[data-local-cdp="${CSS.escape(sid)}"]`);
+  const chk = document.querySelector(`[data-local-incog="${CSS.escape(sid)}"]`);
   if (!chk?.checked) return df.toast("请先勾选确认已以无痕模式启动 Chrome。", true);
   try {
     await df.api(`/api/agent/sessions/${encodeURIComponent(sid)}/attach-local-browser`, {
@@ -1716,7 +1721,7 @@ function renderMainSessionPane() {
           ${df.tag(o ? `编排：${o.name}` : "未绑定编排", "blue")}
         </div>
         <div class="muted-xs">点击左侧垂直帘「任务派发」按钮，在浮窗中选择编排并填写提问模板后提交；会话开始后，该编排将自动锁定且不可变更。</div>
-        <div class="row-gap" style="margin-top:2px;"><button type="button" class="btn primary xs" onclick="openWorkbenchComposerModal()">打开任务派发</button></div>
+        <div class="row-gap" style="margin-top:2px;"><button type="button" class="btn primary xs" data-click="openWorkbenchComposerModal">打开任务派发</button></div>
         ${stepNames ? `<div class="muted-xs"><strong>预计流程：</strong>${df.esc(stepNames)}</div>` : ""}
       </div>`;
     return;
@@ -1731,7 +1736,7 @@ function renderMainSessionPane() {
       const t = ev.data || {};
       const sub = subs[t.ticket_id] || {};
       const lastDec = (sub.decisions || [])[sub.decisions?.length - 1];
-      parts.push(`<button type="button" class="handoff-card ${selectedTicketId === t.ticket_id ? "chosen" : ""}" onclick="focusTicket('${df.esc(t.ticket_id)}')">
+      parts.push(`<button type="button" class="handoff-card ${selectedTicketId === t.ticket_id ? "chosen" : ""}" data-click="focusTicket" ${df.args(t.ticket_id)}>
         <span class="role-badge role-${df.esc(t.target_role)}">${df.esc(ROLE_SHORT[t.target_role] || t.target_role)}</span>
         <div class="handoff-body">
           <div class="row-gap"><strong>${df.esc(ROLE_NAMES[t.target_role] || t.target_role)}</strong><span class="ticket-code">${df.esc(t.ticket_id)}</span></div>
@@ -1756,7 +1761,7 @@ function renderMainSessionPane() {
           ${ow.blocked ? df.status("已阻断上线", "red") : df.status("需人工复核", "amber")}
         </div>
         <div class="muted-xs">${df.esc(ow.message || "")}</div>
-        <div class="row-gap"><span class="df-tag">重合源 ${df.esc(ow.peer_source_id || "")}</span><span class="df-tag">重合率 ${Math.round((ow.overlap_ratio || 0) * 100)}%（${ow.shared_count ?? 0}/${ow.candidate_count ?? 0}）</span></div>
+        <div class="row-gap"><span class="df-tag">重合源 ${df.esc(ow.peer_source_id || "")}</span><span class="df-tag">重合率 ${Math.round((ow.overlap_ratio || 0) * 100)}%（${df.esc(ow.shared_count ?? 0)}/${df.esc(ow.candidate_count ?? 0)}）</span></div>
       </div>`);
     } else if (ev.type === "approval_candidate") {
       const c = ev.data || {};
@@ -1780,9 +1785,9 @@ function renderMainSessionPane() {
           ${afterM.new_field ? `<span>新字段非空：${df.esc(afterM.new_field_non_empty ?? 0)}/${df.esc(afterM.new_field_total ?? 0)}</span>` : ""}
         </div>
         ${doneRes ? "" : `<div class="row-gap">
-          <button type="button" class="btn primary xs" onclick="approveCandidate('${df.esc(s.session_id)}','verify_and_activate')">双端复验并发布新版本</button>
-          <button type="button" class="btn xs" onclick="approveCandidate('${df.esc(s.session_id)}','dual_verify')">仅双端复验</button>
-          <button type="button" class="btn danger xs" onclick="approveCandidate('${df.esc(s.session_id)}','reject')">放弃候选</button>
+          <button type="button" class="btn primary xs" data-click="approveCandidate" ${df.args(s.session_id, 'verify_and_activate')}>双端复验并发布新版本</button>
+          <button type="button" class="btn xs" data-click="approveCandidate" ${df.args(s.session_id, 'dual_verify')}>仅双端复验</button>
+          <button type="button" class="btn danger xs" data-click="approveCandidate" ${df.args(s.session_id, 'reject')}>放弃候选</button>
         </div>`}
       </div>`);
     } else if (ev.type === "reprobe_suggestion") {
@@ -1793,7 +1798,7 @@ function renderMainSessionPane() {
           ${df.tag("B 类 / 缺字段", "amber")}
         </div>
         <div class="muted-xs">${df.esc(rs.reason || "")}</div>
-        <div class="row-gap"><button type="button" class="btn warn xs" onclick="triggerReprobeFromSession('${df.esc(s.session_id)}')">发起增量重探 (${df.esc(rs.next_version || "v2")})</button></div>
+        <div class="row-gap"><button type="button" class="btn warn xs" data-click="triggerReprobeFromSession" ${df.args(s.session_id)}>发起增量重探 (${df.esc(rs.next_version || "v2")})</button></div>
       </div>`);
     } else if (ev.type === "template_curation_suggestion") {
       const ts = ev.data || {};
@@ -1803,7 +1808,7 @@ function renderMainSessionPane() {
           ${df.tag("模板沉淀", "blue")}
         </div>
         <div class="muted-xs">${df.esc(ts.reason || "")}</div>
-        <div class="row-gap"><button type="button" class="btn xs primary" onclick="triggerCurateFromSession('${df.esc(s.session_id)}')">派发模板沉淀 Agent 入库</button></div>
+        <div class="row-gap"><button type="button" class="btn xs primary" data-click="triggerCurateFromSession" ${df.args(s.session_id)}>派发模板沉淀 Agent 入库</button></div>
       </div>`);
     }
   }
@@ -1856,7 +1861,7 @@ function renderSubSessionPane() {
   if (!selectedTicketId || !subs[selectedTicketId]) selectedTicketId = order[order.length - 1];
 
   df.el("subSessionTabs").innerHTML = order
-    .map((tid) => `<button type="button" class="sub-tab ${tid === selectedTicketId ? "active" : ""}" onclick="focusTicket('${df.esc(tid)}')"><span class="st-dot ${df.esc(subs[tid].status)}"></span>${df.esc(ROLE_SHORT[subs[tid].role] || subs[tid].role)}</button>`)
+    .map((tid) => `<button type="button" class="sub-tab ${tid === selectedTicketId ? "active" : ""}" data-click="focusTicket" ${df.args(tid)}><span class="st-dot ${df.esc(subs[tid].status)}"></span>${df.esc(ROLE_SHORT[subs[tid].role] || subs[tid].role)}</button>`)
     .join("");
   const cur = subs[selectedTicketId];
   df.el("subActiveBadge").textContent = `${cur.role} · ${cur.ticket_id}`;
@@ -1884,7 +1889,7 @@ function openHandoffFilesModal() {
     const items = [...(sub.authorized_inputs || []).map((p) => ["输入", p]), ...(sub.artifacts || []).map((p) => ["产出", p])];
     if (!items.length) return "";
     return `<div><div class="row-gap" style="margin-bottom:4px;"><strong>${df.esc(ROLE_NAMES[sub.role] || sub.role)}</strong><span class="ticket-code">${df.esc(tid)}</span></div>` +
-      items.map(([tag, p]) => `<div class="drawer-kv"><span>${df.tag(tag)} <code class="df-id" style="display:inline;">${df.esc(p)}</code></span><button class="btn xs" onclick='df.copy(${JSON.stringify(p)},this)'>复制</button></div>`).join("") + `</div>`;
+      items.map(([tag, p]) => `<div class="drawer-kv"><span>${df.tag(tag)} <code class="df-id" style="display:inline;">${df.esc(p)}</code></span><button class="btn xs" data-click="copyText" ${df.args(p)}>复制</button></div>`).join("") + `</div>`;
   }).filter(Boolean);
   df.drawer("handoffDrawer", "交接文件", sections.join("") || df.empty("当前会话暂无交接文件"));
 }
@@ -2026,7 +2031,7 @@ function renderOrchList() {
   listEl.innerHTML = slice.length
     ? slice
         .map(
-          (o) => `<div class="orch-item ${selectedOrchId === o.orch_id ? "selected" : ""}" onclick="selectOrch('${df.esc(o.orch_id)}')">
+          (o) => `<div class="orch-item ${selectedOrchId === o.orch_id ? "selected" : ""}" data-click="selectOrch" ${df.args(o.orch_id)}>
             <div class="row-gap" style="justify-content:space-between;flex-wrap:nowrap;">
               <strong class="truncate">${df.esc(o.name)}</strong>
               ${o.builtin ? df.tag(o.is_modified ? "已改写" : "内置", o.is_modified ? "amber" : "blue") : df.tag("自定义", "green")}
@@ -2081,7 +2086,7 @@ function renderOrchCanvas() {
     const shortTxt = roleMeta.short_label || ROLE_SHORT[s.role] || s.role.slice(0, 2);
     const condLbl = orchConditions[s.condition] || s.condition;
     const failLbl = orchFailurePolicies[s.on_failure] || s.on_failure;
-    html.push(`<div class="orch-node ${idx === selectedOrchStepIdx ? "selected" : ""} ${s.enabled === false ? "disabled" : ""}" onclick="selectOrchStep(${idx})">
+    html.push(`<div class="orch-node ${idx === selectedOrchStepIdx ? "selected" : ""} ${s.enabled === false ? "disabled" : ""}" data-click="selectOrchStep" ${df.args(idx)}>
       <div class="orch-node-idx">${idx + 1}</div>
       <span class="role-badge role-${df.esc(s.role)}">${df.esc(shortTxt)}</span>
       <div class="orch-node-body">
@@ -2092,11 +2097,11 @@ function renderOrchCanvas() {
           <span class="df-tag">${df.esc("失败：" + failLbl)}</span>
         </div>
       </div>
-      <div class="orch-node-ops" onclick="event.stopPropagation()">
-        <button type="button" class="btn xs" onclick="moveOrchStep(${idx}, -1)" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
-        <button type="button" class="btn xs" onclick="moveOrchStep(${idx}, 1)" ${idx === steps.length - 1 ? "disabled" : ""} title="下移">↓</button>
-        <button type="button" class="btn xs" onclick="toggleOrchStep(${idx})" title="启用/停用">${s.enabled === false ? "开" : "关"}</button>
-        <button type="button" class="btn xs danger" onclick="removeOrchStep(${idx})" ${steps.length <= 1 ? "disabled" : ""} title="移除">×</button>
+      <div class="orch-node-ops" data-click="ignoreStepClick">
+        <button type="button" class="btn xs" data-click="moveOrchStep" ${df.args(idx, -1)} ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
+        <button type="button" class="btn xs" data-click="moveOrchStep" ${df.args(idx, 1)} ${idx === steps.length - 1 ? "disabled" : ""} title="下移">↓</button>
+        <button type="button" class="btn xs" data-click="toggleOrchStep" ${df.args(idx)} title="启用/停用">${s.enabled === false ? "开" : "关"}</button>
+        <button type="button" class="btn xs danger" data-click="removeOrchStep" ${df.args(idx)} ${steps.length <= 1 ? "disabled" : ""} title="移除">×</button>
       </div>
     </div>`);
     if (idx < steps.length - 1) {
@@ -2123,13 +2128,13 @@ function renderOrchStepInspector() {
   box.innerHTML = `
     <div class="row-gap" style="justify-content:space-between;">
       <strong>环节 #${selectedOrchStepIdx + 1} · ${df.esc(s.step_id)}</strong>
-      <label class="inline-check muted-xs"><input type="checkbox" ${s.enabled !== false ? "checked" : ""} onchange="updateDraftStepField('enabled', this.checked)" />启用</label>
+      <label class="inline-check muted-xs"><input type="checkbox" ${s.enabled !== false ? "checked" : ""} data-change="setStepEnabled" />启用</label>
     </div>
-    <label class="df-field">执行角色<select onchange="updateDraftStepField('role', this.value)">${roleOpts}</select></label>
-    <label class="df-field">环节名称<input type="text" value="${df.esc(s.label || "")}" oninput="updateDraftStepField('label', this.value)" /></label>
-    <label class="df-field">执行条件<select onchange="updateDraftStepField('condition', this.value)">${condOpts}</select></label>
-    <label class="df-field">失败策略<select onchange="updateDraftStepField('on_failure', this.value)">${failOpts}</select></label>
-    <label class="df-field">环节指令 / 职责说明<textarea rows="5" oninput="updateDraftStepField('purpose', this.value)">${df.esc(s.purpose || "")}</textarea></label>
+    <label class="df-field">执行角色<select data-change="setStepRole">${roleOpts}</select></label>
+    <label class="df-field">环节名称<input type="text" value="${df.esc(s.label || "")}" data-input="setStepLabel" /></label>
+    <label class="df-field">执行条件<select data-change="setStepCondition">${condOpts}</select></label>
+    <label class="df-field">失败策略<select data-change="setStepOnFailure">${failOpts}</select></label>
+    <label class="df-field">环节指令 / 职责说明<textarea rows="5" data-input="setStepPurpose">${df.esc(s.purpose || "")}</textarea></label>
   `;
 }
 
@@ -2229,7 +2234,7 @@ function openNewOrchDrawer() {
      <label class="df-field">编排名称<input id="noName" type="text" placeholder="如 每日质量与合规联检" /></label>
      <label class="df-field">说明<textarea id="noDesc" rows="2" placeholder="简述编排目标"></textarea></label>
      <label class="df-field">初始起始角色<select id="noStartRole">${orchAvailableRoles.map((r) => `<option value="${df.esc(r.role)}">${df.esc(r.label)}</option>`).join("")}</select></label>
-     <button type="button" class="btn sm primary" onclick="submitNewOrch()">创建编排</button>`
+     <button type="button" class="btn sm primary" data-click="submitNewOrch">创建编排</button>`
   );
 }
 
@@ -2267,7 +2272,7 @@ function cloneCurrentOrch() {
     `克隆编排 · ${orchDraft.name}`,
     `<label class="df-field">新编排 ID<input id="coId" type="text" value="${df.esc(defId)}" /></label>
      <label class="df-field">新编排名称<input id="coName" type="text" value="${df.esc(orchDraft.name + "（副本）")}" /></label>
-     <button type="button" class="btn sm primary" onclick="submitCloneOrch()">确认克隆</button>`
+     <button type="button" class="btn sm primary" data-click="submitCloneOrch">确认克隆</button>`
   );
 }
 
@@ -2337,18 +2342,18 @@ function renderOrchPromptEditor() {
         <div class="row-gap" style="justify-content:space-between;">
           <strong class="muted-xs">字段 #${idx + 1} · <code>{${df.esc(f.key)}}</code></strong>
           <div class="row-gap" style="gap:3px;">
-            <button type="button" class="btn xs" onclick="moveOrchPromptField(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
-            <button type="button" class="btn xs" onclick="moveOrchPromptField(${idx}, 1)" ${idx === tpl.fields.length - 1 ? "disabled" : ""}>↓</button>
-            <button type="button" class="btn xs danger" onclick="removeOrchPromptField(${idx})" ${tpl.fields.length <= 1 ? "disabled" : ""}>×</button>
+            <button type="button" class="btn xs" data-click="moveOrchPromptField" ${df.args(idx, -1)} ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="btn xs" data-click="moveOrchPromptField" ${df.args(idx, 1)} ${idx === tpl.fields.length - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="btn xs danger" data-click="removeOrchPromptField" ${df.args(idx)} ${tpl.fields.length <= 1 ? "disabled" : ""}>×</button>
           </div>
         </div>
         <div class="form-grid-2" style="gap:5px 7px;">
-          <label class="df-field">键名 (key)<input type="text" value="${df.esc(f.key)}" oninput="updateOrchPromptField(${idx}, 'key', this.value.trim().toLowerCase())" /></label>
-          <label class="df-field">控件类型<select onchange="updateOrchPromptField(${idx}, 'type', this.value)">${tOpts}</select></label>
-          <label class="df-field wide">显示名称<input type="text" value="${df.esc(f.label)}" oninput="updateOrchPromptField(${idx}, 'label', this.value)" /></label>
-          <label class="df-field wide">占位提示<input type="text" value="${df.esc(f.placeholder || "")}" oninput="updateOrchPromptField(${idx}, 'placeholder', this.value)" /></label>
-          <label class="inline-check muted-xs"><input type="checkbox" ${f.required ? "checked" : ""} onchange="updateOrchPromptField(${idx}, 'required', this.checked)" />必填</label>
-          <label class="inline-check muted-xs"><input type="checkbox" ${f.wide ? "checked" : ""} onchange="updateOrchPromptField(${idx}, 'wide', this.checked)" />占满整行</label>
+          <label class="df-field">键名 (key)<input type="text" value="${df.esc(f.key)}" data-input="setPromptKey" ${df.args(idx)} /></label>
+          <label class="df-field">控件类型<select data-change="setPromptType" ${df.args(idx)}>${tOpts}</select></label>
+          <label class="df-field wide">显示名称<input type="text" value="${df.esc(f.label)}" data-input="setPromptLabel" ${df.args(idx)} /></label>
+          <label class="df-field wide">占位提示<input type="text" value="${df.esc(f.placeholder || "")}" data-input="setPromptPlaceholder" ${df.args(idx)} /></label>
+          <label class="inline-check muted-xs"><input type="checkbox" ${f.required ? "checked" : ""} data-change="setPromptRequired" ${df.args(idx)} />必填</label>
+          <label class="inline-check muted-xs"><input type="checkbox" ${f.wide ? "checked" : ""} data-change="setPromptWide" ${df.args(idx)} />占满整行</label>
         </div>
       </div>`;
     })
@@ -2356,10 +2361,10 @@ function renderOrchPromptEditor() {
 
   box.innerHTML = `
     <div class="muted-xs">自定义编排提问模板会直接出现在「Agent 协作台」主会话底部；环节指令中可用 <code>{字段键名}</code> 自动注入用户输入。</div>
-    <label class="df-field">提交按钮文案<input type="text" value="${df.esc(tpl.submit_label || "")}" oninput="orchDraft.prompt_template.submit_label=this.value;markOrchDirty(true);" /></label>
-    <label class="df-field">底部说明提示<input type="text" value="${df.esc(tpl.hint || "")}" oninput="orchDraft.prompt_template.hint=this.value;markOrchDirty(true);" /></label>
+    <label class="df-field">提交按钮文案<input type="text" value="${df.esc(tpl.submit_label || "")}" data-input="setSubmitLabel" /></label>
+    <label class="df-field">底部说明提示<input type="text" value="${df.esc(tpl.hint || "")}" data-input="setPromptHint" /></label>
     <div class="stack-sm">${fieldCards}</div>
-    <button type="button" class="btn xs" onclick="addOrchPromptField()">+ 添加提问字段</button>
+    <button type="button" class="btn xs" data-click="addOrchPromptField">+ 添加提问字段</button>
   `;
 }
 
@@ -2403,7 +2408,7 @@ function renderOrchRunPanel() {
     <div class="muted-xs">运行 <strong>${df.esc(orchDraft.name)}</strong> 后将自动跳转至「Agent 协作台」实时监控。</div>
     <div id="orchRunFields" class="task-fields"></div>
     <label class="inline-check muted-xs"><input id="orRunLlm" type="checkbox" checked />启用 LLM（本地确定性环节始终零 LLM）</label>
-    <button type="button" class="btn sm primary" onclick="runCurrentOrch()">${df.esc(tpl.submit_label || "运行编排并前往协作台")}</button>
+    <button type="button" class="btn sm primary" data-click="runCurrentOrch">${df.esc(tpl.submit_label || "运行编排并前往协作台")}</button>
   `;
   renderPromptTemplateFields(df.el("orchRunFields"), tpl, "or");
 }
@@ -2485,12 +2490,12 @@ function renderNodes() {
             <td><div class="node-mode-cell">${df.tag(n.mode)}${n.role ? df.tag(n.role, "blue") : ""}</div></td>
             <td class="muted-xs" title="${df.esc(addr)}">${df.esc(addr)}</td>
             <td title="${df.esc(caps.join(", "))}"><div class="node-caps-cell">${capsHtml}</div></td>
-            <td class="num">${n.max_concurrency || 4}</td>
+            <td class="num">${df.esc(n.max_concurrency || 4)}</td>
             <td>${n.enabled ? df.status("已启用", "green") : df.status("已停用")}</td>
             <td class="act">
               <div class="row-gap" style="justify-content:flex-end;">
-                <button type="button" class="btn xs" onclick="toggleNode('${df.esc(n.node_id)}', ${!n.enabled})">${n.enabled ? "停用" : "启用"}</button>
-                ${n.mode === "singbox" || n.mode === "chain" ? `<button type="button" class="btn xs danger" onclick="deleteNode('${df.esc(n.node_id)}')">删除</button>` : ""}
+                <button type="button" class="btn xs" data-click="toggleNode" ${df.args(n.node_id, !n.enabled)}>${n.enabled ? "停用" : "启用"}</button>
+                ${n.mode === "singbox" || n.mode === "chain" ? `<button type="button" class="btn xs danger" data-click="deleteNode" ${df.args(n.node_id)}>删除</button>` : ""}
               </div>
             </td>
           </tr>`;
@@ -2511,7 +2516,7 @@ function openImportNodeDrawer() {
     <label class="df-field">节点角色
       <select id="drImportRole"><option value="relay">前置 / 直出节点 (relay)</option><option value="exit">落地节点 (exit)</option></select>
     </label>
-    <button type="button" class="btn sm primary" onclick="submitImportNodes()">导入并重载</button>`
+    <button type="button" class="btn sm primary" data-click="submitImportNodes">导入并重载</button>`
   );
 }
 async function submitImportNodes() {
@@ -2535,7 +2540,7 @@ function openChainNodeDrawer() {
     `<label class="df-field">前置节点 (relay)<select id="drChainRelay">${opts || '<option value="">请先导入 URL 节点</option>'}</select></label>
      <label class="df-field">落地节点 (exit)<select id="drChainExit">${opts || '<option value="">请先导入 URL 节点</option>'}</select></label>
      <label class="df-field">组合名称（可选）<input id="drChainName" type="text" placeholder="HK_Relay → TW_Exit" /></label>
-     <button type="button" class="btn sm primary" onclick="submitChainNode()">创建链式组合</button>`
+     <button type="button" class="btn sm primary" data-click="submitChainNode">创建链式组合</button>`
   );
 }
 async function submitChainNode() {
@@ -2581,6 +2586,16 @@ function switchSvcTab(tab) {
   if (tab === "schedules") requestAnimationFrame(() => renderSchedules());
 }
 
+async function reconnectDb() {
+  try {
+    const status = await df.api("/api/db/config", {method: "POST", body: "{}"});
+    await refreshDbStatus();
+    df.toast(status.connected ? "已重连 PostgreSQL" : status.last_error || "PostgreSQL 已禁用", !status.connected);
+  } catch (err) {
+    df.toast("重连失败：" + err.message, true);
+  }
+}
+
 async function refreshDbStatus() {
   try {
     dbCache = await df.api("/api/db/status");
@@ -2594,12 +2609,14 @@ async function refreshDbStatus() {
 function renderServicesView() {
   const db = dbCache || stateCache?.database || {};
   const tables = db.tables || {};
+  const readOnly = db.read_only || db.backend === "json_read_only";
+  const backend = readOnly ? "JSON 缓存（只读）" : db.connected ? "PostgreSQL" : "本地 JSON";
   const scheds = stateCache?.schedules || [];
   const inFlight = (stateCache?.in_flight || []).length;
   df.el("svcSchCount").textContent = scheds.length;
 
   df.el("svcMetrics").innerHTML = df.metrics([
-    ["存储后端", db.connected ? "PGSQL" : "JSON", "db", db.connected ? "green" : "amber"],
+    ["存储后端", backend, "db", db.connected && !readOnly ? "green" : "amber"],
     ["PG 数据源", df.num(tables.pdl_sources ?? 0), "layers"],
     ["PG 批次", df.num(tables.pdl_batches ?? 0), "clock"],
     ["PG 清洗记录", df.num(tables.pdl_clean_records ?? 0), "file", "blue"],
@@ -2608,8 +2625,8 @@ function renderServicesView() {
   ]);
 
   const badge = df.el("svcDbBackendBadge");
-  badge.className = "pill " + (db.connected ? "pill-ok" : "pill-warn");
-  badge.textContent = db.connected ? `PostgreSQL v${db.server_version || ""} · ${db.latency_ms ?? 0}ms` : "JSON 回退模式";
+  badge.className = "pill " + (db.connected && !readOnly ? "pill-ok" : "pill-warn");
+  badge.textContent = db.connected && !readOnly ? `PostgreSQL v${db.server_version || ""} · ${db.latency_ms ?? 0}ms` : backend;
 
   const sb = stateCache?.singbox || {};
   df.el("svcStatusStrip").innerHTML = `
@@ -2631,9 +2648,9 @@ function renderServicesView() {
   }
   df.el("dbCfgPath").textContent = db.config_file || "config/database.yaml";
   const alertBox = df.el("dbAlertBox");
-  if (db.last_error) {
+  if (readOnly || db.last_error) {
     alertBox.className = "df-alert warn";
-    alertBox.textContent = `当前回退至本地 JSON：${db.last_error}`;
+    alertBox.textContent = `${backend}：${db.last_error || "暂停写入，请检查数据库状态"}`;
   } else {
     alertBox.className = "df-alert hidden";
   }
@@ -2691,16 +2708,15 @@ df.el("dbConfigForm")?.addEventListener("submit", async (e) => {
   }
 });
 
-async function syncLocalToPg() {
+async function previewLocalToPg() {
   try {
-    const res = await df.api("/api/db/sync", { method: "POST", body: "{}" });
-    dbCache = res.database;
-    updateRailPgBadge(dbCache);
-    renderServicesView();
-    const s = res.synced || {};
-    df.toast(`同步完成：源 ${s.sources}，批次 ${s.batches}，记录 ${s.clean_records}`);
+    const res = await df.api("/api/db/sync", { method: "POST", body: JSON.stringify({ dry_run: true }) });
+    if (!res.preview?.diff) throw new Error("未返回迁移差异");
+    const box = df.drawer("migrationPreview", "本地数据迁移到 PG · 只读预览",
+      '<p>请核对差异。实际迁移需使用命令行工具。</p><pre class="code-box"></pre>');
+    box.querySelector("pre").textContent = JSON.stringify(res.preview.diff, null, 2);
   } catch (err) {
-    df.toast("同步失败：" + err.message, true);
+    df.toast("预览失败：" + err.message, true);
   }
 }
 
@@ -2725,8 +2741,8 @@ function renderSchedules() {
             <td>${s.enabled ? df.status("启用中", "green") : df.status("已暂停")}</td>
             <td class="act">
               <div class="row-gap" style="justify-content:flex-end;">
-                <button type="button" class="btn xs" onclick="toggleSchedule('${df.esc(s.schedule_id)}', ${!s.enabled})">${s.enabled ? "暂停" : "启用"}</button>
-                <button type="button" class="btn xs danger" onclick="deleteSchedule('${df.esc(s.schedule_id)}')">删除</button>
+                <button type="button" class="btn xs" data-click="toggleSchedule" ${df.args(s.schedule_id, !s.enabled)}>${s.enabled ? "暂停" : "启用"}</button>
+                <button type="button" class="btn xs danger" data-click="deleteSchedule" ${df.args(s.schedule_id)}>删除</button>
               </div>
             </td>
           </tr>`
@@ -2746,12 +2762,12 @@ function openNewScheduleDrawer(domain = "") {
     `<label class="df-field">数据源<select id="drSchSource">${opts || '<option value="demo_jobs">demo_jobs</option>'}</select></label>
      <label class="df-field">Cron 表达式<input id="drSchCron" type="text" value="0 9 * * *" /></label>
      <div class="row-gap">
-       <button type="button" class="btn xs" onclick="df.el('drSchCron').value='0 9 * * *'">每天 09:00</button>
-       <button type="button" class="btn xs" onclick="df.el('drSchCron').value='0 9 * * 1-5'">工作日 09:00</button>
-       <button type="button" class="btn xs" onclick="df.el('drSchCron').value='0 */6 * * *'">每 6 小时</button>
+       <button type="button" class="btn xs" data-click="dailyCron">每天 09:00</button>
+       <button type="button" class="btn xs" data-click="weekdayCron">工作日 09:00</button>
+       <button type="button" class="btn xs" data-click="sixHourCron">每 6 小时</button>
      </div>
      <label class="df-field">名称（可选）<input id="drSchName" type="text" placeholder="每日例行采集" /></label>
-     <button type="button" class="btn sm primary" onclick="submitNewSchedule()">创建定时任务</button>`
+     <button type="button" class="btn sm primary" data-click="submitNewSchedule">创建定时任务</button>`
   );
 }
 async function submitNewSchedule() {
@@ -2815,7 +2831,7 @@ async function loadHistoryPage(page = histPage) {
               <td class="num">${df.duration(b.duration_ms)}</td>
               <td>${exitStatusHtml(b.exit_code)}</td>
               <td class="muted-xs">${df.esc(df.time(b.started_at, true))}</td>
-              <td class="act"><button type="button" class="btn xs" onclick="openBatchInInspector('${df.esc(b.run_id)}')">查看</button></td>
+              <td class="act"><button type="button" class="btn xs" data-click="openBatchInInspector" ${df.args(b.run_id)}>查看</button></td>
             </tr>`
           )
           .join("")
@@ -2965,10 +2981,10 @@ function renderCustomAgents() {
             <td>${a.enabled !== false ? df.status("启用中", "green") : df.status("已停用")}</td>
             <td class="act">
               <div class="row-gap" style="justify-content:flex-end;">
-                <button type="button" class="btn xs" onclick="dispatchCustomAgentShortcut('${df.esc(a.role_id)}')">派发</button>
-                <button type="button" class="btn xs" onclick="openCustomAgentDrawer('${df.esc(a.role_id)}')">编辑</button>
-                <button type="button" class="btn xs" onclick="toggleCustomAgent('${df.esc(a.role_id)}', ${a.enabled === false})">${a.enabled === false ? "启用" : "停用"}</button>
-                <button type="button" class="btn xs danger" onclick="deleteCustomAgent('${df.esc(a.role_id)}')">删除</button>
+                <button type="button" class="btn xs" data-click="dispatchCustomAgentShortcut" ${df.args(a.role_id)}>派发</button>
+                <button type="button" class="btn xs" data-click="openCustomAgentDrawer" ${df.args(a.role_id)}>编辑</button>
+                <button type="button" class="btn xs" data-click="toggleCustomAgent" ${df.args(a.role_id, a.enabled === false)}>${a.enabled === false ? "启用" : "停用"}</button>
+                <button type="button" class="btn xs danger" data-click="deleteCustomAgent" ${df.args(a.role_id)}>删除</button>
               </div>
             </td>
           </tr>`;
@@ -2997,7 +3013,7 @@ function openCustomAgentDrawer(roleId = "") {
   const promptText = existing ? (promptsCache[existing.role_id]?.content || "") : "";
   const presetBtns = isEdit
     ? ""
-    : `<div class="row-gap" style="margin-bottom:4px;"><span class="muted-xs" style="font-weight:600;">快捷预设：</span>${customPresetsCache.map((p) => `<button type="button" class="btn xs" onclick="applyCustomPreset('${df.esc(p.preset_id)}')">${df.esc(p.name)}</button>`).join("")}</div>`;
+    : `<div class="row-gap" style="margin-bottom:4px;"><span class="muted-xs" style="font-weight:600;">快捷预设：</span>${customPresetsCache.map((p) => `<button type="button" class="btn xs" data-click="applyCustomPreset" ${df.args(p.preset_id)}>${df.esc(p.name)}</button>`).join("")}</div>`;
   const tpOpts = Object.entries(customToolProfiles).map(([k, v]) => `<option value="${df.esc(k)}" ${(existing?.tool_profile || "readonly_data") === k ? "selected" : ""}>${df.esc(v.label)}</option>`).join("");
   const hkOpts = Object.entries(customHookStages).map(([k, v]) => `<option value="${df.esc(k)}" ${(existing?.hook_stage || "manual") === k ? "selected" : ""}>${df.esc(v)}</option>`).join("");
   const inheritOpts = ["controller", "probe", "build", "clean", "inspect", "repair"].map((r) => `<option value="${r}" ${(existing?.inherit_llm_from || "controller") === r ? "selected" : ""}>${r}</option>`).join("");
@@ -3018,8 +3034,8 @@ function openCustomAgentDrawer(roleId = "") {
        <label class="df-field wide">系统提示词 (system_prompt.md)<textarea id="caPrompt" rows="6" class="mono-area" placeholder="定义 Agent 目标、工具使用规则与输出格式...">${df.esc(promptText)}</textarea></label>
      </div>
      <div class="row-gap">
-       <button type="button" class="btn sm primary" onclick="submitCustomAgent(${isEdit})">${isEdit ? "保存修改（提示词生成新版）" : "创建个性化 Agent"}</button>
-       <button type="button" class="btn sm" onclick="df.el('customAgentDrawer').close()">取消</button>
+       <button type="button" class="btn sm primary" data-click="submitCustomAgent" ${df.args(isEdit)}>${isEdit ? "保存修改（提示词生成新版）" : "创建个性化 Agent"}</button>
+       <button type="button" class="btn sm" data-click="closeCustomAgent">取消</button>
      </div>`,
     "min(560px, 95vw)"
   );
@@ -3096,7 +3112,6 @@ function renderPromptEditor() {
       const opt = document.createElement("option");
       opt.value = r; opt.textContent = ROLE_NAMES[r] || r; sel.appendChild(opt);
     });
-    sel.onchange = renderPromptEditor;
   }
   sel.value = cur;
   const p = promptsCache[cur];
@@ -3123,7 +3138,6 @@ async function renderTemplates(useCache = false) {
       const opt = document.createElement("option");
       opt.value = r; opt.textContent = ROLE_NAMES[r] || r; sel.appendChild(opt);
     });
-    sel.onchange = () => { tplPage = 1; renderTemplates(false); };
   }
   const role = sel.value || "probe";
   if (!useCache || tplCache.role !== role) {
@@ -3200,6 +3214,165 @@ function initAdaptivePaginationObservers() {
   observe(df.el("historyTableBody")?.closest(".df-table-wrap"), "hist", () => calcTablePageSize("historyTableBody", 39, 6, "hist"), () => loadHistoryPage(histPage), 140);
   observe(df.el("customAgentsTableBody")?.closest(".df-table-wrap"), "custom", () => calcTablePageSize("customAgentsTableBody", 46, 5, "custom"), () => renderCustomAgents());
   observe(df.el("templatesTableBody")?.closest(".df-table-wrap"), "tpl", () => calcTablePageSize("templatesTableBody", 42, 5, "tpl"), () => renderTemplates(true));
+}
+
+
+// Only explicitly registered functions can run. Attribute values are JSON data.
+const consoleActions = {
+  addOrchPromptField,
+  addOrchStepFromSelect,
+  applyCustomPreset,
+  approveCandidate,
+  attachLocalBrowser,
+  cancelAllPipelineRuns,
+  cancelDomainRun,
+  cloneCurrentOrch,
+  closeWorkbenchComposerModal,
+  createNewAgentSession,
+  debounceHist,
+  debounceInsRecords,
+  deleteCurrentAgentSessionNow,
+  deleteCurrentOrch,
+  deleteCustomAgent,
+  deleteNode,
+  deleteSchedule,
+  dispatchCustomAgentShortcut,
+  focusTicket,
+  initiateRevision,
+  loadAggDrawerPage,
+  loadBatchDetail,
+  loadBatchRecordsPage,
+  loadBatchesPage,
+  loadHistoryPage,
+  loadProvenance,
+  moveOrchPromptField,
+  moveOrchStep,
+  openAggDrawer,
+  openBatchInInspector,
+  openChainNodeDrawer,
+  openCustomAgentDrawer,
+  openHandoffFilesModal,
+  openImportNodeDrawer,
+  openNewOrchDrawer,
+  openNewScheduleDrawer,
+  openPipeDrawer,
+  openSession,
+  openWorkbenchComposerModal,
+  previewTarget,
+  refreshAll,
+  reconnectDb,
+  refreshDbStatus,
+  reloadSingbox,
+  removeOrchPromptField,
+  removeOrchStep,
+  renderPromptEditor,
+  replayBatch,
+  resetCurrentOrch,
+  runCurrentOrch,
+  runDomainPipelines,
+  runSourceNow,
+  saveCurrentOrch,
+  savePrompt,
+  saveSourcePaginationConfig,
+  selectOrch,
+  selectOrchStep,
+  setCustomAgentPage,
+  setLlmPage,
+  setNodePage,
+  setOrchPage,
+  setPipeMode,
+  setPipePage,
+  setSchPage,
+  setTplPage,
+  setWbSessionPage,
+  submitChainNode,
+  submitCloneOrch,
+  submitCustomAgent,
+  submitImportNodes,
+  submitNewOrch,
+  submitNewSchedule,
+  submitRevision,
+  switchInsTab,
+  switchOrchTab,
+  switchProvTab,
+  switchSourceVersion,
+  switchSvcTab,
+  switchView,
+  previewLocalToPg,
+  testPgConnection,
+  toggleCustomAgent,
+  toggleNode,
+  toggleOrchStep,
+  togglePipeAttention,
+  togglePipeGroup,
+  toggleSchedule,
+  triggerCurateFromSession,
+  triggerReprobeFromSession,
+};
+
+const elementActions = {
+  setPipeModeFromInput(el) { setPipeMode(el.value); },
+  resetBatches() { insBatchPage = 1; loadBatchesPage(); },
+  resetRecords() { insRecPage = 1; loadBatchRecordsPage(); },
+  resetOrchList() { orchPage = 1; renderOrchList(); },
+  setOrchName(el) { if (orchDraft) { orchDraft.name = el.value; markOrchDirty(); } },
+  setOrchDescription(el) { if (orchDraft) { orchDraft.description = el.value; markOrchDirty(); } },
+  setOrchEnabled(el) { if (orchDraft) { orchDraft.enabled = el.checked; markOrchDirty(); } },
+  resetNodes() { nodePage = 1; renderNodes(); },
+  copyCompose(el) { df.copy('docker compose up -d postgres', el); },
+  resetHistory() { histPage = 1; loadHistoryPage(); },
+  resetCustomAgents() { customAgentPage = 1; renderCustomAgents(); },
+  resetTemplates() { tplPage = 1; renderTemplates(); },
+  manageOrch() { closeWorkbenchComposerModal(); switchView('orchestrations'); },
+  onWorkbenchOrchChangeFromInput(el) { onWorkbenchOrchChange(el.value); },
+  dismissToast(el) { try { el.parentElement.hidePopover() } catch { el.parentElement.classList.remove('fallback-open'); } },
+  toggleDomainVisibleFromInput(el, args) { toggleDomainVisible(args[0], el.checked); },
+  togglePipeSourceFromInput(el, args) { togglePipeSource(args[0], args[1], el.checked); },
+  togglePipeSelectAllFromInput(el, args) { togglePipeSelectAll(args[0], el.checked); },
+  runDrawerSource(el, args) { df.el('pipeDrawer').close(); runSourceNow(args[0]); },
+  inspectDrawerBatch(el, args) { df.el('pipeDrawer').close(); openBatchInInspector(args[0]); },
+  reviseDrawerSource(el, args) { df.el('pipeDrawer').close(); initiateRevision(args[0], args[1]); },
+  searchAggregate(el, args, event) { if (event.key === 'Enter') { aggState.q = el.value.trim(); loadAggDrawerPage(1); } },
+  closeRevision(el) { df.el('revDrawer').close(); },
+  updateFlowWithChips(el, args) { if (args[0] === 'wb') { renderExpectedFlow(); renderWorkbenchOrchStepChips(); } },
+  updateFlow(el, args) { if (args[0] === 'wb') renderExpectedFlow(); },
+  copyText(el, args) { df.copy(args[0], el); },
+  ignoreStepClick(el, args, event) { event.stopPropagation(); },
+  setStepEnabled(el) { updateDraftStepField('enabled', el.checked); },
+  setStepRole(el) { updateDraftStepField('role', el.value); },
+  setStepLabel(el) { updateDraftStepField('label', el.value); },
+  setStepCondition(el) { updateDraftStepField('condition', el.value); },
+  setStepOnFailure(el) { updateDraftStepField('on_failure', el.value); },
+  setStepPurpose(el) { updateDraftStepField('purpose', el.value); },
+  setPromptKey(el, args) { updateOrchPromptField(args[0], 'key', el.value.trim().toLowerCase()); },
+  setPromptType(el, args) { updateOrchPromptField(args[0], 'type', el.value); },
+  setPromptLabel(el, args) { updateOrchPromptField(args[0], 'label', el.value); },
+  setPromptPlaceholder(el, args) { updateOrchPromptField(args[0], 'placeholder', el.value); },
+  setPromptRequired(el, args) { updateOrchPromptField(args[0], 'required', el.checked); },
+  setPromptWide(el, args) { updateOrchPromptField(args[0], 'wide', el.checked); },
+  setSubmitLabel(el) { orchDraft.prompt_template.submit_label = el.value; markOrchDirty(true); },
+  setPromptHint(el) { orchDraft.prompt_template.hint = el.value; markOrchDirty(true); },
+  dailyCron(el) { df.el('drSchCron').value = '0 9 * * *'; },
+  weekdayCron(el) { df.el('drSchCron').value = '0 9 * * 1-5'; },
+  sixHourCron(el) { df.el('drSchCron').value = '0 */6 * * *'; },
+  closeCustomAgent(el) { df.el('customAgentDrawer').close(); },
+  closeDrawer(el) { el.closest("dialog").close(); },
+  downloadSource(el, [sid, version]) {
+    const url = `/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(version)}`;
+    df.download(url, `${sid}_${version}.zip`).catch((e) => df.toast(e.message, true));
+  },
+};
+
+for (const type of ["click", "input", "change", "keydown"]) {
+  document.addEventListener(type, (event) => {
+    const attr = "data-" + type;
+    const el = event.target.closest("[" + attr + "]");
+    if (!el || el.disabled) return;
+    const key = el.getAttribute(attr);
+    const args = JSON.parse(el.dataset.args || "[]");
+    if (Object.hasOwn(consoleActions, key)) consoleActions[key](...args);
+    else if (Object.hasOwn(elementActions, key)) elementActions[key](el, args, event);
+  });
 }
 
 /* ---------------- Boot ---------------- */
