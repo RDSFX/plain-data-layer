@@ -8,7 +8,7 @@
 
 - **自包含双端运行器（`runner/`）**：平台调度与独立 CLI `./bin/flow` 共享 `run()` / `replay()` 入口；导出包顶层保持 **100% 纯 Python 标准库**（CDP 按需惰性加载），支持 L0–L3 探测与降级、游标/页码分页、四类清洗异常与独立体检。
 - **多 Agent 协作与沙箱治理（`agents/`）**：内置 10 个角色（`controller` + 6 核心专职 + 3 可选角色）及自定义 Agent/编排，落实路径读写沙箱、提示词版本固化、判断与派单解耦及模板回归门禁。
-- **平台服务与运维能力（`platform/`）**：支持数据源多版本无感切换与回退（在途批次隔离）、PostgreSQL 主存储 + 本地 JSON 自动降级、并发防重入 Cron 调度器、Sing-Box 代理与链式出口管理、SSE 实时会话流及全站纯头部鉴权（禁用 `?token=`）。
+- **平台服务与运维能力（`platform/`）**：支持数据源多版本无感切换与回退（在途批次隔离）、PostgreSQL 主存储与只读故障镜像、独立 JSON 模式、并发防重入 Cron 调度器、Sing-Box 代理与链式出口管理、SSE 实时会话流及全站纯头部鉴权（禁用 `?token=`）。
 - **B 阶段交付边界**：日常运行退出码 `2` / `3` 仅阻断放行并保留证据，绝不自动唤起 Agent；仅由人工发起修正并关联历史批次。
 
 > 详细业务流程、退出码矩阵、鉴权方式与 API 列表请分别查阅 [系统设计文档](docs/design/README.md)、[使用说明](docs/使用说明.md) 与 [事件树](docs/事件树.md)。
@@ -60,7 +60,7 @@ pip install -r requirements.txt
 python scripts/run_acceptance.py
 
 # 3. 启动平台控制台与内置模拟站（默认仅监听本机 http://127.0.0.1:8765/）
-python scripts/start_server.py --host 127.0.0.1 --port 8765 --with-mock
+python scripts/start_server.py --host 127.0.0.1 --port 8765 --with-mock --no-pg
 ```
 
 - 启动参数、独立 CLI（`./bin/flow`）、鉴权（`--auth-token` / `PDL_API_TOKEN`）与 REST API 速查见 [docs/使用说明.md](docs/使用说明.md)。
@@ -73,7 +73,7 @@ python scripts/start_server.py --host 127.0.0.1 --port 8765 --with-mock
 # 标准库 unittest（Windows PowerShell: $env:PYTHONPATH="src"; ...）
 PYTHONPATH=src python -m unittest discover -s tests -p "test_*.py" -v
 
-# pytest 与 ruff（当前基线：92 passed / ruff 0 errors / 验收 21/21）
+# pytest 与 Ruff。真实数据库用例需配置独立的 PDL_TEST_PG_DSN，详见使用说明
 pytest -q
 ruff check
 python scripts/run_acceptance.py
