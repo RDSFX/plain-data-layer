@@ -29,8 +29,8 @@ from plain_data_layer.runner.packager import build_package, verify_package_manif
 from plain_data_layer.runner.utils import read_json, read_jsonl
 from plain_data_layer.testkit import FixtureMockServer, build_demo_jobs_package, build_demo_news_package
 
-FIXTURES_ROOT = ROOT / "docs" / "design" / "Agent协作采集_B阶段开发交接包_v0.5" / "fixtures"
-HANDOFF_AGENTS = ROOT / "docs" / "design" / "Agent协作采集_B阶段开发交接包_v0.5" / "agents"
+FIXTURES_ROOT = ROOT / "tests" / "fixtures"
+HANDOFF_AGENTS = ROOT / "agents"
 
 
 def _load_module(path: Path, name: str):

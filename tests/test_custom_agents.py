@@ -26,7 +26,7 @@ from plain_data_layer.platform.server import create_server
 from plain_data_layer.platform.service import PlatformService
 from plain_data_layer.testkit import FixtureMockServer, build_demo_jobs_package
 
-FIXTURES_ROOT = ROOT / "docs" / "design" / "Agent协作采集_B阶段开发交接包_v0.5" / "fixtures"
+FIXTURES_ROOT = ROOT / "tests" / "fixtures"
 
 
 class TestCustomAgents(unittest.TestCase):

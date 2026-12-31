@@ -12,9 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 DEFAULT_FIXTURES_ROOT = (
     Path(__file__).resolve().parents[3]
-    / "docs"
-    / "design"
-    / "Agent协作采集_B阶段开发交接包_v0.5"
+    / "tests"
     / "fixtures"
 )
 

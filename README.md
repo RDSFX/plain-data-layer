@@ -134,7 +134,7 @@ DSN 解析优先级：`--pg-dsn` > 环境变量 `PDL_PG_DSN` > `config/database.
 
 - **模型渠道**：复制 `config/agents/llm.example.yaml` 为 `config/agents/llm.yaml`，或在控制台 **Agent 配置与模板库** 页面配置 7 个角色的 `base_url`、`api_key`、`model`（及可选 `reasoning_effort`）。
 - **域定义**：`config/domains/` 下提供 `general.json`、`market.json`、`news.json`、`recruitment.json`。
-- **提示词权威位置**：根目录 `agents/{role}/system_prompt.md` 为运行时唯一权威来源；`docs/design/` 下的交接包仅作为只读归档参考。
+- **提示词权威位置**：根目录 `agents/{role}/system_prompt.md` 为运行时唯一权威来源；详细设计见 `docs/design/`。
 
 > 提示：`config/agents/llm.yaml`、`config/database.yaml`、`docs/env.json` 与 `data/` 均为本地私有配置/运行态文件，切勿提交到版本库。
 
@@ -177,6 +177,7 @@ python scripts/run_acceptance.py
 
 ## 文档索引
 
+- [系统设计文档（分模块与业务流程）](docs/design/README.md)
 - [架构与模块说明](docs/development/01-architecture.md)
 - [模型渠道配置与云端部署说明](docs/development/02-llm-and-deployment.md)
 - [验收矩阵说明](docs/development/03-acceptance-matrix.md)
