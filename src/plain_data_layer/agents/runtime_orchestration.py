@@ -215,6 +215,181 @@ class OrchestrationRuntimeMixin:
             "result": summary_data,
         }
 
+    def _run_builtin_orchestration(
+        self,
+        orch_id: str,
+        orch: dict[str, Any],
+        steps: list[dict[str, Any]],
+        *,
+        url: str | None,
+        source_id: str | None,
+        batch_id: str | None,
+        goal_text: str,
+        field_name: str | None,
+        raw_path: str | None,
+        tpl_inputs: dict[str, Any],
+        use_llm: bool,
+        activate: bool,
+        session_id: str | None,
+        base_url_override: str | None,
+        proxy_node_id: str | None,
+        llm_fn: Any | None,
+    ) -> dict[str, Any] | None:
+        js_enabled = any(s.get("role") == "js_reverse" and s.get("enabled", True) for s in (orch.get("steps") or []))
+        if orch_id in ("orch_intake_full", "orch_probe_only") and url:
+            res = self.run_intake_pipeline(
+                url=url, goal_text=goal_text or f"通过编排 {orch['name']} 执行",
+                base_url_override=base_url_override, use_llm=use_llm, activate=activate,
+                probe_only=(orch_id == "orch_probe_only"), enable_js_reverse=js_enabled,
+                proxy_node_id=proxy_node_id, session_id=session_id, source_id_override=source_id or None,
+            )
+            extra_custom = [s for s in steps if self.service.custom_agents.is_custom_role(str(s.get("role") or ""))]
+            if extra_custom and res.get("status") == "completed" and res.get("session_id"):
+                sid_x = str(res["session_id"])
+                for es in extra_custom:
+                    try:
+                        self.run_custom_agent(
+                            role_id=str(es["role"]), task_prompt=es.get("purpose") or f"执行附加编排环节：{es.get('label')}",
+                            source_id=(res.get("target") or {}).get("source_id") or source_id,
+                            session_id=sid_x, use_llm=use_llm, llm_fn=llm_fn, close_session=False,
+                        )
+                    except Exception as exc:
+                        self.wb.record_decision(sid_x, role="controller", decision=f"附加编排环节 `{es.get('role')}` 执行异常。", basis=f"{type(exc).__name__}: {exc}")
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_repair_abcd" and source_id:
+            st_snap = self.service.store.read()
+            s_batches = sorted((b for b in (st_snap.get("batches") or {}).values() if b.get("source_id") == source_id), key=lambda b: b.get("started_at", ""), reverse=True)
+            tb = st_snap.get("batches", {}).get(batch_id) if batch_id else (next((b for b in s_batches if b.get("exit_code") != 0), None) or (s_batches[0] if s_batches else None))
+            if not tb:
+                raise ValueError(f"数据源 {source_id} 尚无可修复批次。")
+            res = self.run_inspect_and_repair(source_id=source_id, batch_id=tb["run_id"], issue=goal_text or f"通过编排 {orch['name']} 发起体检与修复", session_id=session_id, use_llm=use_llm, llm_fn=llm_fn)
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_fields_offline" and source_id:
+            res = self.run_field_update(source_id=source_id, field_request=goal_text or f"新增字段 {field_name or ''}", field_name=field_name, raw_path=raw_path, session_id=session_id, use_llm=use_llm, llm_fn=llm_fn)
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_pagination_decide" and source_id:
+            return {**self.run_pagination_decide(source_id=source_id, session_id=session_id), "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_custom_agent":
+            rid = str(tpl_inputs.get("role_id") or "").strip()
+            if not rid:
+                raise ValueError("个性化 Agent 编排需要选择 role_id。")
+            return {**self.run_custom_agent(role_id=rid, task_prompt=goal_text or f"执行自定义 Agent：{rid}", source_id=source_id, batch_id=batch_id, session_id=session_id, use_llm=use_llm, llm_fn=llm_fn), "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_template_curate":
+            src_sid = str(tpl_inputs.get("source_session_id") or "").strip()
+            if not src_sid:
+                raise ValueError("模板沉淀编排需要选择来源协作会话（source_session_id）。")
+            return {**self.curate_template_from_session(src_sid, name=str(tpl_inputs.get("name") or "").strip() or None, version=str(tpl_inputs.get("version") or "v1").strip() or "v1", use_llm=use_llm), "orch_id": orch_id, "orch_name": orch["name"]}
+        return None
+
+    def _run_generic_orchestration_steps(
+        self,
+        sid: str,
+        orch_id: str,
+        orch: dict[str, Any],
+        steps: list[dict[str, Any]],
+        *,
+        src: dict[str, Any] | None,
+        target_batch: dict[str, Any] | None,
+        url: str | None,
+        source_id: str | None,
+        batch_id: str | None,
+        goal_text: str,
+        tpl_inputs: dict[str, Any],
+        use_llm: bool,
+        base_url_override: str | None,
+        llm_fn: Any | None,
+    ) -> dict[str, Any]:
+        def _render_tpl(text: str) -> str:
+            if not text or not tpl_inputs:
+                return text
+            return re.sub(r"\{([a-z][a-z0-9_]*)\}", lambda m: str(tpl_inputs[m.group(1)]) if tpl_inputs.get(m.group(1)) not in (None, "") else m.group(0), text)
+
+        prev_ok, paused_for_approval, final_status = True, False, "completed"
+        step_results: list[dict[str, Any]] = []
+        for stp in steps:
+            role, label = str(stp.get("role") or ""), str(stp.get("label") or stp.get("role") or "")
+            purpose = _render_tpl(str(stp.get("purpose") or f"执行编排环节：{label}"))
+            cond, on_fail = str(stp.get("condition") or "always"), str(stp.get("on_failure") or "block")
+            if cond == "on_prev_ok" and not prev_ok:
+                step_results.append({"step_id": stp["step_id"], "role": role, "status": "skipped", "reason": "上一步未通过"})
+                continue
+            if cond == "on_prev_blocked" and prev_ok:
+                step_results.append({"step_id": stp["step_id"], "role": role, "status": "skipped", "reason": "上一步已通过"})
+                continue
+            self.wb.update_session_status(sid, status="running", active_role=role if role != "approval_gate" else "controller", progress_message=f"正在执行编排环节：{label}")
+            if role == "approval_gate":
+                self.wb.record_decision(sid, role="controller", decision=f"到达人工审批门禁「{label}」，已暂停等待确认。", basis=purpose)
+                step_results.append({"step_id": stp["step_id"], "role": role, "status": "awaiting_approval"})
+                paused_for_approval, final_status = True, "awaiting_approval"
+                break
+
+            step_ok, detail_msg = True, ""
+            try:
+                if role == "schedule":
+                    if not source_id:
+                        raise ValueError("schedule 环节需要指定 source_id。")
+                    pd = self.service.preview_pagination_decision(source_id)["preview"]
+                    t_s = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="schedule", purpose=purpose)
+                    out_f = Path(t_s["out_dir"]) / "pagination_decision.json"
+                    write_json(out_f, pd)
+                    self.wb.record_decision(sid, role="schedule", ticket_id=t_s["ticket_id"], decision=pd.get("summary") or "分页决策完成", basis=f"source_id={source_id}", artifact_refs=[str(out_f)])
+                    self.wb.record_pagination_receipt(sid, t_s["ticket_id"], pd)
+                    detail_msg = pd.get("summary") or "ok"
+                elif role == "probe":
+                    eff_url = url or (src.get("url") if src else None)
+                    if not eff_url:
+                        raise ValueError("probe 环节需要指定 url。")
+                    t_p = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="probe", purpose=purpose)
+                    pr = self.run_probe_ticket(sid, t_p, base_url=base_url_override, use_llm=use_llm) if (_rt()._is_mock_or_fixture_url(eff_url, base_url_override) and base_url_override) else self.run_real_site_probe(sid, t_p, entry_url=eff_url, use_llm=use_llm)
+                    step_ok = bool((pr.get("plan") or {}).get("ok") or (pr.get("plan") or {}).get("ready_for_build"))
+                    detail_msg = f"ready_for_build={(pr.get('plan') or {}).get('ready_for_build')}"
+                elif role == "inspect":
+                    auth = [str(target_batch["batch_dir"])] if target_batch and target_batch.get("batch_dir") else []
+                    t_i = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="inspect", purpose=purpose, authorized_inputs=auth)
+                    q = read_json(Path(target_batch["batch_dir"]) / "quality.json") if target_batch and (Path(target_batch["batch_dir"]) / "quality.json").exists() else {}
+                    ec = q.get("exit_code")
+                    step_ok = (ec is None) or (ec == 0)
+                    self.wb.record_decision(sid, role="inspect", ticket_id=t_i["ticket_id"], decision="批次体检通过。" if step_ok else f"批次体检阻断（exit_code={ec}）。", basis=f"run_id={(target_batch or {}).get('run_id', '无')}, unique_records={q.get('unique_records', '—')}")
+                    detail_msg = f"exit_code={ec}"
+                elif role == "execute":
+                    t_e = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="execute", purpose=purpose)
+                    self.wb.record_decision(sid, role="execute", ticket_id=t_e["ticket_id"], decision="采集实施检查完成（未触发额外 LLM 调用）。", basis=f"source_id={source_id or '—'}, latest_batch={(target_batch or {}).get('run_id', '无')}")
+                    detail_msg = "checked"
+                elif self.service.custom_agents.is_custom_role(role):
+                    cr = self.run_custom_agent(role_id=role, task_prompt=f"{purpose}\n{goal_text}".strip(), source_id=source_id, batch_id=batch_id, session_id=sid, use_llm=use_llm, llm_fn=llm_fn, close_session=False)
+                    step_ok = cr.get("status") == "completed"
+                    detail_msg = str((cr.get("result") or {}).get("summary") or cr.get("mode"))
+                else:
+                    t_g = self.wb.dispatch_ticket(sid, actor_role="controller", target_role=role, purpose=purpose)
+                    self.wb.record_decision(sid, role=role, ticket_id=t_g["ticket_id"], decision=f"已完成编排环节「{label}」。", basis=f"role={role}, source_id={source_id or '—'}")
+                    detail_msg = "ok"
+            except Exception as exc:
+                step_ok, detail_msg = False, f"{type(exc).__name__}: {exc}"
+                self.wb.record_decision(sid, role="controller", decision=f"编排环节「{label}」执行失败。", basis=detail_msg)
+
+            step_results.append({"step_id": stp["step_id"], "role": role, "status": "ok" if step_ok else "failed", "detail": detail_msg})
+            prev_ok = step_ok
+            if not step_ok:
+                if on_fail == "block":
+                    final_status = "blocked"
+                    break
+                if on_fail == "await_approval":
+                    final_status, paused_for_approval = "awaiting_approval", True
+                    break
+
+        if paused_for_approval:
+            self.wb.update_session_status(sid, status="awaiting_approval", active_role="", progress_message=f"编排「{orch['name']}」已暂停等待人工审批")
+        else:
+            ok_cnt = sum(1 for r in step_results if r["status"] == "ok")
+            self.wb.record_decision(sid, role="controller", decision=f"编排「{orch['name']}」执行结束（状态：{final_status}，通过 {ok_cnt}/{len(step_results)} 步）。", basis=json.dumps(step_results, ensure_ascii=False)[:600])
+            self.wb.close_session(sid, status=final_status, summary={"orch_id": orch_id, "steps": step_results})
+        return {"session_id": sid, "orch_id": orch_id, "orch_name": orch["name"], "status": final_status, "step_results": step_results}
+
     def run_orchestration(
         self,
         orch_id: str,
@@ -248,305 +423,40 @@ class OrchestrationRuntimeMixin:
         field_name = field_name or (str(tpl_inputs.get("field_name") or "").strip() or None)
         raw_path = raw_path or (str(tpl_inputs.get("raw_path") or "").strip() or None)
         proxy_node_id = proxy_node_id or (str(tpl_inputs.get("proxy_node_id") or "").strip() or None)
-
-        def _render_tpl(text: str) -> str:
-            if not text or not tpl_inputs:
-                return text
-            def _sub(m: re.Match[str]) -> str:
-                k = m.group(1)
-                if k in tpl_inputs and tpl_inputs[k] not in (None, ""):
-                    return str(tpl_inputs[k])
-                return m.group(0)
-            return re.sub(r"\{([a-z][a-z0-9_]*)\}", _sub, text)
-
         steps = [s for s in (orch.get("steps") or []) if s.get("enabled", True)]
         if not steps:
             raise ValueError(f"编排 '{orch_id}' 没有已启用的环节。")
 
-        base_tpl = str(orch.get("base_template") or "custom")
-        js_enabled = any(s.get("role") == "js_reverse" and s.get("enabled", True) for s in (orch.get("steps") or []))
+        builtin_res = self._run_builtin_orchestration(
+            orch_id, orch, steps, url=url, source_id=source_id, batch_id=batch_id,
+            goal_text=goal_text, field_name=field_name, raw_path=raw_path, tpl_inputs=tpl_inputs,
+            use_llm=use_llm, activate=activate, session_id=session_id,
+            base_url_override=base_url_override, proxy_node_id=proxy_node_id, llm_fn=llm_fn,
+        )
+        if builtin_res is not None:
+            return builtin_res
 
-        # Builtin core pipelines route through their proven specialized runners (+ any appended custom agents)
-        if orch_id in ("orch_intake_full", "orch_probe_only") and url:
-            res = self.run_intake_pipeline(
-                url=url,
-                goal_text=goal_text or f"通过编排 {orch['name']} 执行",
-                base_url_override=base_url_override,
-                use_llm=use_llm,
-                activate=activate,
-                probe_only=(orch_id == "orch_probe_only"),
-                enable_js_reverse=js_enabled,
-                proxy_node_id=proxy_node_id,
-                session_id=session_id,
-                source_id_override=source_id or None,
-            )
-            # Run any custom agent steps appended by user to the builtin override
-            extra_custom = [
-                s for s in steps if self.service.custom_agents.is_custom_role(str(s.get("role") or ""))
-            ]
-            if extra_custom and res.get("status") == "completed" and res.get("session_id"):
-                sid_x = str(res["session_id"])
-                for es in extra_custom:
-                    try:
-                        self.run_custom_agent(
-                            role_id=str(es["role"]),
-                            task_prompt=es.get("purpose") or f"执行附加编排环节：{es.get('label')}",
-                            source_id=(res.get("target") or {}).get("source_id") or source_id,
-                            session_id=sid_x,
-                            use_llm=use_llm,
-                            llm_fn=llm_fn,
-                            close_session=False,
-                        )
-                    except Exception as exc:
-                        self.wb.record_decision(
-                            sid_x,
-                            role="controller",
-                            decision=f"附加编排环节 `{es.get('role')}` 执行异常。",
-                            basis=f"{type(exc).__name__}: {exc}",
-                        )
-            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
-
-        if orch_id == "orch_repair_abcd" and source_id:
-            st_snap = self.service.store.read()
-            s_batches = [b for b in (st_snap.get("batches") or {}).values() if b.get("source_id") == source_id]
-            s_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
-            tb = (
-                st_snap.get("batches", {}).get(batch_id)
-                if batch_id
-                else (next((b for b in s_batches if b.get("exit_code") != 0), None) or (s_batches[0] if s_batches else None))
-            )
-            if not tb:
-                raise ValueError(f"数据源 {source_id} 尚无可修复批次。")
-            res = self.run_inspect_and_repair(
-                source_id=source_id,
-                batch_id=tb["run_id"],
-                issue=goal_text or f"通过编排 {orch['name']} 发起体检与修复",
-                session_id=session_id,
-                use_llm=use_llm,
-                llm_fn=llm_fn,
-            )
-            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
-
-        if orch_id == "orch_fields_offline" and source_id:
-            res = self.run_field_update(
-                source_id=source_id,
-                field_request=goal_text or f"新增字段 {field_name or ''}",
-                field_name=field_name,
-                raw_path=raw_path,
-                session_id=session_id,
-                use_llm=use_llm,
-                llm_fn=llm_fn,
-            )
-            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
-
-        if orch_id == "orch_pagination_decide" and source_id:
-            res = self.run_pagination_decide(source_id=source_id, session_id=session_id)
-            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
-
-        if orch_id == "orch_custom_agent":
-            rid = str(tpl_inputs.get("role_id") or "").strip()
-            if not rid:
-                raise ValueError("个性化 Agent 编排需要选择 role_id。")
-            res = self.run_custom_agent(
-                role_id=rid,
-                task_prompt=goal_text or f"执行自定义 Agent：{rid}",
-                source_id=source_id,
-                batch_id=batch_id,
-                session_id=session_id,
-                use_llm=use_llm,
-                llm_fn=llm_fn,
-            )
-            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
-
-        if orch_id == "orch_template_curate":
-            src_sid = str(tpl_inputs.get("source_session_id") or "").strip()
-            if not src_sid:
-                raise ValueError("模板沉淀编排需要选择来源协作会话（source_session_id）。")
-            res = self.curate_template_from_session(
-                src_sid,
-                name=str(tpl_inputs.get("name") or "").strip() or None,
-                version=str(tpl_inputs.get("version") or "v1").strip() or "v1",
-                use_llm=use_llm,
-            )
-            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
-
-        # Generic user-designed orchestration engine
         st = self.service.store.read()
         src = (st.get("sources") or {}).get(source_id) if source_id else None
-        target_batch = None
         if batch_id and batch_id in (st.get("batches") or {}):
             target_batch = st["batches"][batch_id]
         elif source_id:
-            s_batches = [b for b in (st.get("batches") or {}).values() if b.get("source_id") == source_id]
-            s_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
+            s_batches = sorted((b for b in (st.get("batches") or {}).values() if b.get("source_id") == source_id), key=lambda b: b.get("started_at", ""), reverse=True)
             target_batch = next((b for b in s_batches if b.get("exit_code") == 0), None) or (s_batches[0] if s_batches else None)
+        else:
+            target_batch = None
 
+        title = f"编排 · {orch['name']}" + (f" · {source_id}" if source_id else "")
+        tgt = {"source_id": source_id or "", "domain": (src or {}).get("domain", ""), "url": url or (src or {}).get("url", "")}
         if session_id:
             sid = session_id
-            self.wb.update_session_target(
-                sid,
-                title=f"编排 · {orch['name']}" + (f" · {source_id}" if source_id else ""),
-                target={"source_id": source_id or "", "domain": (src or {}).get("domain", ""), "url": url or (src or {}).get("url", "")},
-                kind="orchestration",
-            )
+            self.wb.update_session_target(sid, title=title, target=tgt, kind="orchestration")
         else:
-            sess = self.wb.create_session(
-                title=f"编排 · {orch['name']}" + (f" · {source_id}" if source_id else ""),
-                target={"source_id": source_id or "", "domain": (src or {}).get("domain", ""), "url": url or (src or {}).get("url", "")},
-                kind="orchestration",
-                linked_batch_id=target_batch["run_id"] if target_batch else None,
-                status="running",
-            )
-            sid = sess["session_id"]
+            sid = self.wb.create_session(title=title, target=tgt, kind="orchestration", linked_batch_id=target_batch["run_id"] if target_batch else None, status="running")["session_id"]
 
-        self.wb.record_session_event(
-            sid,
-            "orchestration_run",
-            {"orch_id": orch_id, "name": orch["name"], "base_template": base_tpl, "step_count": len(steps)},
+        self.wb.record_session_event(sid, "orchestration_run", {"orch_id": orch_id, "name": orch["name"], "base_template": str(orch.get("base_template") or "custom"), "step_count": len(steps)})
+        return self._run_generic_orchestration_steps(
+            sid, orch_id, orch, steps, src=src, target_batch=target_batch, url=url,
+            source_id=source_id, batch_id=batch_id, goal_text=goal_text, tpl_inputs=tpl_inputs,
+            use_llm=use_llm, base_url_override=base_url_override, llm_fn=llm_fn,
         )
-
-        prev_ok = True
-        step_results: list[dict[str, Any]] = []
-        paused_for_approval = False
-        final_status = "completed"
-
-        for stp in steps:
-            role = str(stp.get("role") or "")
-            label = str(stp.get("label") or role)
-            purpose = _render_tpl(str(stp.get("purpose") or f"执行编排环节：{label}"))
-            cond = str(stp.get("condition") or "always")
-            on_fail = str(stp.get("on_failure") or "block")
-
-            if cond == "on_prev_ok" and not prev_ok:
-                step_results.append({"step_id": stp["step_id"], "role": role, "status": "skipped", "reason": "上一步未通过"})
-                continue
-            if cond == "on_prev_blocked" and prev_ok:
-                step_results.append({"step_id": stp["step_id"], "role": role, "status": "skipped", "reason": "上一步已通过"})
-                continue
-
-            self.wb.update_session_status(sid, status="running", active_role=role if role != "approval_gate" else "controller", progress_message=f"正在执行编排环节：{label}")
-
-            if role == "approval_gate":
-                self.wb.record_decision(
-                    sid,
-                    role="controller",
-                    decision=f"到达人工审批门禁「{label}」，已暂停等待确认。",
-                    basis=purpose,
-                )
-                step_results.append({"step_id": stp["step_id"], "role": role, "status": "awaiting_approval"})
-                paused_for_approval = True
-                final_status = "awaiting_approval"
-                break
-
-            step_ok = True
-            detail_msg = ""
-            try:
-                if role == "schedule":
-                    if not source_id:
-                        raise ValueError("schedule 环节需要指定 source_id。")
-                    pd = self.service.preview_pagination_decision(source_id)["preview"]
-                    t_s = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="schedule", purpose=purpose)
-                    out_f = Path(t_s["out_dir"]) / "pagination_decision.json"
-                    write_json(out_f, pd)
-                    self.wb.record_decision(sid, role="schedule", ticket_id=t_s["ticket_id"], decision=pd.get("summary") or "分页决策完成", basis=f"source_id={source_id}", artifact_refs=[str(out_f)])
-                    self.wb.record_pagination_receipt(sid, t_s["ticket_id"], pd)
-                    detail_msg = pd.get("summary") or "ok"
-                elif role == "probe":
-                    if not url and src:
-                        url = src.get("url")
-                    if not url:
-                        raise ValueError("probe 环节需要指定 url。")
-                    t_p = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="probe", purpose=purpose)
-                    if _rt()._is_mock_or_fixture_url(url, base_url_override) and base_url_override:
-                        pr = self.run_probe_ticket(sid, t_p, base_url=base_url_override, use_llm=use_llm)
-                    else:
-                        pr = self.run_real_site_probe(sid, t_p, entry_url=url, use_llm=use_llm)
-                    step_ok = bool((pr.get("plan") or {}).get("ok") or (pr.get("plan") or {}).get("ready_for_build"))
-                    detail_msg = f"ready_for_build={(pr.get('plan') or {}).get('ready_for_build')}"
-                elif role == "inspect":
-                    auth = [str(target_batch["batch_dir"])] if target_batch and target_batch.get("batch_dir") else []
-                    t_i = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="inspect", purpose=purpose, authorized_inputs=auth)
-                    q = read_json(Path(target_batch["batch_dir"]) / "quality.json") if target_batch and (Path(target_batch["batch_dir"]) / "quality.json").exists() else {}
-                    ec = q.get("exit_code")
-                    step_ok = (ec is None) or (ec == 0)
-                    self.wb.record_decision(
-                        sid,
-                        role="inspect",
-                        ticket_id=t_i["ticket_id"],
-                        decision="批次体检通过。" if step_ok else f"批次体检阻断（exit_code={ec}）。",
-                        basis=f"run_id={(target_batch or {}).get('run_id', '无')}, unique_records={q.get('unique_records', '—')}",
-                    )
-                    detail_msg = f"exit_code={ec}"
-                elif role == "execute":
-                    t_e = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="execute", purpose=purpose)
-                    self.wb.record_decision(
-                        sid,
-                        role="execute",
-                        ticket_id=t_e["ticket_id"],
-                        decision="采集实施检查完成（未触发额外 LLM 调用）。",
-                        basis=f"source_id={source_id or '—'}, latest_batch={(target_batch or {}).get('run_id', '无')}",
-                    )
-                    detail_msg = "checked"
-                elif self.service.custom_agents.is_custom_role(role):
-                    cr = self.run_custom_agent(
-                        role_id=role,
-                        task_prompt=f"{purpose}\n{goal_text}".strip(),
-                        source_id=source_id,
-                        batch_id=batch_id,
-                        session_id=sid,
-                        use_llm=use_llm,
-                        llm_fn=llm_fn,
-                        close_session=False,
-                    )
-                    step_ok = cr.get("status") == "completed"
-                    detail_msg = str((cr.get("result") or {}).get("summary") or cr.get("mode"))
-                else:
-                    t_g = self.wb.dispatch_ticket(sid, actor_role="controller", target_role=role, purpose=purpose)
-                    self.wb.record_decision(
-                        sid,
-                        role=role,
-                        ticket_id=t_g["ticket_id"],
-                        decision=f"已完成编排环节「{label}」。",
-                        basis=f"role={role}, source_id={source_id or '—'}",
-                    )
-                    detail_msg = "ok"
-            except Exception as exc:
-                step_ok = False
-                detail_msg = f"{type(exc).__name__}: {exc}"
-                self.wb.record_decision(
-                    sid,
-                    role="controller",
-                    decision=f"编排环节「{label}」执行失败。",
-                    basis=detail_msg,
-                )
-
-            step_results.append({"step_id": stp["step_id"], "role": role, "status": "ok" if step_ok else "failed", "detail": detail_msg})
-            prev_ok = step_ok
-            if not step_ok:
-                if on_fail == "block":
-                    final_status = "blocked"
-                    break
-                if on_fail == "await_approval":
-                    final_status = "awaiting_approval"
-                    paused_for_approval = True
-                    break
-
-        if paused_for_approval:
-            self.wb.update_session_status(sid, status="awaiting_approval", active_role="", progress_message=f"编排「{orch['name']}」已暂停等待人工审批")
-        else:
-            ok_cnt = sum(1 for r in step_results if r["status"] == "ok")
-            self.wb.record_decision(
-                sid,
-                role="controller",
-                decision=f"编排「{orch['name']}」执行结束（状态：{final_status}，通过 {ok_cnt}/{len(step_results)} 步）。",
-                basis=json.dumps(step_results, ensure_ascii=False)[:600],
-            )
-            self.wb.close_session(sid, status=final_status, summary={"orch_id": orch_id, "steps": step_results})
-
-        return {
-            "session_id": sid,
-            "orch_id": orch_id,
-            "orch_name": orch["name"],
-            "status": final_status,
-            "step_results": step_results,
-        }

@@ -286,6 +286,220 @@ class RepairRuntimeMixin:
         self.wb.close_session(sid, status="completed", summary={"source_id": source_id, "pagination_decision": pd})
         return {"session_id": sid, "ticket_id": t_sched["ticket_id"], "status": "completed", "pagination_decision": pd}
 
+    def _run_repair_react_loop(
+        self,
+        sid: str,
+        t_repair: dict[str, Any],
+        out_dir: Path,
+        repair_prompt: str,
+        *,
+        source_id: str,
+        batch_id: str,
+        bdir: Path,
+        pkg_dir: Path,
+        quality: dict[str, Any],
+        sig: str,
+        max_rounds: int,
+        repair_llm_cfg: dict[str, Any] | None,
+        llm_fn: Any | None,
+    ) -> dict[str, Any]:
+        loop_res = _rt().run_agent_tool_loop(
+            project_root=self.root,
+            session_dir=self.wb._sdir(sid),
+            role="repair",
+            ticket=t_repair,
+            prompt_text=repair_prompt,
+            user_task_message=(
+                f"请离线诊断源 `{source_id}` 批次 `{batch_id}`（退出码 {quality.get('exit_code')}，签名 {sig}）。\n"
+                f"批次目录：`{bdir}`\n基准流程包：`{pkg_dir}`\n输出报告路径：`{out_dir / 'repair_report.json'}`\n"
+                f"最多允许 {max_rounds} 轮离线 replay 改-验；A 类修复后仅输出候选包路径，绝不激活。"
+            ),
+            llm_cfg=repair_llm_cfg,
+            llm_fn=llm_fn,
+            max_steps=int((repair_llm_cfg or {}).get("max_steps", 12)),
+        )
+        fin = loop_res["finish"]
+        rep_file = out_dir / "repair_report.json"
+        report = read_json(rep_file) if rep_file.exists() else {
+            "source_id": source_id, "batch_id": batch_id, "anomaly_signature": sig,
+            "category": fin.get("category") or "B", "disposition": fin.get("disposition") or "escalated",
+            "summary": fin.get("basis") or fin.get("decision") or "", "changed_files": [],
+            "before_metrics": {"exit_code": quality.get("exit_code")}, "after_metrics": None,
+            "candidate_package_dir": loop_res.get("candidate_package_dir"),
+            "suggested_next_step": fin.get("next_action") or "",
+        }
+        report.setdefault("reviewed_at", utc_now_iso())
+        report.setdefault("anomaly_signature", sig)
+        log_path = self._append_repair_log(source_id, report)
+        self.wb.record_decision(
+            sid, role="repair", ticket_id=t_repair["ticket_id"],
+            decision=str(fin.get("decision") or "质检修复已完成。"),
+            basis=str(fin.get("basis") or report.get("summary") or ""),
+            artifact_refs=[str(rep_file), str(log_path)],
+        )
+        self.wb.close_session(sid, status="completed" if fin.get("status") == "ok" else "blocked", summary=report)
+        return {"session_id": sid, "report": report, "tool_loop": loop_res}
+
+    def _build_deterministic_repair_report(
+        self,
+        *,
+        source_id: str,
+        batch_id: str,
+        active_ver: str,
+        bdir: Path,
+        pkg_dir: Path,
+        out_dir: Path,
+        target: dict[str, Any],
+        quality: dict[str, Any],
+        anomalies: dict[str, Any],
+        sig: str,
+        max_rounds: int,
+    ) -> dict[str, Any]:
+        exit_code = int(quality.get("exit_code", 0))
+        failed_tasks = quality.get("failed_tasks") or []
+        source_missing = quality.get("source_missing") or []
+        clean_missing = quality.get("clean_missing") or []
+        field_anomalies = anomalies.get("field_anomalies") or []
+        before_metrics = {
+            "exit_code": exit_code, "unique_records": quality.get("unique_records"),
+            "source_missing": source_missing, "clean_missing": clean_missing,
+            "failed_tasks": failed_tasks, "gap": quality.get("gap"),
+        }
+        if exit_code == 0:
+            return {
+                "reviewed_at": utc_now_iso(), "source_id": source_id, "batch_id": batch_id,
+                "anomaly_signature": sig, "category": "D", "disposition": "transient_noise",
+                "summary": "批次退出码为 0，无阻断异常，无需修改代码。", "changed_files": [],
+                "before_metrics": before_metrics, "after_metrics": before_metrics,
+                "candidate_package_dir": None, "suggested_next_step": "保持当前已放行版本。",
+            }
+        if exit_code == 3 or failed_tasks or (quality.get("gap") or 0) > 0:
+            return {
+                "reviewed_at": utc_now_iso(), "source_id": source_id, "batch_id": batch_id,
+                "anomaly_signature": sig, "category": "B", "disposition": "escalated",
+                "summary": f"检测到采集/分页/覆盖缺口（exit_code={exit_code}, failed_tasks={failed_tasks}, gap={quality.get('gap')}），需回流探测或采集开发。",
+                "changed_files": [], "before_metrics": before_metrics, "after_metrics": None,
+                "evidence": {"execution_error": quality.get("execution_error"), "failed_task_samples": anomalies.get("failed_task_samples", []), "reasons": quality.get("reasons", [])},
+                "candidate_package_dir": None, "suggested_next_step": "回流 probe 或 build 核查失败任务、分页终点与源站结构变化。",
+            }
+
+        mapping_cfg = read_json(pkg_dir / "rules" / "mapping.json")
+        candidate_patches: dict[str, dict[str, Any]] = {}
+        for fa in field_anomalies:
+            fname = str(fa.get("field") or "")
+            cur_rule = dict((mapping_cfg.get("fields") or {}).get(fname) or {})
+            src_kind = str(cur_rule.get("source") or "detail")
+            for sample in fa.get("anomalous_samples") or []:
+                old_path = str((sample.get("anomaly_detail") or {}).get("configured_path") or cur_rule.get("path") or "")
+                payload = (sample.get("raw_detail_payload") if src_kind == "detail" else sample.get("raw_list_payload")) or sample.get("raw_detail_payload") or sample.get("raw_list_payload")
+                cand_key = self._find_semantic_raw_candidate(payload, fname, old_path)
+                if cand_key:
+                    candidate_patches[fname] = {**cur_rule, "path": cand_key}
+                    break
+
+        if candidate_patches or clean_missing:
+            fixed, cand_pkg_dir, after_metrics, changed_files, rounds_tried = False, None, None, [], 0
+            if candidate_patches:
+                site_cfg = read_json(pkg_dir / "config" / "site.json")
+                dispatch_cfg = read_json(pkg_dir / "config" / "dispatch.json")
+                keywords_cfg = read_json(pkg_dir / "rules" / "keywords.json")
+                manifest = read_json(pkg_dir / "manifest.json")
+                exp_path = (pkg_dir / target["sample_ref"]) if target.get("sample_ref") and (pkg_dir / target["sample_ref"]).exists() else None
+                fix_dir = (pkg_dir / "fixtures") if (pkg_dir / "fixtures").exists() else None
+                while rounds_tried < max_rounds and not fixed:
+                    rounds_tried += 1
+                    new_mapping = {"rule_version": f"{mapping_cfg.get('rule_version', 'map')}_repair_r{rounds_tried}", "fields": {**(mapping_cfg.get("fields") or {}), **candidate_patches}}
+                    try_pkg = out_dir / f"candidate_repair_r{rounds_tried}"
+                    if try_pkg.exists():
+                        shutil.rmtree(try_pkg)
+                    build_package(
+                        try_pkg, target=target, site_cfg=site_cfg, dispatch_cfg=dispatch_cfg,
+                        mapping_cfg=new_mapping, keywords_cfg=keywords_cfg, flow_version=f"{active_ver}_repair_r{rounds_tried}",
+                        template_versions=manifest.get("template_versions"), required_capabilities=manifest.get("required_capabilities"),
+                        fixtures_dir=fix_dir, expected_jsonl_path=exp_path,
+                    )
+                    with tempfile.TemporaryDirectory(prefix="repair_replay_") as tmp:
+                        rep = replay(try_pkg, bdir, Path(tmp))
+                        q_after = read_json(Path(rep["batch_dir"]) / "quality.json")
+                    after_metrics = {"exit_code": q_after["exit_code"], "unique_records": q_after["unique_records"], "source_missing": q_after["source_missing"], "clean_missing": q_after["clean_missing"], "site_requests": rep["site_requests"], "model_calls": rep["model_calls"]}
+                    if q_after["exit_code"] == 0 and (q_after.get("expected_check") or {}).get("passed", True):
+                        fixed, cand_pkg_dir, changed_files = True, try_pkg, [str(try_pkg / "rules" / "mapping.json")]
+                    else:
+                        shutil.rmtree(try_pkg, ignore_errors=True)
+                        break
+            return {
+                "reviewed_at": utc_now_iso(), "source_id": source_id, "batch_id": batch_id,
+                "anomaly_signature": sig, "category": "A", "disposition": "fixed" if fixed else "escalated",
+                "rounds_tried": rounds_tried, "mapping_patch": candidate_patches,
+                "summary": f"A 类清洗映射缺陷已通过离线重放修复（尝试 {rounds_tried} 轮，0 网络请求，候选包未自动激活）。" if fixed else f"识别为 A 类清洗缺陷（clean_missing={clean_missing}），但自动重放未能恢复（已回滚临时改动），升级人工处理。",
+                "changed_files": changed_files, "before_metrics": before_metrics, "after_metrics": after_metrics,
+                "candidate_package_dir": str(cand_pkg_dir) if cand_pkg_dir else None,
+                "suggested_next_step": "对候选修订包执行双端零 LLM 复验后由人工决定是否启用。" if fixed else "人工检查 mapping.json 与原始载荷结构。",
+            }
+
+        if source_missing:
+            suggested_thresholds = {str(fa.get("field") or ""): round(min(1.0, float((fa.get("stats") or {})["missing_rate"]) + 0.02), 4) for fa in field_anomalies if (fa.get("stats") or {}).get("missing_rate") is not None}
+            return {
+                "reviewed_at": utc_now_iso(), "source_id": source_id, "batch_id": batch_id,
+                "anomaly_signature": sig, "category": "C", "disposition": "escalated",
+                "summary": f"多条原始载荷证实源站字段为空（source_missing={source_missing}），严禁清洗补造原值；已生成阈值调整建议待人工确认。",
+                "changed_files": [], "before_metrics": before_metrics, "after_metrics": None,
+                "suggested_max_missing": suggested_thresholds, "candidate_package_dir": None,
+                "suggested_next_step": "由人工确认是否接受源站空值或调整对应字段 max_missing 阈值。",
+            }
+        return {
+            "reviewed_at": utc_now_iso(), "source_id": source_id, "batch_id": batch_id,
+            "anomaly_signature": sig, "category": "B", "disposition": "escalated",
+            "summary": f"未归入 A/C 类且批次阻断（reasons={quality.get('reasons')}），建议进一步核查原始证据。",
+            "changed_files": [], "before_metrics": before_metrics, "after_metrics": None,
+            "candidate_package_dir": None, "suggested_next_step": "交主控回流探测或人工排查。",
+        }
+
+    def _finalize_repair_result(
+        self,
+        sid: str,
+        t_repair: dict[str, Any],
+        out_dir: Path,
+        source_id: str,
+        batch_id: str,
+        src: dict[str, Any],
+        target: dict[str, Any],
+        report: dict[str, Any],
+    ) -> dict[str, Any]:
+        write_json(out_dir / "repair_report.json", report)
+        log_path = self._append_repair_log(source_id, report)
+        self.wb.record_decision(
+            sid, role="repair", ticket_id=t_repair["ticket_id"],
+            decision=f"归因={report['category']} 类，处置={report['disposition']}。",
+            basis=report["summary"], artifact_refs=[str(out_dir / "repair_report.json"), str(log_path)],
+        )
+        if report["disposition"] == "fixed" and report.get("candidate_package_dir"):
+            cand_id = f"cand_{sid}_{t_repair['ticket_id'][-6:]}"
+            report["approval_required"] = True
+            report["candidate_id"] = cand_id
+            next_ver = self._next_flow_version(source_id)
+            self.wb.record_session_event(
+                sid, "approval_candidate",
+                {
+                    "candidate_id": cand_id, "ticket_id": t_repair["ticket_id"], "kind": "repair",
+                    "source_id": source_id, "batch_id": batch_id, "next_version": next_ver,
+                    "candidate_package_dir": report["candidate_package_dir"],
+                    "mapping_patch": report.get("mapping_patch") or {},
+                    "before_metrics": report.get("before_metrics") or {},
+                    "after_metrics": report.get("after_metrics") or {}, "summary": report["summary"],
+                },
+            )
+            self.wb.record_decision(sid, role="controller", decision="已保留候选修订包，未自动激活线上版本；等待人工点击双端复验与发布审批。", basis=report["suggested_next_step"], artifact_refs=[str(out_dir / "repair_report.json")])
+            self.wb.update_session_status(sid, status="awaiting_approval", active_role="", progress_message=f"A 类修复候选包已就绪（目标版本 {next_ver}），等待人工审批上线")
+            return {"session_id": sid, "status": "awaiting_approval", "report": report}
+
+        if report["category"] == "B" and report["disposition"] == "escalated":
+            self.wb.record_session_event(sid, "reprobe_suggestion", {"source_id": source_id, "url": src.get("url") or target.get("url") or "", "batch_id": batch_id, "next_version": self._next_flow_version(source_id), "reason": report["summary"]})
+
+        self.wb.record_decision(sid, role="controller", decision=f"已记录 {report['category']} 类处置结论（{report['disposition']}），维持线上旧版本不变。", basis=report["suggested_next_step"], artifact_refs=[str(out_dir / "repair_report.json")])
+        self.wb.close_session(sid, status="completed" if report["disposition"] in ("fixed", "skipped", "transient_noise", "accepted_source_limit") else "blocked", summary=report)
+        return {"session_id": sid, "report": report}
+
     def run_repair_triage(
         self,
         *,
@@ -310,408 +524,42 @@ class RepairRuntimeMixin:
         active_ver = batch.get("pinned_version") or src["active_version"]
         pkg_dir = Path(src["versions"][active_ver]["package_dir"])
         target = read_json(pkg_dir / "target.json")
-
         quality = read_json(bdir / "quality.json") if (bdir / "quality.json").exists() else {}
         if (bdir / "anomalies.json").exists():
             anomalies = read_json(bdir / "anomalies.json")
         else:
-            key_fields = target.get("key", ["source_id", "id"])
-            primary_id = next((k for k in key_fields if k != "source_id"), "id")
-            anomalies = build_anomaly_bundle(
-                source_id=source_id,
-                run_id=batch_id,
-                primary_id_field=primary_id,
-                quality=quality,
-                tasks=read_jsonl(bdir / "tasks.jsonl"),
-                attempts=read_jsonl(bdir / "attempts.jsonl"),
-                raw_records=read_jsonl(bdir / "records.jsonl"),
-                clean_rows=read_jsonl(bdir / "clean.jsonl"),
-            )
+            primary_id = next((k for k in target.get("key", ["source_id", "id"]) if k != "source_id"), "id")
+            anomalies = build_anomaly_bundle(source_id=source_id, run_id=batch_id, primary_id_field=primary_id, quality=quality, tasks=read_jsonl(bdir / "tasks.jsonl"), attempts=read_jsonl(bdir / "attempts.jsonl"), raw_records=read_jsonl(bdir / "records.jsonl"), clean_rows=read_jsonl(bdir / "clean.jsonl"))
             write_json(bdir / "anomalies.json", anomalies)
 
         sig = str(anomalies.get("anomaly_signature") or "")
         repair_log = self._load_repair_log(source_id)
-
-        if session_id:
-            sid = session_id
-        else:
-            sess = self.service.initiate_manual_revision(
-                source_id=source_id,
-                batch_id=batch_id,
-                issue=issue,
-                initiated_by=initiated_by,
-            )
-            sid = sess["session_id"]
-
-        t_repair = self.wb.dispatch_ticket(
-            sid,
-            actor_role="controller",
-            target_role="repair",
-            purpose=f"离线执行批次 {batch_id} 的 A/B/C/D 四分类归因与受控修复（≤{max_rounds} 轮，严禁造假或自动上线）",
-            authorized_inputs=[str(bdir), str(pkg_dir), str(self._repair_log_path(source_id))],
-        )
+        sid = session_id or self.service.initiate_manual_revision(source_id=source_id, batch_id=batch_id, issue=issue, initiated_by=initiated_by)["session_id"]
+        t_repair = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="repair", purpose=f"离线执行批次 {batch_id} 的 A/B/C/D 四分类归因与受控修复（≤{max_rounds} 轮，严禁造假或自动上线）", authorized_inputs=[str(bdir), str(pkg_dir), str(self._repair_log_path(source_id))])
         out_dir = Path(t_repair["out_dir"])
         _, repair_prompt = self.wb.get_ticket_prompt("repair", t_repair["ticket_id"])
 
-        # 1. Signature deduplication: skip already-accepted/transient noise fingerprints
-        prior = next(
-            (
-                r
-                for r in reversed(repair_log.get("reviews") or [])
-                if r.get("anomaly_signature") == sig
-                and r.get("disposition") in ("accepted_source_limit", "transient_noise")
-            ),
-            None,
-        )
+        prior = next((r for r in reversed(repair_log.get("reviews") or []) if r.get("anomaly_signature") == sig and r.get("disposition") in ("accepted_source_limit", "transient_noise")), None)
         if prior:
-            report = {
-                "source_id": source_id,
-                "batch_id": batch_id,
-                "anomaly_signature": sig,
-                "category": prior.get("category", "D"),
-                "disposition": "skipped",
-                "summary": f"异常指纹 {sig} 已于 {prior.get('reviewed_at')} 处置为 {prior.get('disposition')}，跳过重复修复。",
-                "changed_files": [],
-                "before_metrics": {"exit_code": quality.get("exit_code")},
-                "after_metrics": {"exit_code": quality.get("exit_code")},
-                "candidate_package_dir": None,
-                "suggested_next_step": "保持当前处置，仅在异常指纹变化时重新排查。",
-            }
+            report = {"source_id": source_id, "batch_id": batch_id, "anomaly_signature": sig, "category": prior.get("category", "D"), "disposition": "skipped", "summary": f"异常指纹 {sig} 已于 {prior.get('reviewed_at')} 处置为 {prior.get('disposition')}，跳过重复修复。", "changed_files": [], "before_metrics": {"exit_code": quality.get("exit_code")}, "after_metrics": {"exit_code": quality.get("exit_code")}, "candidate_package_dir": None, "suggested_next_step": "保持当前处置，仅在异常指纹变化时重新排查。"}
             write_json(out_dir / "repair_report.json", report)
-            self.wb.record_decision(
-                sid,
-                role="repair",
-                ticket_id=t_repair["ticket_id"],
-                decision=f"跳过重复异常指纹 {sig}（disposition=skipped）。",
-                basis=report["summary"],
-                artifact_refs=[str(out_dir / "repair_report.json")],
-            )
+            self.wb.record_decision(sid, role="repair", ticket_id=t_repair["ticket_id"], decision=f"跳过重复异常指纹 {sig}（disposition=skipped）。", basis=report["summary"], artifact_refs=[str(out_dir / "repair_report.json")])
             self.wb.close_session(sid, status="completed", summary=report)
             return {"session_id": sid, "report": report}
 
-        # 2. Optional multi-step ReAct Tool-Calling path when LLM is enabled (or llm_fn injected)
         repair_llm_cfg = None
-        if llm_fn is not None:
-            can_tool_loop = True
-        elif use_llm:
+        can_tool_loop = llm_fn is not None
+        if not can_tool_loop and use_llm:
             try:
                 repair_llm_cfg = get_resolved_role_config(self.service.llm_config_path, "repair")
                 can_tool_loop = True
             except ValueError:
                 can_tool_loop = False
-        else:
-            can_tool_loop = False
-
         if can_tool_loop:
-            loop_res = _rt().run_agent_tool_loop(
-                project_root=self.root,
-                session_dir=self.wb._sdir(sid),
-                role="repair",
-                ticket=t_repair,
-                prompt_text=repair_prompt,
-                user_task_message=(
-                    f"请离线诊断源 `{source_id}` 批次 `{batch_id}`（退出码 {quality.get('exit_code')}，签名 {sig}）。\n"
-                    f"批次目录：`{bdir}`\n基准流程包：`{pkg_dir}`\n输出报告路径：`{out_dir / 'repair_report.json'}`\n"
-                    f"最多允许 {max_rounds} 轮离线 replay 改-验；A 类修复后仅输出候选包路径，绝不激活。"
-                ),
-                llm_cfg=repair_llm_cfg,
-                llm_fn=llm_fn,
-                max_steps=int((repair_llm_cfg or {}).get("max_steps", 12)),
-            )
-            fin = loop_res["finish"]
-            rep_file = out_dir / "repair_report.json"
-            report = read_json(rep_file) if rep_file.exists() else {
-                "source_id": source_id,
-                "batch_id": batch_id,
-                "anomaly_signature": sig,
-                "category": fin.get("category") or "B",
-                "disposition": fin.get("disposition") or "escalated",
-                "summary": fin.get("basis") or fin.get("decision") or "",
-                "changed_files": [],
-                "before_metrics": {"exit_code": quality.get("exit_code")},
-                "after_metrics": None,
-                "candidate_package_dir": loop_res.get("candidate_package_dir"),
-                "suggested_next_step": fin.get("next_action") or "",
-            }
-            report.setdefault("reviewed_at", utc_now_iso())
-            report.setdefault("anomaly_signature", sig)
-            log_path = self._append_repair_log(source_id, report)
-            self.wb.record_decision(
-                sid,
-                role="repair",
-                ticket_id=t_repair["ticket_id"],
-                decision=str(fin.get("decision") or "质检修复已完成。"),
-                basis=str(fin.get("basis") or report.get("summary") or ""),
-                artifact_refs=[str(rep_file), str(log_path)],
-            )
-            self.wb.close_session(
-                sid,
-                status="completed" if fin.get("status") == "ok" else "blocked",
-                summary=report,
-            )
-            return {"session_id": sid, "report": report, "tool_loop": loop_res}
+            return self._run_repair_react_loop(sid, t_repair, out_dir, repair_prompt, source_id=source_id, batch_id=batch_id, bdir=bdir, pkg_dir=pkg_dir, quality=quality, sig=sig, max_rounds=max_rounds, repair_llm_cfg=repair_llm_cfg, llm_fn=llm_fn)
 
-        # 3. Deterministic A/B/C/D Triage & <=2-round Offline Replay Repair Engine
-        exit_code = int(quality.get("exit_code", 0))
-        failed_tasks = quality.get("failed_tasks") or []
-        source_missing = quality.get("source_missing") or []
-        clean_missing = quality.get("clean_missing") or []
-        field_anomalies = anomalies.get("field_anomalies") or []
-        before_metrics = {
-            "exit_code": exit_code,
-            "unique_records": quality.get("unique_records"),
-            "source_missing": source_missing,
-            "clean_missing": clean_missing,
-            "failed_tasks": failed_tasks,
-            "gap": quality.get("gap"),
-        }
-
-        if exit_code == 0:
-            report = {
-                "reviewed_at": utc_now_iso(),
-                "source_id": source_id,
-                "batch_id": batch_id,
-                "anomaly_signature": sig,
-                "category": "D",
-                "disposition": "transient_noise",
-                "summary": "批次退出码为 0，无阻断异常，无需修改代码。",
-                "changed_files": [],
-                "before_metrics": before_metrics,
-                "after_metrics": before_metrics,
-                "candidate_package_dir": None,
-                "suggested_next_step": "保持当前已放行版本。",
-            }
-        elif exit_code == 3 or failed_tasks or (quality.get("gap") or 0) > 0:
-            # Category B: Collection / pagination / coverage gap -> escalate to probe/build
-            report = {
-                "reviewed_at": utc_now_iso(),
-                "source_id": source_id,
-                "batch_id": batch_id,
-                "anomaly_signature": sig,
-                "category": "B",
-                "disposition": "escalated",
-                "summary": f"检测到采集/分页/覆盖缺口（exit_code={exit_code}, failed_tasks={failed_tasks}, gap={quality.get('gap')}），需回流探测或采集开发。",
-                "changed_files": [],
-                "before_metrics": before_metrics,
-                "after_metrics": None,
-                "evidence": {
-                    "execution_error": quality.get("execution_error"),
-                    "failed_task_samples": anomalies.get("failed_task_samples", []),
-                    "reasons": quality.get("reasons", []),
-                },
-                "candidate_package_dir": None,
-                "suggested_next_step": "回流 probe 或 build 核查失败任务、分页终点与源站结构变化。",
-            }
-        else:
-            # Check if raw payloads contain non-empty semantic candidate keys for any anomalous field -> Category A
-            mapping_cfg = read_json(pkg_dir / "rules" / "mapping.json")
-            candidate_patches: dict[str, dict[str, Any]] = {}
-            for fa in field_anomalies:
-                fname = str(fa.get("field") or "")
-                cur_rule = dict((mapping_cfg.get("fields") or {}).get(fname) or {})
-                src_kind = str(cur_rule.get("source") or "detail")
-                for sample in fa.get("anomalous_samples") or []:
-                    old_path = str((sample.get("anomaly_detail") or {}).get("configured_path") or cur_rule.get("path") or "")
-                    payload = sample.get("raw_detail_payload") if src_kind == "detail" else sample.get("raw_list_payload")
-                    if not payload:
-                        payload = sample.get("raw_detail_payload") or sample.get("raw_list_payload")
-                    cand_key = self._find_semantic_raw_candidate(payload, fname, old_path)
-                    if cand_key:
-                        candidate_patches[fname] = {**cur_rule, "path": cand_key}
-                        break
-
-            if candidate_patches or clean_missing:
-                fixed = False
-                cand_pkg_dir: Path | None = None
-                after_metrics: dict[str, Any] | None = None
-                changed_files: list[str] = []
-                rounds_tried = 0
-                if candidate_patches:
-                    site_cfg = read_json(pkg_dir / "config" / "site.json")
-                    dispatch_cfg = read_json(pkg_dir / "config" / "dispatch.json")
-                    keywords_cfg = read_json(pkg_dir / "rules" / "keywords.json")
-                    manifest = read_json(pkg_dir / "manifest.json")
-                    exp_path = (pkg_dir / target["sample_ref"]) if target.get("sample_ref") and (pkg_dir / target["sample_ref"]).exists() else None
-                    fix_dir = (pkg_dir / "fixtures") if (pkg_dir / "fixtures").exists() else None
-
-                    while rounds_tried < max_rounds and not fixed:
-                        rounds_tried += 1
-                        new_mapping = {
-                            "rule_version": f"{mapping_cfg.get('rule_version', 'map')}_repair_r{rounds_tried}",
-                            "fields": {**(mapping_cfg.get("fields") or {}), **candidate_patches},
-                        }
-                        try_pkg = out_dir / f"candidate_repair_r{rounds_tried}"
-                        if try_pkg.exists():
-                            shutil.rmtree(try_pkg)
-                        build_package(
-                            try_pkg,
-                            target=target,
-                            site_cfg=site_cfg,
-                            dispatch_cfg=dispatch_cfg,
-                            mapping_cfg=new_mapping,
-                            keywords_cfg=keywords_cfg,
-                            flow_version=f"{active_ver}_repair_r{rounds_tried}",
-                            template_versions=manifest.get("template_versions"),
-                            required_capabilities=manifest.get("required_capabilities"),
-                            fixtures_dir=fix_dir,
-                            expected_jsonl_path=exp_path,
-                        )
-                        with tempfile.TemporaryDirectory(prefix="repair_replay_") as tmp:
-                            rep = replay(try_pkg, bdir, Path(tmp))
-                            q_after = read_json(Path(rep["batch_dir"]) / "quality.json")
-                        after_metrics = {
-                            "exit_code": q_after["exit_code"],
-                            "unique_records": q_after["unique_records"],
-                            "source_missing": q_after["source_missing"],
-                            "clean_missing": q_after["clean_missing"],
-                            "site_requests": rep["site_requests"],
-                            "model_calls": rep["model_calls"],
-                        }
-                        if q_after["exit_code"] == 0 and (q_after.get("expected_check") or {}).get("passed", True):
-                            fixed = True
-                            cand_pkg_dir = try_pkg
-                            changed_files = [str(try_pkg / "rules" / "mapping.json")]
-                        else:
-                            # Rollback unimproved/regressed candidate directory immediately
-                            shutil.rmtree(try_pkg, ignore_errors=True)
-                            break
-
-                report = {
-                    "reviewed_at": utc_now_iso(),
-                    "source_id": source_id,
-                    "batch_id": batch_id,
-                    "anomaly_signature": sig,
-                    "category": "A",
-                    "disposition": "fixed" if fixed else "escalated",
-                    "rounds_tried": rounds_tried,
-                    "mapping_patch": candidate_patches,
-                    "summary": (
-                        f"A 类清洗映射缺陷已通过离线重放修复（尝试 {rounds_tried} 轮，0 网络请求，候选包未自动激活）。"
-                        if fixed
-                        else f"识别为 A 类清洗缺陷（clean_missing={clean_missing}），但自动重放未能恢复（已回滚临时改动），升级人工处理。"
-                    ),
-                    "changed_files": changed_files,
-                    "before_metrics": before_metrics,
-                    "after_metrics": after_metrics,
-                    "candidate_package_dir": str(cand_pkg_dir) if cand_pkg_dir else None,
-                    "suggested_next_step": "对候选修订包执行双端零 LLM 复验后由人工决定是否启用。" if fixed else "人工检查 mapping.json 与原始载荷结构。",
-                }
-            elif source_missing:
-                # Category C: Source genuinely empty -> NEVER fabricate values; propose max_missing threshold
-                suggested_thresholds: dict[str, float] = {}
-                for fa in field_anomalies:
-                    fname = str(fa.get("field") or "")
-                    rate = (fa.get("stats") or {}).get("missing_rate")
-                    if rate is not None:
-                        suggested_thresholds[fname] = round(min(1.0, float(rate) + 0.02), 4)
-                report = {
-                    "reviewed_at": utc_now_iso(),
-                    "source_id": source_id,
-                    "batch_id": batch_id,
-                    "anomaly_signature": sig,
-                    "category": "C",
-                    "disposition": "escalated",
-                    "summary": f"多条原始载荷证实源站字段为空（source_missing={source_missing}），严禁清洗补造原值；已生成阈值调整建议待人工确认。",
-                    "changed_files": [],
-                    "before_metrics": before_metrics,
-                    "after_metrics": None,
-                    "suggested_max_missing": suggested_thresholds,
-                    "candidate_package_dir": None,
-                    "suggested_next_step": "由人工确认是否接受源站空值或调整对应字段 max_missing 阈值。",
-                }
-            else:
-                report = {
-                    "reviewed_at": utc_now_iso(),
-                    "source_id": source_id,
-                    "batch_id": batch_id,
-                    "anomaly_signature": sig,
-                    "category": "B",
-                    "disposition": "escalated",
-                    "summary": f"未归入 A/C 类且批次阻断（reasons={quality.get('reasons')}），建议进一步核查原始证据。",
-                    "changed_files": [],
-                    "before_metrics": before_metrics,
-                    "after_metrics": None,
-                    "candidate_package_dir": None,
-                    "suggested_next_step": "交主控回流探测或人工排查。",
-                }
-
-        write_json(out_dir / "repair_report.json", report)
-        log_path = self._append_repair_log(source_id, report)
-
-        rep_dec = f"归因={report['category']} 类，处置={report['disposition']}。"
-        self.wb.record_decision(
-            sid,
-            role="repair",
-            ticket_id=t_repair["ticket_id"],
-            decision=rep_dec,
-            basis=report["summary"],
-            artifact_refs=[str(out_dir / "repair_report.json"), str(log_path)],
-        )
-        if report["disposition"] == "fixed" and report.get("candidate_package_dir"):
-            cand_id = f"cand_{sid}_{t_repair['ticket_id'][-6:]}"
-            report["approval_required"] = True
-            report["candidate_id"] = cand_id
-            next_ver = self._next_flow_version(source_id)
-            self.wb.record_session_event(
-                sid,
-                "approval_candidate",
-                {
-                    "candidate_id": cand_id,
-                    "ticket_id": t_repair["ticket_id"],
-                    "kind": "repair",
-                    "source_id": source_id,
-                    "batch_id": batch_id,
-                    "next_version": next_ver,
-                    "candidate_package_dir": report["candidate_package_dir"],
-                    "mapping_patch": report.get("mapping_patch") or {},
-                    "before_metrics": report.get("before_metrics") or {},
-                    "after_metrics": report.get("after_metrics") or {},
-                    "summary": report["summary"],
-                },
-            )
-            self.wb.record_decision(
-                sid,
-                role="controller",
-                decision="已保留候选修订包，未自动激活线上版本；等待人工点击双端复验与发布审批。",
-                basis=report["suggested_next_step"],
-                artifact_refs=[str(out_dir / "repair_report.json")],
-            )
-            self.wb.update_session_status(
-                sid,
-                status="awaiting_approval",
-                active_role="",
-                progress_message=f"A 类修复候选包已就绪（目标版本 {next_ver}），等待人工审批上线",
-            )
-            return {"session_id": sid, "status": "awaiting_approval", "report": report}
-
-        if report["category"] == "B" and report["disposition"] == "escalated":
-            next_ver = self._next_flow_version(source_id)
-            self.wb.record_session_event(
-                sid,
-                "reprobe_suggestion",
-                {
-                    "source_id": source_id,
-                    "url": src.get("url") or target.get("url") or "",
-                    "batch_id": batch_id,
-                    "next_version": next_ver,
-                    "reason": report["summary"],
-                },
-            )
-
-        ctrl_dec = f"已记录 {report['category']} 类处置结论（{report['disposition']}），维持线上旧版本不变。"
-        self.wb.record_decision(
-            sid,
-            role="controller",
-            decision=ctrl_dec,
-            basis=report["suggested_next_step"],
-            artifact_refs=[str(out_dir / "repair_report.json")],
-        )
-        self.wb.close_session(
-            sid,
-            status="completed" if report["disposition"] in ("fixed", "skipped", "transient_noise", "accepted_source_limit") else "blocked",
-            summary=report,
-        )
-        return {"session_id": sid, "report": report}
+        report = self._build_deterministic_repair_report(source_id=source_id, batch_id=batch_id, active_ver=active_ver, bdir=bdir, pkg_dir=pkg_dir, out_dir=out_dir, target=target, quality=quality, anomalies=anomalies, sig=sig, max_rounds=max_rounds)
+        return self._finalize_repair_result(sid, t_repair, out_dir, source_id, batch_id, src, target, report)
 
     def run_template_curation(
         self,

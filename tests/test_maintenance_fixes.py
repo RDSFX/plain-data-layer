@@ -377,6 +377,29 @@ class TestMaintenanceFixes(unittest.TestCase):
         self.assertEqual(sc["page_param"], "page")
         self.assertEqual(sc["items_path"], "data.list")
 
+    def test_decomposed_functions_under_line_budget(self) -> None:
+        targets = [
+            ("src/plain_data_layer/runner/collect.py", "run_collection"),
+            ("src/plain_data_layer/runner/inspect.py", "run_inspect"),
+            ("src/plain_data_layer/runner/cdp_downgrade.py", "verify_http_api_downgrade"),
+            ("src/plain_data_layer/runner/cdp_runtime.py", "probe_site_via_cdp"),
+            ("src/plain_data_layer/agents/runtime_probe.py", "run_real_site_probe"),
+            ("src/plain_data_layer/agents/runtime_intake.py", "_continue_from_verified_plan"),
+            ("src/plain_data_layer/agents/runtime_repair.py", "run_repair_triage"),
+            ("src/plain_data_layer/agents/runtime_orchestration.py", "run_orchestration"),
+        ]
+        for rel, func_name in targets:
+            path = ROOT / rel
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            matched = [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name
+            ]
+            self.assertEqual(len(matched), 1, f"{rel}::{func_name} not uniquely found")
+            line_count = matched[0].end_lineno - matched[0].lineno + 1
+            self.assertLessEqual(line_count, 220, f"{rel}::{func_name} is {line_count} lines (budget <= 220)")
+
 
 if __name__ == "__main__":
     unittest.main()

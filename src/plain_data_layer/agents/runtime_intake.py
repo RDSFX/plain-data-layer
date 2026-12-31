@@ -97,6 +97,221 @@ class IntakeRuntimeMixin:
         )
         return session, target
 
+    def _compile_verified_plan_artifacts(
+        self,
+        sid: str,
+        target: dict[str, Any],
+        plan: dict[str, Any],
+        probe_out_dir: Path,
+        bp: dict[str, Any],
+        nodes: list[dict[str, Any]],
+        *,
+        constraints: dict[str, Any] | None,
+        flow_version: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
+        dom = str(target.get("domain") or "recruitment")
+        if bp["supported"]:
+            compiled = compile_blueprint_artifacts(target, plan, constraints=constraints, flow_version=flow_version, nodes=nodes)
+            site_cfg, dispatch_cfg = compiled["site_cfg"], compiled["dispatch_cfg"]
+            mapping_cfg, keywords_cfg = compiled["mapping_cfg"], compiled["keywords_cfg"]
+            template_versions = compiled["template_versions"]
+            tpl_build = template_versions["build"]
+            self.wb.update_session_status(sid, status="running", active_role="build", progress_message=f"命中标准蓝图 {bp['blueprint_id']}，正在走零 LLM 快车道编译产物")
+            t_build = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="build", purpose=f"标准蓝图快车道（{bp['blueprint_id']}）确定性生成采集配置与任务生成器", authorized_inputs=[str(probe_out_dir / "plan.json")])
+            build_out = Path(t_build["out_dir"])
+            write_json(build_out / "site.json", site_cfg)
+            self.wb.record_decision(sid, role="build", ticket_id=t_build["ticket_id"], decision=f"蓝图快车道已生成基于 {tpl_build} 的采集配置（fast_path=true，零 LLM）。", basis=bp["reason"], artifact_refs=[str(build_out / "site.json")])
+        else:
+            self.wb.update_session_status(sid, status="running", active_role="build", progress_message="采集开发 Agent 正在生成任务生成器与配置")
+            t_build = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="build", purpose="按探测方案生成采集配置与幂等任务生成器", authorized_inputs=[str(probe_out_dir / "plan.json")])
+            build_out = Path(t_build["out_dir"])
+            site_cfg = dict(plan["site_config"])
+            write_json(build_out / "site.json", site_cfg)
+            tpl_build = "probe/composite/mokahr_spa/v1" if site_cfg.get("collection_mode") == "mokahr_cdp" else "build/composite/list_with_details/v1"
+            self.wb.record_decision(sid, role="build", ticket_id=t_build["ticket_id"], decision=f"交付基于 {tpl_build} 的采集配置与幂等任务生成器。", basis="按已验证的列表/分页结构分离站点参数与通用逻辑，保留完整批次与原始响应证据。", artifact_refs=[str(build_out / "site.json")])
+            dispatch_cfg = decide_dispatch_strategy(site_cfg, target=target, nodes=nodes, constraints=constraints, independent_pages=plan.get("independent_pages"))
+            mapping_fields = plan.get("mapping_hint") or {}
+            if not mapping_fields and isinstance(plan.get("sample_item"), dict):
+                from ..runner.cdp_runtime import infer_mapping_from_sample
+                inf_fb = infer_mapping_from_sample(plan["sample_item"], domain=dom)
+                mapping_fields = inf_fb["mapping_hint"]
+                if dom != "recruitment" and inf_fb.get("inferred_fields"):
+                    target = dict(target)
+                    merged_fb = dict(target.get("fields") or {})
+                    for fk, ft in inf_fb["inferred_fields"].items():
+                        if fk == "item_id" and "news_id" in merged_fb:
+                            continue
+                        merged_fb.setdefault(fk, ft)
+                    target["fields"] = merged_fb
+            if not mapping_fields:
+                mapping_fields = (
+                    {"job_id": {"source": "list", "path": "id"}, "title": {"source": "list", "path": "name"}, "cities": {"source": "list", "path": "city"}, "require": {"source": "detail", "path": "requirement"}}
+                    if dom == "recruitment"
+                    else {"item_id": {"source": "list", "path": "id"}, "title": {"source": "list", "path": "title"}}
+                )
+            mapping_cfg = {"rule_version": f"{target['source_id']}-map-{flow_version}", "fields": mapping_fields}
+            kw_terms = list((constraints or {}).get("terms", ["SQL"] if dom == "recruitment" else []))
+            kw_fields = ["require", "title"] if dom == "recruitment" else (["title"] if "title" in (target.get("fields") or {}) else [])
+            keywords_cfg = {"rule_version": f"{target['source_id']}-kw-{flow_version}", "terms": kw_terms, "fields": kw_fields}
+            template_versions = {"probe": (plan.get("templates_used") or ["jobs_cursor/v1"])[0], "build": tpl_build, "schedule": "local_scheduler/v1", "execute": "run_batch/v1", "clean": "clean_record/v1", "inspect": "inspect_batch/v1"}
+
+        if not bp["supported"]:
+            self.wb.update_session_status(sid, status="running", active_role="schedule", progress_message="本地确定性规则引擎正在评估分发配置")
+        t_sched = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="schedule", purpose="本地确定性规则引擎生成串并分发策略", authorized_inputs=[str(build_out / "site.json")])
+        sched_out = Path(t_sched["out_dir"])
+        write_json(sched_out / "dispatch.json", dispatch_cfg)
+        self.wb.record_decision(sid, role="schedule", ticket_id=t_sched["ticket_id"], decision=f"本地规则选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。", basis=dispatch_cfg["reason"], artifact_refs=[str(sched_out / "dispatch.json")])
+        self.wb.record_pagination_receipt(
+            sid, t_sched["ticket_id"],
+            dispatch_cfg.get("pagination_decision") or {"agent_id": "scheduler_agent", "task_id": "pagination_decide", "source_id": target.get("source_id", ""), "status": "ok", "summary": f"本轮选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。", "decisions": [{"channel": "default", "mode": "serial", "reason": "serial_only", "window_size": 1}]},
+        )
+
+        if not bp["supported"]:
+            self.wb.update_session_status(sid, status="running", active_role="clean", progress_message="清洗处理 Agent 正在生成字段映射与词表规则")
+        t_clean = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="clean", purpose="确定性生成字段映射与关键词规则", authorized_inputs=[str(probe_out_dir / "plan.json")])
+        clean_out = Path(t_clean["out_dir"])
+        write_json(clean_out / "mapping.json", mapping_cfg)
+        write_json(clean_out / "keywords.json", keywords_cfg)
+        self.wb.record_decision(
+            sid, role="clean", ticket_id=t_clean["ticket_id"],
+            decision="蓝图快车道已生成可离线重放的字段映射与词表规则（fast_path=true）。" if bp["supported"] else "交付可离线重放的字段映射与词表匹配规则。",
+            basis="按探测映射线索生成规则，保留全部原始引用与四类缺失标记。" if bp["supported"] else "按主键关联原始记录，支持城市对象归一化与 HTML 清洗，保留全部原始引用与四类缺失标记。",
+            artifact_refs=[str(clean_out / "mapping.json")],
+        )
+        return target, site_cfg, dispatch_cfg, mapping_cfg, keywords_cfg, template_versions
+
+    def _adjust_live_target_scope(self, target: dict[str, Any], plan: dict[str, Any], site_cfg: dict[str, Any]) -> None:
+        dom = str(target.get("domain") or "recruitment")
+        target.setdefault("max_missing", {})
+        if dom == "recruitment":
+            target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
+            target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
+        dec_total = plan.get("declared_total")
+        has_declared_total = isinstance(dec_total, int) and dec_total > 0
+        if dom == "market":
+            win_pages = int((target.get("scope") or {}).get("pages") or 5)
+            target["scope"] = {"mode": "window", "pages": win_pages}
+            target["coverage"] = {"basis": "pages", "required": win_pages}
+        elif site_cfg.get("pagination", {}).get("mode") in ("offset_auto", "cursor"):
+            target["scope"] = {"mode": "snapshot", "filter": "在招" if dom == "recruitment" else "全部"}
+            target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95} if has_declared_total else {"basis": "pages_exhausted"}
+        elif plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0", "xhr_downgraded_l1_csrf"):
+            base_pages = len((site_cfg.get("pagination") or {}).get("pages") or [1, 2])
+            variants = site_cfg.get("list_variants")
+            pages_len = (
+                sum(len((v.get("pages") if isinstance(v, dict) else None) or ((site_cfg.get("pagination") or {}).get("pages") or [1, 2])) for v in variants)
+                if isinstance(variants, list) and len(variants) > 0
+                else base_pages
+            )
+            target["scope"] = {"mode": "window", "channel": "social", "pages": pages_len}
+            target["coverage"] = {"basis": "pages", "required": pages_len}
+        elif plan.get("ats_detected") in ("feishu_hire", "mokahr_spa"):
+            target["scope"] = {"mode": "snapshot", "filter": "在招"}
+            target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
+
+    def _verify_and_finalize_intake_package(
+        self,
+        *,
+        sid: str,
+        target: dict[str, Any],
+        plan: dict[str, Any],
+        bp: dict[str, Any],
+        probe_out_dir: Path,
+        cand_pkg_dir: Path,
+        dispatch_cfg: dict[str, Any],
+        manifest: dict[str, Any],
+        use_mock: bool,
+        base_url_override: str | None,
+        cdp_url_override: str | None,
+        proxy_url: str | None,
+        expected_jsonl_path: str | Path | None,
+        flow_version: str,
+        use_llm: bool,
+        activate: bool,
+    ) -> dict[str, Any]:
+        dom = str(target.get("domain") or "recruitment")
+        self.wb.update_session_status(sid, status="running", active_role="execute", progress_message="采集实施 Agent 正在执行双端（平台 + 独立 CLI）复验")
+        t_exec = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="execute", purpose="试运行候选包并生成可追溯批次", authorized_inputs=[str(cand_pkg_dir / "manifest.json")])
+        verify_cfg: dict[str, Any] = {"capabilities": plan["required_capabilities"], "details_parallelism": dispatch_cfg["details_parallelism"], "check_expected": bool(expected_jsonl_path)}
+        if use_mock and base_url_override:
+            verify_cfg["base_url_override"] = base_url_override
+            verify_cfg["reset_mock_server"] = True
+        if cdp_url_override:
+            verify_cfg["cdp_url"] = cdp_url_override
+        if proxy_url:
+            verify_cfg["proxy_url"] = proxy_url
+
+        drift = 0.0 if use_mock else (0.15 if dom == "market" else 0.02)
+        verify_report = self.service.dual_entry_verify(cand_pkg_dir, verify_cfg, repeat=2 if use_mock else 1, allow_live_inventory_drift=drift, allow_quality_advisory=(not use_mock))
+        qf = verify_report.get("quality_feedback") or {}
+        qf_note = ""
+        if qf.get("advisory_only") or (qf.get("exit_code") == 2 and qf.get("quality_reasons")):
+            reasons_txt = "；".join(str(x) for x in (qf.get("quality_reasons") or [])[:4])
+            qf_fallback = f"exit_code={qf.get('exit_code')}"
+            qf_note = f" 质量反馈（仅提示不拦截）：{reasons_txt or qf_fallback}"
+        self.wb.record_decision(
+            sid, role="execute", ticket_id=t_exec["ticket_id"],
+            decision="候选包已完成双端试跑，批次与尝试证据齐全。",
+            basis=f"平台与命令行复验完成，唯一记录数 {verify_report['unique_records']}，退出码 {verify_report['exit_code']}，模型调用 0 次。{qf_note}",
+            artifact_refs=[str(cand_pkg_dir / "manifest.json")],
+        )
+
+        overlap = self._check_cross_source_overlap(source_id=str(target.get("source_id") or ""), domain=dom, entry_url=str(target.get("url") or plan.get("entry_url") or ""), verify_report=verify_report)
+        for ow in overlap.get("warnings") or []:
+            self.wb.record_session_event(sid, "overlap_warning", ow)
+        overlap_note = ""
+        if overlap.get("blocked") and use_mock:
+            top = overlap["warnings"][0]
+            overlap_note = f" 同域跨频道重合阻断：与 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}），疑似未区分校招/社招/实习过滤参数。"
+        elif overlap.get("warnings"):
+            top = overlap["warnings"][0]
+            overlap_note = f" 提示：与同域源 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}）。"
+        sem_note = f" 语义抽检 {overlap['semantic_sample_count']} 条（标题非空 {overlap['title_non_empty']}/{overlap['semantic_sample_count']}）。" if overlap.get("semantic_sample_count") else ""
+
+        if use_mock:
+            self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率、重合度与质量报告")
+            t_insp = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="inspect", purpose="独立核验双端试跑覆盖率、同域重合度、字段质量与预期回归", authorized_inputs=[str(cand_pkg_dir / "manifest.json")])
+            effective_passed = bool(verify_report["passed"]) and not bool(overlap.get("blocked"))
+            self.wb.record_decision(
+                sid, role="inspect", ticket_id=t_insp["ticket_id"],
+                decision="双端校验全部通过，建议放行交付。" if effective_passed else ("双端复跑完成，但触发同域跨频道高重合度阻断，暂不上线。" if overlap.get("blocked") else "候选包未通过双端校验，建议阻断。"),
+                basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。{sem_note}{overlap_note}",
+            )
+        else:
+            effective_passed = bool(verify_report["passed"])
+
+        registered = None
+        if effective_passed:
+            registered = self.service.register_package_version(cand_pkg_dir, activate=activate, dual_verify_report=verify_report, note=f"Agent collaborative intake {sid}")
+            if (not bp["supported"]) or plan.get("probe_react_recovered") or plan.get("downgraded_to_l1_offline_decrypt") or plan.get("js_reverse_endpoint_discovered"):
+                suggest_name = re.sub(r"[^a-z0-9_]+", "_", str(target.get("source_id") or "custom").lower()).strip("_") or "custom_site"
+                self.wb.record_session_event(
+                    sid, "template_curation_suggestion",
+                    {
+                        "source_id": target.get("source_id"),
+                        "target_role": "js_reverse" if (plan.get("downgraded_to_l1_offline_decrypt") or plan.get("js_reverse_endpoint_discovered")) else "probe",
+                        "kind": "composite", "name": suggest_name, "version": "v1", "plan_path": str(probe_out_dir / "plan.json"),
+                        "reason": "经 JS 逆向从前端代码检索并验证的非标接口" if plan.get("js_reverse_endpoint_discovered") else ("经 probe ReAct 工具环成功攻克的非标站点" if plan.get("probe_react_recovered") else ("经 JS 逆向验证可离线解密的 L1 站点" if plan.get("downgraded_to_l1_offline_decrypt") else "非标准蓝图站点首次验收上线")),
+                    },
+                )
+            if not use_mock and hasattr(self.service, "custom_agents"):
+                for ca in self.service.custom_agents.list_agents(enabled_only=True):
+                    if ca.get("hook_stage") == "post_inspect":
+                        try:
+                            self.run_custom_agent(role_id=str(ca["role_id"]), task_prompt=f"新源 `{target.get('source_id')}`（{flow_version}）已完成双端验收上线，请按你的职责执行附加复核。", source_id=str(target.get("source_id") or ""), session_id=sid, use_llm=use_llm, close_session=False)
+                        except Exception as exc:
+                            self.wb.record_decision(sid, role="controller", decision=f"附加复核自定义 Agent `{ca.get('role_id')}` 执行失败（不影响已通过的主流程）。", basis=f"{type(exc).__name__}: {exc}")
+            self.wb.record_decision(
+                sid, role="controller", decision=f"验收通过并交付 {target['source_id']} {flow_version}。",
+                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。{qf_note}{overlap_note}",
+                artifact_refs=[str(cand_pkg_dir / "manifest.json")],
+            )
+            self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report, "overlap": overlap})
+        else:
+            self.wb.record_decision(sid, role="controller", decision="候选包未通过验收门禁，不启用新版本。", basis=f"{overlap_note.strip() or f'verify_report={verify_report}'}")
+            self.wb.close_session(sid, status="blocked", summary={"verify": verify_report, "overlap": overlap})
+        return {"session_id": sid, "status": "completed" if effective_passed else "blocked", "target": target, "manifest": manifest, "candidate_dir": str(cand_pkg_dir), "dual_verify": verify_report, "overlap": overlap, "registered": registered}
+
     def _continue_from_verified_plan(
         self,
         *,
@@ -126,448 +341,32 @@ class IntakeRuntimeMixin:
                 merged_fields.setdefault(fk, ft)
             target["fields"] = merged_fields
             mm = dict(target.get("max_missing") or {})
-            pk_list = [str(k) for k in (target.get("key") or [])]
-            pk_field = next((k for k in pk_list if k != "source_id"), "item_id")
+            pk_field = next((str(k) for k in (target.get("key") or []) if str(k) != "source_id"), "item_id")
             for fk in target["fields"]:
-                if fk == pk_field:
-                    mm[fk] = 0.0
-                elif fk == "title":
-                    mm[fk] = max(float(mm.get(fk, 0.05)), 0.05)
-                else:
-                    mm[fk] = max(float(mm.get(fk, 0.5)), 0.5)
+                mm[fk] = 0.0 if fk == pk_field else max(float(mm.get(fk, 0.05 if fk == "title" else 0.5)), 0.05 if fk == "title" else 0.5)
             target["max_missing"] = mm
+
         bp = classify_probe_blueprint(plan)
-        nodes = self.service.list_nodes()
-
-        if bp["supported"]:
-            # Fast path: ZERO LLM calls for build / schedule / clean when probe hit a standard blueprint!
-            compiled = compile_blueprint_artifacts(
-                target,
-                plan,
-                constraints=constraints,
-                flow_version=flow_version,
-                nodes=nodes,
-            )
-            site_cfg = compiled["site_cfg"]
-            dispatch_cfg = compiled["dispatch_cfg"]
-            mapping_cfg = compiled["mapping_cfg"]
-            keywords_cfg = compiled["keywords_cfg"]
-            template_versions = compiled["template_versions"]
-            tpl_build = template_versions["build"]
-
-            self.wb.update_session_status(sid, status="running", active_role="build", progress_message=f"命中标准蓝图 {bp['blueprint_id']}，正在走零 LLM 快车道编译产物")
-            t_build = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="build",
-                purpose=f"标准蓝图快车道（{bp['blueprint_id']}）确定性生成采集配置与任务生成器",
-                authorized_inputs=[str(probe_out_dir / "plan.json")],
-            )
-            build_out = Path(t_build["out_dir"])
-            write_json(build_out / "site.json", site_cfg)
-            self.wb.record_decision(
-                sid,
-                role="build",
-                ticket_id=t_build["ticket_id"],
-                decision=f"蓝图快车道已生成基于 {tpl_build} 的采集配置（fast_path=true，零 LLM）。",
-                basis=bp["reason"],
-                artifact_refs=[str(build_out / "site.json")],
-            )
-
-            t_sched = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="schedule",
-                purpose="本地确定性规则引擎生成串并分发策略",
-                authorized_inputs=[str(build_out / "site.json")],
-            )
-            sched_out = Path(t_sched["out_dir"])
-            write_json(sched_out / "dispatch.json", dispatch_cfg)
-            self.wb.record_decision(
-                sid,
-                role="schedule",
-                ticket_id=t_sched["ticket_id"],
-                decision=f"本地规则选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
-                basis=dispatch_cfg["reason"],
-                artifact_refs=[str(sched_out / "dispatch.json")],
-            )
-            self.wb.record_pagination_receipt(
-                sid,
-                t_sched["ticket_id"],
-                dispatch_cfg.get("pagination_decision")
-                or {
-                    "agent_id": "scheduler_agent",
-                    "task_id": "pagination_decide",
-                    "source_id": target.get("source_id", ""),
-                    "status": "ok",
-                    "summary": f"本轮选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
-                    "decisions": [{"channel": "default", "mode": "serial", "reason": "serial_only", "window_size": 1}],
-                },
-            )
-
-            t_clean = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="clean",
-                purpose="确定性生成字段映射与关键词规则",
-                authorized_inputs=[str(probe_out_dir / "plan.json")],
-            )
-            clean_out = Path(t_clean["out_dir"])
-            write_json(clean_out / "mapping.json", mapping_cfg)
-            write_json(clean_out / "keywords.json", keywords_cfg)
-            self.wb.record_decision(
-                sid,
-                role="clean",
-                ticket_id=t_clean["ticket_id"],
-                decision="蓝图快车道已生成可离线重放的字段映射与词表规则（fast_path=true）。",
-                basis="按探测映射线索生成规则，保留全部原始引用与四类缺失标记。",
-                artifact_refs=[str(clean_out / "mapping.json")],
-            )
-        else:
-            # 2. Build (specialist path)
-            self.wb.update_session_status(sid, status="running", active_role="build", progress_message="采集开发 Agent 正在生成任务生成器与配置")
-            t_build = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="build",
-                purpose="按探测方案生成采集配置与幂等任务生成器",
-                authorized_inputs=[str(probe_out_dir / "plan.json")],
-            )
-            build_out = Path(t_build["out_dir"])
-            site_cfg = dict(plan["site_config"])
-            write_json(build_out / "site.json", site_cfg)
-            tpl_build = "probe/composite/mokahr_spa/v1" if site_cfg.get("collection_mode") == "mokahr_cdp" else "build/composite/list_with_details/v1"
-            self.wb.record_decision(
-                sid,
-                role="build",
-                ticket_id=t_build["ticket_id"],
-                decision=f"交付基于 {tpl_build} 的采集配置与幂等任务生成器。",
-                basis="按已验证的列表/分页结构分离站点参数与通用逻辑，保留完整批次与原始响应证据。",
-                artifact_refs=[str(build_out / "site.json")],
-            )
-
-            # 3. Schedule (always local deterministic rules!)
-            self.wb.update_session_status(sid, status="running", active_role="schedule", progress_message="本地确定性规则引擎正在评估分发配置")
-            t_sched = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="schedule",
-                purpose="本地确定性规则引擎对照完整性约束选定分发策略",
-                authorized_inputs=[str(build_out / "site.json")],
-            )
-            sched_out = Path(t_sched["out_dir"])
-            dispatch_cfg = decide_dispatch_strategy(
-                site_cfg,
-                target=target,
-                nodes=nodes,
-                constraints=constraints,
-                independent_pages=plan.get("independent_pages"),
-            )
-            write_json(sched_out / "dispatch.json", dispatch_cfg)
-            self.wb.record_decision(
-                sid,
-                role="schedule",
-                ticket_id=t_sched["ticket_id"],
-                decision=f"本地规则选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
-                basis=dispatch_cfg["reason"],
-                artifact_refs=[str(sched_out / "dispatch.json")],
-            )
-            self.wb.record_pagination_receipt(
-                sid,
-                t_sched["ticket_id"],
-                dispatch_cfg.get("pagination_decision")
-                or {
-                    "agent_id": "scheduler_agent",
-                    "task_id": "pagination_decide",
-                    "source_id": target.get("source_id", ""),
-                    "status": "ok",
-                    "summary": f"本轮选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
-                    "decisions": [{"channel": "default", "mode": "serial", "reason": "serial_only", "window_size": 1}],
-                },
-            )
-
-            # 4. Clean
-            self.wb.update_session_status(sid, status="running", active_role="clean", progress_message="清洗处理 Agent 正在生成字段映射与词表规则")
-            t_clean = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="clean",
-                purpose="建立字段映射、类型规范化与关键词规则",
-                authorized_inputs=[str(probe_out_dir / "plan.json")],
-            )
-            clean_out = Path(t_clean["out_dir"])
-            mapping_fields = plan.get("mapping_hint") or {}
-            if not mapping_fields and isinstance(plan.get("sample_item"), dict):
-                from ..runner.cdp_runtime import infer_mapping_from_sample
-                inf_fb = infer_mapping_from_sample(plan["sample_item"], domain=dom)
-                mapping_fields = inf_fb["mapping_hint"]
-                if dom != "recruitment" and inf_fb.get("inferred_fields"):
-                    target = dict(target)
-                    merged_fb = dict(target.get("fields") or {})
-                    for fk, ft in inf_fb["inferred_fields"].items():
-                        if fk == "item_id" and "news_id" in merged_fb:
-                            continue
-                        merged_fb.setdefault(fk, ft)
-                    target["fields"] = merged_fb
-            if not mapping_fields:
-                mapping_fields = (
-                    {
-                        "job_id": {"source": "list", "path": "id"},
-                        "title": {"source": "list", "path": "name"},
-                        "cities": {"source": "list", "path": "city"},
-                        "require": {"source": "detail", "path": "requirement"},
-                    }
-                    if dom == "recruitment"
-                    else {
-                        "item_id": {"source": "list", "path": "id"},
-                        "title": {"source": "list", "path": "title"},
-                    }
-                )
-            mapping_cfg = {"rule_version": f"{target['source_id']}-map-{flow_version}", "fields": mapping_fields}
-            kw_terms = list((constraints or {}).get("terms", ["SQL"] if dom == "recruitment" else []))
-            kw_fields = ["require", "title"] if dom == "recruitment" else (["title"] if "title" in (target.get("fields") or {}) else [])
-            keywords_cfg = {
-                "rule_version": f"{target['source_id']}-kw-{flow_version}",
-                "terms": kw_terms,
-                "fields": kw_fields,
-            }
-            write_json(clean_out / "mapping.json", mapping_cfg)
-            write_json(clean_out / "keywords.json", keywords_cfg)
-            self.wb.record_decision(
-                sid,
-                role="clean",
-                ticket_id=t_clean["ticket_id"],
-                decision="交付可离线重放的字段映射与词表匹配规则。",
-                basis="按主键关联原始记录，支持城市对象归一化与 HTML 清洗，保留全部原始引用与四类缺失标记。",
-                artifact_refs=[str(clean_out / "mapping.json")],
-            )
-            template_versions = {
-                "probe": (plan.get("templates_used") or ["jobs_cursor/v1"])[0],
-                "build": tpl_build,
-                "schedule": "local_scheduler/v1",
-                "execute": "run_batch/v1",
-                "clean": "clean_record/v1",
-                "inspect": "inspect_batch/v1",
-            }
-
-        # Adjust live external scope/coverage appropriately
+        target, site_cfg, dispatch_cfg, mapping_cfg, keywords_cfg, template_versions = self._compile_verified_plan_artifacts(
+            sid, target, plan, probe_out_dir, bp, self.service.list_nodes(), constraints=constraints, flow_version=flow_version,
+        )
         if not use_mock:
-            target.setdefault("max_missing", {})
-            if dom == "recruitment":
-                # Real production job boards occasionally omit optional city/require on 1-2% of postings; keep strict on ID/title
-                target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
-                target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
+            self._adjust_live_target_scope(target, plan, site_cfg)
 
-            dec_total = plan.get("declared_total")
-            has_declared_total = isinstance(dec_total, int) and dec_total > 0
-            if dom == "market":
-                # Real-time market streams mutate every second; always use bounded window verification
-                win_pages = int((target.get("scope") or {}).get("pages") or 5)
-                target["scope"] = {"mode": "window", "pages": win_pages}
-                target["coverage"] = {"basis": "pages", "required": win_pages}
-            elif site_cfg.get("pagination", {}).get("mode") in ("offset_auto", "cursor"):
-                target["scope"] = {"mode": "snapshot", "filter": "在招" if dom == "recruitment" else "全部"}
-                if has_declared_total:
-                    target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
-                else:
-                    target["coverage"] = {"basis": "pages_exhausted"}
-            elif plan.get("ats_detected") in ("tencent_career_api", "xhr_downgraded_l0", "xhr_downgraded_l1_csrf"):
-                base_pages = len((site_cfg.get("pagination") or {}).get("pages") or [1, 2])
-                variants = site_cfg.get("list_variants")
-                if isinstance(variants, list) and len(variants) > 0:
-                    pages_len = sum(len((v.get("pages") if isinstance(v, dict) else None) or ((site_cfg.get("pagination") or {}).get("pages") or [1, 2])) for v in variants)
-                else:
-                    pages_len = base_pages
-                target["scope"] = {"mode": "window", "channel": "social", "pages": pages_len}
-                target["coverage"] = {"basis": "pages", "required": pages_len}
-            elif plan.get("ats_detected") in ("feishu_hire", "mokahr_spa"):
-                target["scope"] = {"mode": "snapshot", "filter": "在招"}
-                target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
-
-        # 5. Assemble candidate package
         cand_pkg_dir = self.service.data_dir / "candidates" / f"{target['source_id']}_{flow_version}_{sid}"
         manifest = build_package(
-            cand_pkg_dir,
-            target=target,
-            site_cfg=site_cfg,
-            dispatch_cfg=dispatch_cfg,
-            mapping_cfg=mapping_cfg,
-            keywords_cfg=keywords_cfg,
-            flow_version=flow_version,
-            template_versions=template_versions,
-            required_capabilities=plan["required_capabilities"],
-            fixtures_dir=fixtures_dir,
-            expected_jsonl_path=expected_jsonl_path,
+            cand_pkg_dir, target=target, site_cfg=site_cfg, dispatch_cfg=dispatch_cfg,
+            mapping_cfg=mapping_cfg, keywords_cfg=keywords_cfg, flow_version=flow_version,
+            template_versions=template_versions, required_capabilities=plan["required_capabilities"],
+            fixtures_dir=fixtures_dir, expected_jsonl_path=expected_jsonl_path,
         )
-
-        # 6. Execute via Dual-Entry Verification (model & controller OFF!)
-        self.wb.update_session_status(sid, status="running", active_role="execute", progress_message="采集实施 Agent 正在执行双端（平台 + 独立 CLI）复验")
-        t_exec = self.wb.dispatch_ticket(
-            sid,
-            actor_role="controller",
-            target_role="execute",
-            purpose="试运行候选包并生成可追溯批次",
-            authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
+        return self._verify_and_finalize_intake_package(
+            sid=sid, target=target, plan=plan, bp=bp, probe_out_dir=probe_out_dir,
+            cand_pkg_dir=cand_pkg_dir, dispatch_cfg=dispatch_cfg, manifest=manifest,
+            use_mock=use_mock, base_url_override=base_url_override, cdp_url_override=cdp_url_override,
+            proxy_url=proxy_url, expected_jsonl_path=expected_jsonl_path, flow_version=flow_version,
+            use_llm=use_llm, activate=activate,
         )
-        verify_cfg: dict[str, Any] = {
-            "capabilities": plan["required_capabilities"],
-            "details_parallelism": dispatch_cfg["details_parallelism"],
-            "check_expected": bool(expected_jsonl_path),
-        }
-        if use_mock and base_url_override:
-            verify_cfg["base_url_override"] = base_url_override
-            verify_cfg["reset_mock_server"] = True
-        if cdp_url_override:
-            verify_cfg["cdp_url"] = cdp_url_override
-        if proxy_url:
-            verify_cfg["proxy_url"] = proxy_url
-
-        drift = 0.0 if use_mock else (0.15 if dom == "market" else 0.02)
-        verify_report = self.service.dual_entry_verify(
-            cand_pkg_dir,
-            verify_cfg,
-            repeat=2 if use_mock else 1,
-            allow_live_inventory_drift=drift,
-            allow_quality_advisory=(not use_mock),
-        )
-        qf = verify_report.get("quality_feedback") or {}
-        qf_note = ""
-        if qf.get("advisory_only") or (qf.get("exit_code") == 2 and qf.get("quality_reasons")):
-            reasons_txt = "；".join(str(x) for x in (qf.get("quality_reasons") or [])[:4])
-            qf_exit = qf.get("exit_code")
-            qf_note = f" 质量反馈（仅提示不拦截）：{reasons_txt or f'exit_code={qf_exit}'}"
-
-        self.wb.record_decision(
-            sid,
-            role="execute",
-            ticket_id=t_exec["ticket_id"],
-            decision="候选包已完成双端试跑，批次与尝试证据齐全。",
-            basis=f"平台与命令行复验完成，唯一记录数 {verify_report['unique_records']}，退出码 {verify_report['exit_code']}，模型调用 0 次。{qf_note}",
-            artifact_refs=[str(cand_pkg_dir / "manifest.json")],
-        )
-
-        overlap = self._check_cross_source_overlap(
-            source_id=str(target.get("source_id") or ""),
-            domain=str(target.get("domain") or ""),
-            entry_url=str(target.get("url") or plan.get("entry_url") or ""),
-            verify_report=verify_report,
-        )
-        for ow in overlap.get("warnings") or []:
-            self.wb.record_session_event(sid, "overlap_warning", ow)
-
-        overlap_note = ""
-        if overlap.get("blocked") and use_mock:
-            top = overlap["warnings"][0]
-            overlap_note = f" 同域跨频道重合阻断：与 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}），疑似未区分校招/社招/实习过滤参数。"
-        elif overlap.get("warnings"):
-            top = overlap["warnings"][0]
-            overlap_note = f" 提示：与同域源 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}）。"
-        sem_note = ""
-        if overlap.get("semantic_sample_count"):
-            sem_note = f" 语义抽检 {overlap['semantic_sample_count']} 条（标题非空 {overlap['title_non_empty']}/{overlap['semantic_sample_count']}）。"
-
-        if use_mock:
-            self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率、重合度与质量报告")
-            t_insp = self.wb.dispatch_ticket(
-                sid,
-                actor_role="controller",
-                target_role="inspect",
-                purpose="独立核验双端试跑覆盖率、同域重合度、字段质量与预期回归",
-                authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
-            )
-            effective_passed = bool(verify_report["passed"]) and not bool(overlap.get("blocked"))
-            self.wb.record_decision(
-                sid,
-                role="inspect",
-                ticket_id=t_insp["ticket_id"],
-                decision=(
-                    "双端校验全部通过，建议放行交付。"
-                    if effective_passed
-                    else ("双端复跑完成，但触发同域跨频道高重合度阻断，暂不上线。" if overlap.get("blocked") else "候选包未通过双端校验，建议阻断。")
-                ),
-                basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。{sem_note}{overlap_note}",
-            )
-        else:
-            effective_passed = bool(verify_report["passed"])
-
-        registered = None
-        if effective_passed:
-            registered = self.service.register_package_version(
-                cand_pkg_dir,
-                activate=activate,
-                dual_verify_report=verify_report,
-                note=f"Agent collaborative intake {sid}",
-            )
-            if (not bp["supported"]) or plan.get("probe_react_recovered") or plan.get("downgraded_to_l1_offline_decrypt") or plan.get("js_reverse_endpoint_discovered"):
-                suggest_name = re.sub(r"[^a-z0-9_]+", "_", str(target.get("source_id") or "custom").lower()).strip("_") or "custom_site"
-                self.wb.record_session_event(
-                    sid,
-                    "template_curation_suggestion",
-                    {
-                        "source_id": target.get("source_id"),
-                        "target_role": "js_reverse" if (plan.get("downgraded_to_l1_offline_decrypt") or plan.get("js_reverse_endpoint_discovered")) else "probe",
-                        "kind": "composite",
-                        "name": suggest_name,
-                        "version": "v1",
-                        "plan_path": str(probe_out_dir / "plan.json"),
-                        "reason": (
-                            "经 JS 逆向从前端代码检索并验证的非标接口"
-                            if plan.get("js_reverse_endpoint_discovered")
-                            else (
-                                "经 probe ReAct 工具环成功攻克的非标站点"
-                                if plan.get("probe_react_recovered")
-                                else ("经 JS 逆向验证可离线解密的 L1 站点" if plan.get("downgraded_to_l1_offline_decrypt") else "非标准蓝图站点首次验收上线")
-                            )
-                        ),
-                    },
-                )
-            # Trigger user-defined custom agents configured with hook_stage="post_inspect" on live intake only
-            if not use_mock and hasattr(self.service, "custom_agents"):
-                for ca in self.service.custom_agents.list_agents(enabled_only=True):
-                    if ca.get("hook_stage") == "post_inspect":
-                        try:
-                            self.run_custom_agent(
-                                role_id=str(ca["role_id"]),
-                                task_prompt=f"新源 `{target.get('source_id')}`（{flow_version}）已完成双端验收上线，请按你的职责执行附加复核。",
-                                source_id=str(target.get("source_id") or ""),
-                                session_id=sid,
-                                use_llm=use_llm,
-                                close_session=False,
-                            )
-                        except Exception as exc:
-                            self.wb.record_decision(
-                                sid,
-                                role="controller",
-                                decision=f"附加复核自定义 Agent `{ca.get('role_id')}` 执行失败（不影响已通过的主流程）。",
-                                basis=f"{type(exc).__name__}: {exc}",
-                            )
-            self.wb.record_decision(
-                sid,
-                role="controller",
-                decision=f"验收通过并交付 {target['source_id']} {flow_version}。",
-                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。{qf_note}{overlap_note}",
-                artifact_refs=[str(cand_pkg_dir / "manifest.json")],
-            )
-            self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report, "overlap": overlap})
-        else:
-            self.wb.record_decision(
-                sid,
-                role="controller",
-                decision="候选包未通过验收门禁，不启用新版本。",
-                basis=f"{overlap_note.strip() or f'verify_report={verify_report}'}",
-            )
-            self.wb.close_session(sid, status="blocked", summary={"verify": verify_report, "overlap": overlap})
-
-        return {
-            "session_id": sid,
-            "status": "completed" if effective_passed else "blocked",
-            "target": target,
-            "manifest": manifest,
-            "candidate_dir": str(cand_pkg_dir),
-            "dual_verify": verify_report,
-            "overlap": overlap,
-            "registered": registered,
-        }
 
     def run_intake_pipeline(
         self,

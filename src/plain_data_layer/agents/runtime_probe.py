@@ -29,6 +29,507 @@ def _rt() -> Any:
 class ProbeRuntimeMixin:
     """Mixin for CollaborativeOrchestrator."""
 
+    def _probe_tencent_l0(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        entry_url: str,
+        out_dir: Path,
+        prompt_text: str,
+        use_llm: bool,
+    ) -> dict[str, Any]:
+        st1, _, b1 = _rt()._safe_http_get(
+            "https://careers.tencent.com/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageIndex=1&pageSize=10"
+        )
+        st2, _, b2 = _rt()._safe_http_get(
+            "https://careers.tencent.com/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageIndex=2&pageSize=10"
+        )
+        d1 = json.loads(b1) if st1 == 200 else {}
+        d2 = json.loads(b2) if st2 == 200 else {}
+        posts1 = (d1.get("Data") or {}).get("Posts") or []
+        posts2 = (d2.get("Data") or {}).get("Posts") or []
+        ids1 = [str(p.get("PostId")) for p in posts1 if p.get("PostId")]
+        ids2 = [str(p.get("PostId")) for p in posts2 if p.get("PostId")]
+        unique_ids = list(dict.fromkeys(ids1 + ids2))
+        total = (d1.get("Data") or {}).get("Count")
+        ok = bool(ids1) and bool([i for i in ids2 if i not in set(ids1)])
+        plan = {
+            "ok": ok, "ready_for_build": ok, "entry_url": entry_url,
+            "ats_detected": "tencent_career_api",
+            "runtime_levels": {"list": "L0", "detail": "L0"},
+            "required_capabilities": ["http"],
+            "templates_used": ["probe/composite/page_json_api/v1"],
+            "declared_total": total, "first_ids": ids1[:5], "second_ids": ids2[:5],
+            "unique_2pages_count": len(unique_ids),
+            "sample_item": posts1[0] if posts1 else None,
+            "unresolved_limitations": [] if ok else ["腾讯列表接口未能取得两页不重复职位"],
+            "site_config": {
+                "base_url": "https://careers.tencent.com", "first_page_format": "json",
+                "page_endpoint": "/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageSize=20",
+                "page_param": "pageIndex", "offset_step": 20, "items_path": "Data.Posts",
+                "total_path": "Data.Count", "item_id_field": "PostId", "details_required": False,
+                "pagination": {"mode": "offset_auto", "max_pages": 300}, "retry_timeout": 1,
+            },
+            "mapping_hint": {
+                "job_id": {"source": "list", "path": "PostId"},
+                "title": {"source": "list", "path": "RecruitPostName"},
+                "cities": {"source": "list", "path": "LocationName"},
+                "require": {"source": "list", "path": "Responsibility"},
+            },
+        }
+        write_json(out_dir / "plan.json", plan)
+        dec, bas = self._call_llm_for_decision(
+            "probe", prompt_text, plan,
+            f"腾讯招聘列表接口可在 L0 独立复现（声明总数 {total}，两页去重 {len(unique_ids)} 条）。",
+            "通过 page_json_api/v1 验证第 1、2 页返回不重复 PostId，无需浏览器。",
+            use_llm,
+        )
+        rec = self.wb.record_decision(
+            session_id, role="probe", ticket_id=ticket["ticket_id"],
+            decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")],
+        )
+        return {"plan": plan, "decision": rec}
+
+    def _probe_feishu_l1(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        entry_url: str,
+        parsed_u: Any,
+        out_dir: Path,
+        prompt_text: str,
+        use_llm: bool,
+    ) -> dict[str, Any] | None:
+        import http.cookiejar
+
+        path_segs = [p for p in parsed_u.path.strip("/").split("/") if p]
+        portal = path_segs[0] if path_segs else "index"
+        base_u = f"{parsed_u.scheme}://{parsed_u.netloc}"
+        cj = http.cookiejar.CookieJar()
+        op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        csrf_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            "Content-Type": "application/json", "Accept": "application/json",
+            "website-path": portal, "Origin": base_u, "Referer": entry_url,
+        }
+        try:
+            creq = urllib.request.Request(f"{base_u}/api/v1/csrf/token", data=b"{}", headers=csrf_headers, method="POST")
+            with op.open(creq, timeout=15) as cr:
+                ctext = json.loads(cr.read().decode("utf-8", errors="replace"))
+            tok = (ctext.get("data") or {}).get("token")
+            if not tok:
+                for ck in cj:
+                    if ck.name == "atsx-csrf-token":
+                        tok = ck.value
+                        break
+            if tok:
+                csrf_headers["x-csrf-token"] = str(tok)
+
+            def _feishu_page(off: int) -> dict[str, Any]:
+                b = json.dumps({"portal_type": 2, "limit": 20, "offset": off, "keyword": "", "job_category_id_list": [], "location_code_list": []}).encode("utf-8")
+                rq = urllib.request.Request(f"{base_u}/api/v1/search/job/posts", data=b, headers=csrf_headers, method="POST")
+                with op.open(rq, timeout=15) as rr:
+                    return json.loads(rr.read().decode("utf-8", errors="replace"))
+
+            f1, f2 = _feishu_page(0), _feishu_page(20)
+            posts1 = (f1.get("data") or {}).get("job_post_list") or []
+            posts2 = (f2.get("data") or {}).get("job_post_list") or []
+            total_f = (f1.get("data") or {}).get("count")
+            ids1 = [str(p.get("id")) for p in posts1 if p.get("id")]
+            ids2 = [str(p.get("id")) for p in posts2 if p.get("id")]
+            if bool(ids1) and (bool(set(ids2) - set(ids1)) or (total_f is not None and len(ids1) >= int(total_f))):
+                plan = {
+                    "ok": True, "ready_for_build": True, "entry_url": entry_url,
+                    "ats_detected": "feishu_hire",
+                    "templates_used": ["probe/composite/feishu_hire/v1"],
+                    "runtime_levels": {"list": "L1", "detail": "inline_in_list"},
+                    "required_capabilities": ["http", "http_session"],
+                    "declared_total": total_f, "first_ids": ids1[:5], "second_ids": ids2[:5],
+                    "unique_2pages_count": len(dict.fromkeys(ids1 + ids2)),
+                    "sample_item": posts1[0] if posts1 else None,
+                    "site_config": {
+                        "base_url": base_u, "entry_url": entry_url, "http_method": "POST",
+                        "first_page_format": "json", "page_endpoint": "/api/v1/search/job/posts",
+                        "request_headers": {"Content-Type": "application/json", "Accept": "application/json", "website-path": portal, "Origin": base_u, "Referer": entry_url},
+                        "csrf_handshake": {"endpoint": "/api/v1/csrf/token", "method": "POST", "body": {}, "headers": {"website-path": portal, "Origin": base_u, "Referer": entry_url}, "token_path": "data.token", "cookie_name": "atsx-csrf-token", "header_name": "x-csrf-token"},
+                        "request_body_template": {"portal_type": 2, "limit": 20, "offset": 0, "keyword": "", "job_category_id_list": [], "location_code_list": []},
+                        "offset_body_key": "offset", "offset_step": 20, "items_path": "data.job_post_list",
+                        "total_path": "data.count", "item_id_field": "id", "details_required": False,
+                        "pagination": {"mode": "offset_auto", "max_pages": 200}, "retry_timeout": 1,
+                    },
+                    "mapping_hint": {
+                        "job_id": {"source": "list", "path": "id"},
+                        "title": {"source": "list", "path": "title"},
+                        "cities": {"source": "list", "path": "city_list"},
+                        "require": {"source": "list", "path": "requirement", "fallback_source": "list", "fallback_path": "description"},
+                    },
+                    "unresolved_limitations": [],
+                }
+                write_json(out_dir / "plan.json", plan)
+                dec, bas = self._call_llm_for_decision(
+                    "probe", prompt_text, plan,
+                    f"飞书招聘接口在 L1 CSRF 会话下验证通过（声明总数 {total_f}，两页去重 {plan['unique_2pages_count']} 条），无需浏览器，交采集开发。",
+                    f"通过 feishu_hire/v1 完成 /api/v1/csrf/token 握手并验证 offset=0/20 两页不重复，portal={portal}。",
+                    use_llm,
+                )
+                rec = self.wb.record_decision(
+                    session_id, role="probe", ticket_id=ticket["ticket_id"],
+                    decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")],
+                )
+                return {"plan": plan, "decision": rec}
+        except Exception:
+            logger.debug("Feishu L1 direct probe failed for ticket=%s", ticket.get("ticket_id"), exc_info=True)
+        return None
+
+    def _run_cdp_with_failover(
+        self,
+        session_id: str,
+        entry_url: str,
+        *,
+        is_mokahr: bool,
+        proxy_url: str | None,
+        proxy_node_id: str | None,
+        status: int,
+        domain: str,
+        exclude_endpoints: list[str] | None,
+    ) -> tuple[dict[str, Any], str | None, str | None, list[dict[str, Any]]]:
+        def _probe_progress(msg: str) -> None:
+            self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
+
+        active_proxy_url = proxy_url
+        active_proxy_node_id = proxy_node_id
+        node_failover_attempts: list[dict[str, Any]] = []
+        _probe_progress(f"L0 静态响应无法直接提取（HTTP {status}），启动高配有头 Chrome CDP 并执行 L0/L1/L2 降级实测...")
+        cdp_res = _rt().run_full_downgrade_probe(
+            entry_url, is_mokahr=is_mokahr, wait_sec=12.0, proxy_url=active_proxy_url,
+            progress_cb=_probe_progress, domain=domain, exclude_endpoints=exclude_endpoints,
+        )
+        return cdp_res, active_proxy_url, active_proxy_node_id, node_failover_attempts
+
+    def _handle_cdp_l0_downgrade_plan(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        entry_url: str,
+        out_dir: Path,
+        prompt_text: str,
+        cdp_res: dict[str, Any],
+        l0_win: dict[str, Any],
+        *,
+        active_proxy_url: str | None,
+        active_proxy_node_id: str | None,
+        node_failover_attempts: list[dict[str, Any]],
+        attempts_summary: str,
+        use_llm: bool,
+        probe_llm_fn: Any | None,
+        user_guidance: str | None,
+        goal_text: str | None,
+        exclude_endpoints: list[str] | None,
+        defer_js_discovery: bool,
+    ) -> dict[str, Any]:
+        lvl = str(l0_win.get("used_level") or "L0")
+        det_verified = bool(l0_win.get("detail_verified"))
+        tpls = ["probe/basic/cdp_observe/v1", "probe/basic/interactive_page_detail_diff/v1", "probe/composite/csrf_auto_downgrade/v1" if lvl == "L1" else "probe/composite/page_json_api/v1"]
+        sc_out = dict(l0_win["site_config"])
+        if active_proxy_node_id:
+            sc_out["preferred_proxy_node_id"] = active_proxy_node_id
+        plan = {
+            "ok": True, "ready_for_build": True, "goal_text": (goal_text or "").strip(),
+            "user_guidance": (user_guidance or "").strip(), "exclude_endpoints": list(exclude_endpoints or []),
+            "probe_verified_via_cdp": True, "downgraded_to_l0": True, "used_level": lvl,
+            "detail_verified": det_verified, "proxy_node_id": active_proxy_node_id,
+            "proxy_url": active_proxy_url, "node_failover_attempts": node_failover_attempts,
+            "entry_url": entry_url, "ats_detected": "xhr_downgraded_l1_csrf" if lvl == "L1" else "xhr_downgraded_l0",
+            "templates_used": tpls,
+            "runtime_levels": {"list": lvl, "detail": lvl if det_verified else "inline_in_list"},
+            "required_capabilities": ["http", "http_session"] if lvl == "L1" else ["http"],
+            "browser": cdp_res.get("browser"), "page_title": cdp_res.get("page_title"),
+            "captured_item_count": l0_win.get("page1_count"), "page2_item_count": l0_win.get("page2_count"),
+            "first_ids": l0_win.get("first_ids") or cdp_res.get("first_ids", []),
+            "second_ids": l0_win.get("second_ids") or cdp_res.get("second_ids", []),
+            "unique_2pages_count": l0_win.get("unique_2pages_count") or cdp_res.get("unique_2pages_count", 0),
+            "explored_nav_steps": cdp_res.get("explored_nav_steps", []), "page2_verified": True,
+            "declared_total": l0_win.get("declared_total"), "captured_apis": cdp_res.get("captured_apis", []),
+            "encrypted_apis": cdp_res.get("encrypted_apis", []), "observed_requests": cdp_res.get("observed_requests", []),
+            "page_html_snippet": cdp_res.get("page_html_snippet", ""),
+            "downgrade_attempts": cdp_res.get("downgrade_attempts") or [],
+            "sample_item": l0_win.get("sample_item"), "item_id_field": l0_win.get("item_id_field"),
+            "inferred_fields": l0_win.get("inferred_fields"), "site_config": sc_out,
+            "mapping_hint": l0_win.get("mapping_hint") or {}, "unresolved_limitations": [],
+        }
+        write_json(out_dir / "plan.json", plan)
+        node_note = f"（通过自动切换出口节点 {active_proxy_node_id}）" if active_proxy_node_id else ""
+        fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
+        dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, attempts_summary, use_llm)
+        dec_low = (dec or "").strip().lower()
+        probe_rejected = dec_low.startswith(("blocked", "reject")) or any(k in dec for k in ("不符合目标", "不匹配", "并非目标", "目标不符"))
+        if probe_rejected:
+            rejected_ep = f"{sc_out.get('base_url', '')}{sc_out.get('page_endpoint', '')}"
+            plan["ready_for_build"] = False
+            plan["downgraded_to_l0"] = False
+            plan["rejected_endpoint"] = rejected_ep
+            plan["unresolved_limitations"] = list(plan.get("unresolved_limitations") or []) + [bas or f"探测判定候选接口 {rejected_ep} 不符合目标。"]
+            write_json(out_dir / "plan.json", plan)
+            rec = self.wb.record_decision(session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")])
+            if defer_js_discovery:
+                return {"plan": plan, "decision": rec}
+            react_guidance = (
+                f"{(user_guidance or goal_text or '').strip()}；上一候选接口 {rejected_ep} 已被判定不符合用户目标（{(bas or '')[:160]}），"
+                "请避开该接口及 exclude_endpoints，从全量请求日志（observed_requests）、JS 数据脚本（如 var xxx=[...]）或页面源码中定位真正符合目标的免登录公开接口。"
+            ).lstrip("；")
+            react_plan = self._run_probe_react_fallback(
+                session_id, ticket, entry_url=entry_url, partial_plan=plan,
+                use_llm=use_llm, proxy_url=active_proxy_url, llm_fn=probe_llm_fn, user_guidance=react_guidance,
+            )
+            if react_plan is not None and react_plan.get("ready_for_build") is True:
+                write_json(out_dir / "plan.json", react_plan)
+                rec2 = self.wb.record_decision(
+                    session_id, role="probe", ticket_id=ticket["ticket_id"],
+                    decision=f"排除不符接口后经 probe ReAct 探索成功定位目标数据（第 1 页 {react_plan.get('page1_count')} 条、第 2 页 {react_plan.get('page2_count')} 条），交采集开发。",
+                    basis=f"通过 http_probe + verify_two_pages 验证通过（level={react_plan.get('used_level', 'L0')}）。",
+                    artifact_refs=[str(out_dir / "plan.json")],
+                )
+                return {"plan": react_plan, "decision": rec2}
+            return {"plan": plan, "decision": rec}
+        rec = self.wb.record_decision(session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")])
+        return {"plan": plan, "decision": rec}
+
+    def _probe_via_cdp_ladder(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        entry_url: str,
+        out_dir: Path,
+        prompt_text: str,
+        *,
+        is_mokahr: bool,
+        status: int,
+        use_llm: bool,
+        proxy_url: str | None,
+        proxy_node_id: str | None,
+        probe_llm_fn: Any | None,
+        domain: str,
+        user_guidance: str | None,
+        goal_text: str | None,
+        exclude_endpoints: list[str] | None,
+        defer_js_discovery: bool,
+    ) -> dict[str, Any]:
+        def _probe_progress(msg: str) -> None:
+            self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
+
+        cdp_res, active_proxy_url, active_proxy_node_id, node_failover_attempts = self._run_cdp_with_failover(
+            session_id, entry_url, is_mokahr=is_mokahr, proxy_url=proxy_url,
+            proxy_node_id=proxy_node_id, status=status, domain=domain, exclude_endpoints=exclude_endpoints,
+        )
+        diag_cat_first = (cdp_res.get("diagnostic") or {}).get("category") or "probe_blocked"
+        if not cdp_res.get("ok") and cdp_res.get("page_status") == 200 and diag_cat_first == "ok":
+            react_zero = self._run_probe_react_fallback(
+                session_id, ticket, entry_url=entry_url,
+                partial_plan={
+                    "page_title": cdp_res.get("page_title"), "captured_item_count": 0, "declared_total": None,
+                    "captured_apis": cdp_res.get("captured_apis") or [], "observed_requests": cdp_res.get("observed_requests") or [],
+                    "ssr_candidates": cdp_res.get("ssr_candidates") or [], "html_table_candidate": cdp_res.get("html_table_candidate"),
+                    "page_html_snippet": cdp_res.get("page_html_snippet") or "", "downgrade_attempts": cdp_res.get("downgrade_attempts") or [],
+                    "sample_item": None, "unresolved_limitations": ["云端 Chrome 访问 HTTP 200 但未自动捕获到列表 API，请基于全量请求清单与 HTML 源码排查接口、SSR 状态或表格。"],
+                },
+                use_llm=use_llm, proxy_url=active_proxy_url, llm_fn=probe_llm_fn, user_guidance=user_guidance,
+            )
+            if react_zero is not None:
+                write_json(out_dir / "plan.json", react_zero)
+                rec = self.wb.record_decision(
+                    session_id, role="probe", ticket_id=ticket["ticket_id"],
+                    decision=f"0 记录后经 probe ReAct 探索成功复现数据（第 1 页 {react_zero.get('page1_count')} 条、第 2 页 {react_zero.get('page2_count')} 条），交采集开发。",
+                    basis=f"通过请求日志与源码分析定位数据入口并经 verify_two_pages 验证通过（level={react_zero.get('used_level', 'L0')}）。",
+                    artifact_refs=[str(out_dir / "plan.json")],
+                )
+                return {"plan": react_zero, "decision": rec}
+
+        if not cdp_res.get("ok"):
+            node_failover_attempts.append({"node_id": active_proxy_node_id or "cloud-direct", "proxy_url": active_proxy_url, "ok": False, "diagnostic": diag_cat_first, "captured_item_count": int(cdp_res.get("captured_item_count") or 0)})
+            for fn in self._list_failover_proxy_nodes(exclude_proxy_url=active_proxy_url)[:4]:
+                fn_id, fn_name, fn_proxy = fn["node_id"], fn.get("name") or fn["node_id"], fn["proxy_url"]
+                _probe_progress(f"当前出口受阻（{diag_cat_first}），自动切换云端代理节点【{fn_name}】重试探测...")
+                alt_res = _rt().run_full_downgrade_probe(
+                    entry_url, is_mokahr=is_mokahr, wait_sec=12.0, proxy_url=fn_proxy,
+                    source_label=f"cloud_headed_chrome_via_{fn_id}", progress_cb=_probe_progress,
+                    domain=domain, exclude_endpoints=exclude_endpoints,
+                )
+                alt_diag = (alt_res.get("diagnostic") or {}).get("category") or ("ok" if alt_res.get("ok") else "probe_blocked")
+                node_failover_attempts.append({"node_id": fn_id, "node_name": fn_name, "proxy_url": fn_proxy, "ok": bool(alt_res.get("ok")), "diagnostic": alt_diag, "captured_item_count": int(alt_res.get("captured_item_count") or 0)})
+                if alt_res.get("ok"):
+                    cdp_res, active_proxy_url, active_proxy_node_id = alt_res, fn_proxy, fn_id
+                    break
+
+        if not cdp_res.get("ok"):
+            local_req = build_local_incognito_instructions(entry_url)
+            fail_reason = cdp_res.get("error") or cdp_res.get("nav_error") or (
+                f"云端有头 Google Chrome 访问返回 HTTP {cdp_res.get('page_status')}（诊断={cdp_res.get('diagnostic', {}).get('category')}，捕获记录数={cdp_res.get('captured_item_count', 0)}）"
+            )
+            plan = {
+                "ok": False, "ready_for_build": False, "needs_local_browser": True, "entry_url": entry_url,
+                "ats_detected": "mokahr_spa" if is_mokahr else "unknown_spa", "cloud_cdp_result": cdp_res,
+                "node_failover_attempts": node_failover_attempts, "local_browser_request": local_req,
+                "runtime_levels": {"list": "L3_local_incognito_cdp_requested", "detail": "unverified"},
+                "required_capabilities": ["http", "headed_cdp", "local_incognito_cdp"],
+                "unresolved_limitations": [
+                    f"云端直连及 {max(0, len(node_failover_attempts) - 1)} 个自动切换的代理节点均未能通过有头 Google Chrome CDP 获取有效数据：{fail_reason}。",
+                    "已请求接入用户本地 Google Chrome（无痕模式 --incognito）继续探测。",
+                ],
+            }
+            write_json(out_dir / "plan.json", plan)
+            dec, bas = self._call_llm_for_decision(
+                "probe", prompt_text, plan,
+                "云端有头 Chrome CDP 无法访问或未抓到目标数据，请求接入用户本地无痕模式 Google Chrome 继续探测。",
+                f"{fail_reason}。请在本机以 --incognito 无痕模式启动 Chrome 并接入 CDP 后点击继续探测。",
+                use_llm,
+            )
+            rec = self.wb.record_decision(session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")])
+            append_jsonl(self.wb._sdir(session_id) / "events.jsonl", {"type": "local_browser_request", "timestamp": utc_now_iso(), "data": {"ticket_id": ticket["ticket_id"], "reason": fail_reason, **local_req}})
+            return {"plan": plan, "decision": rec}
+
+        attempts = cdp_res.get("downgrade_attempts") or []
+        attempts_summary = "；".join(f"[{a.get('level')}] {a.get('reason', '')}" for a in attempts if a.get("reason"))
+        l0_win = cdp_res.get("l0_downgrade")
+        if l0_win and l0_win.get("ok") and l0_win.get("site_config"):
+            return self._handle_cdp_l0_downgrade_plan(
+                session_id, ticket, entry_url, out_dir, prompt_text, cdp_res, l0_win,
+                active_proxy_url=active_proxy_url, active_proxy_node_id=active_proxy_node_id,
+                node_failover_attempts=node_failover_attempts, attempts_summary=attempts_summary,
+                use_llm=use_llm, probe_llm_fn=probe_llm_fn, user_guidance=user_guidance,
+                goal_text=goal_text, exclude_endpoints=exclude_endpoints, defer_js_discovery=defer_js_discovery,
+            )
+        l2_ok = bool(cdp_res.get("l2_headless_ok"))
+        chosen = cdp_res.get("chosen_level") or "L3_headed_chrome_cdp"
+        if is_mokahr:
+            declared_total = cdp_res.get("declared_total")
+            p1_cnt, p2_cnt = int(cdp_res.get("captured_item_count") or 0), int(cdp_res.get("page2_item_count") or 0)
+            p2_ok = bool(cdp_res.get("page2_verified")) or (declared_total is not None and p1_cnt >= declared_total)
+            list_lvl = "L2_headless_chrome_js_inject" if l2_ok else "L3_headed_chrome_js_inject"
+            plan = {
+                "ok": True, "ready_for_build": p2_ok, "probe_verified_via_cdp": True,
+                "js_inject_decrypt_verified": bool(cdp_res.get("js_inject_decrypt_verified")),
+                "entry_url": entry_url, "ats_detected": "mokahr_spa",
+                "templates_used": ["probe/composite/mokahr_spa/v1"],
+                "runtime_levels": {"list": list_lvl, "detail": "inline_in_list" if cdp_res.get("has_inline_description") else list_lvl},
+                "required_capabilities": ["http", "headless_browser"] if l2_ok else ["http", "headed_cdp"],
+                "browser": cdp_res.get("browser"), "page_title": cdp_res.get("page_title"),
+                "captured_item_count": p1_cnt, "page2_item_count": p2_cnt, "page2_verified": p2_ok,
+                "first_ids": cdp_res.get("first_ids", []), "second_ids": cdp_res.get("second_ids", []),
+                "unique_2pages_count": cdp_res.get("unique_2pages_count", p1_cnt), "declared_total": declared_total,
+                "has_inline_description": cdp_res.get("has_inline_description", False),
+                "captured_apis": cdp_res.get("captured_apis", []), "encrypted_apis": cdp_res.get("encrypted_apis", []),
+                "downgrade_attempts": attempts, "sample_item": cdp_res.get("sample_item"),
+                "site_config": {
+                    "collection_mode": "mokahr_cdp", "headless": l2_ok, "base_url": entry_url.split("#", 1)[0].rstrip("/"),
+                    "entry_url": entry_url, "page_url_template": cdp_res.get("page_url_template"),
+                    "detail_url_template": cdp_res.get("detail_url_template", ""), "page_size": 30,
+                    "item_id_field": "id", "details_required": False,
+                    "pagination": {"mode": "hash_route_page", "max_pages": 40}, "wait_batch_sec": 15.0, "delay_sec": 0.35,
+                },
+                "mapping_hint": cdp_res.get("mapping_hint") or {},
+                "unresolved_limitations": [] if p2_ok else ["MokaHR 首屏已捕获但第 2 页哈希翻页未返回新职位，需复核分页规则。"],
+            }
+            write_json(out_dir / "plan.json", plan)
+            mode_desc = "L2 无头 Google Chrome + JS 注入解密" if l2_ok else "L3 有头 Google Chrome + JS 注入解密"
+            fb_dec = f"已完成 L0/L2/L3 阶梯降级实测，选定最小依赖【{mode_desc}】：首屏 {p1_cnt} 条、第 2 页 {p2_cnt} 条（不重复，声明总数 {declared_total}），交采集开发建包。" if p2_ok else f"Chrome CDP 首屏捕获 {p1_cnt} 条，但第 2 页翻页未验证通过。"
+            dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。", use_llm)
+            rec = self.wb.record_decision(session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")])
+            return {"plan": plan, "decision": rec}
+
+        plan = {
+            "ok": True, "ready_for_build": False, "probe_verified_via_cdp": True,
+            "js_inject_decrypt_verified": bool(cdp_res.get("js_inject_decrypt_verified")),
+            "entry_url": entry_url, "ats_detected": "spa_xhr_captured",
+            "templates_used": ["probe/basic/cdp_observe/v1"],
+            "runtime_levels": {"list": chosen, "detail": "unverified"},
+            "required_capabilities": ["http", "headless_browser" if l2_ok else "headed_cdp"],
+            "browser": cdp_res.get("browser"), "page_title": cdp_res.get("page_title"),
+            "captured_item_count": cdp_res.get("captured_item_count"), "declared_total": cdp_res.get("declared_total"),
+            "captured_apis": cdp_res.get("captured_apis", []), "encrypted_apis": cdp_res.get("encrypted_apis", []),
+            "downgrade_attempts": attempts, "sample_item": cdp_res.get("sample_item"),
+            "mapping_hint": cdp_res.get("mapping_hint") or {},
+            "unresolved_limitations": [f"已完成 L0/L2/L3 降级实测（首屏 {cdp_res.get('captured_item_count')} 条），但该 SPA 翻页参数尚未自动确认，需补充翻页规则后进入采集开发。"],
+        }
+        react_plan = self._run_probe_react_fallback(
+            session_id, ticket, entry_url=entry_url, partial_plan=plan,
+            use_llm=use_llm, proxy_url=active_proxy_url, llm_fn=probe_llm_fn, user_guidance=user_guidance,
+        )
+        if react_plan is not None:
+            write_json(out_dir / "plan.json", react_plan)
+            rec = self.wb.record_decision(
+                session_id, role="probe", ticket_id=ticket["ticket_id"],
+                decision=f"probe ReAct 探索成功复现两页不重复数据（第 1 页 {react_plan.get('page1_count')} 条、第 2 页 {react_plan.get('page2_count')} 条，声明总数 {react_plan.get('declared_total')}），交采集开发。",
+                basis=f"通过 http_probe + verify_two_pages 验证 site_config（level={react_plan.get('used_level', 'L0')}）。",
+                artifact_refs=[str(out_dir / "plan.json")],
+            )
+            return {"plan": react_plan, "decision": rec}
+        write_json(out_dir / "plan.json", plan)
+        rec = self.wb.record_decision(
+            session_id, role="probe", ticket_id=ticket["ticket_id"],
+            decision=f"已完成 L0/L2/L3 接口与无头降级实测（捕获首屏 {cdp_res.get('captured_item_count')} 条），暂需补充翻页规则。",
+            basis=attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。",
+            artifact_refs=[str(out_dir / "plan.json")],
+        )
+        return {"plan": plan, "decision": rec}
+
+    def _probe_generic_l0(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        entry_url: str,
+        out_dir: Path,
+        *,
+        status: int,
+        diag: dict[str, Any],
+        page_title: str,
+        body: str,
+        script_json_blocks: list[str],
+        is_feishu: bool,
+        is_beisen: bool,
+        is_xiaomi: bool,
+        use_llm: bool,
+        proxy_url: str | None,
+        probe_llm_fn: Any | None,
+        user_guidance: str | None,
+    ) -> dict[str, Any]:
+        limitation = f"对真实入口 {entry_url} 执行 L0 HTTP 实测返回 HTTP {status}（诊断={diag['category']}，标题='{page_title}'，长度={len(body)}B，内嵌 JSON 块={len(script_json_blocks)} 个）。"
+        if is_feishu:
+            hint = "识别为飞书招聘（*.jobs.feishu.cn），需通过 probe/composite/feishu_hire/v1 执行 L1 CSRF 会话握手并配置具体 portal 路径。"
+        elif is_beisen:
+            hint = "识别为北森招聘（*.zhiye.com），需通过 probe/composite/beisen_zhiye/v1 探测 GetJobAdPageList POST 接口参数。"
+        elif is_xiaomi:
+            hint = "识别为小米招聘，需通过 probe/composite/page_json_api/v1 探测 searchJobPage 接口。"
+        else:
+            hint = "未在 L0 静态响应中自动定位到可直接复现的职位列表接口，需要 CDP 抓包定位列表/详情 API 与翻页参数。"
+        plan = {
+            "ok": False, "ready_for_build": False, "entry_url": entry_url,
+            "http_status_l0": status, "diagnostic": diag, "page_title": page_title,
+            "body_length": len(body), "embedded_json_blocks": len(script_json_blocks),
+            "runtime_levels": {"list": "unverified", "detail": "unverified"},
+            "required_capabilities": ["http", "headless_browser"],
+            "unresolved_limitations": [limitation, hint],
+        }
+        react_plan = self._run_probe_react_fallback(
+            session_id, ticket, entry_url=entry_url, partial_plan=plan,
+            use_llm=use_llm, proxy_url=proxy_url, llm_fn=probe_llm_fn, user_guidance=user_guidance,
+        )
+        if react_plan is not None:
+            write_json(out_dir / "plan.json", react_plan)
+            rec = self.wb.record_decision(
+                session_id, role="probe", ticket_id=ticket["ticket_id"],
+                decision=f"probe ReAct 探索成功复现两页不重复数据（第 1 页 {react_plan.get('page1_count')} 条、第 2 页 {react_plan.get('page2_count')} 条），交采集开发。",
+                basis=f"通过 http_probe + verify_two_pages 验证 site_config（level={react_plan.get('used_level', 'L0')}）。",
+                artifact_refs=[str(out_dir / "plan.json")],
+            )
+            return {"plan": react_plan, "decision": rec}
+        write_json(out_dir / "plan.json", plan)
+        rec = self.wb.record_decision(
+            session_id, role="probe", ticket_id=ticket["ticket_id"],
+            decision="探测暂未通过：尚未取得可独立复现的真实列表/详情接口样本，不进入采集开发。",
+            basis=f"{limitation} {hint}", artifact_refs=[str(out_dir / "plan.json")],
+        )
+        return {"plan": plan, "decision": rec}
+
     def run_real_site_probe(
         self,
         session_id: str,
@@ -55,8 +556,6 @@ class ProbeRuntimeMixin:
         title_m = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.I | re.S)
         page_title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else ""
         diag = classify_http_response(status, body, ctype)
-
-        # Detect platform / ATS pattern from actual response & URL
         body_low = body.lower()
         is_mokahr = ("mokahr" in host) or ("mokahr" in body_low) or ("apply.careers.dji.com" in host)
         is_feishu = "jobs.feishu.cn" in host
@@ -65,626 +564,27 @@ class ProbeRuntimeMixin:
         is_xiaomi = "hr.xiaomi.com" in host
         script_json_blocks = re.findall(r'<script\b[^>]*type\s*=\s*["\']application/json["\'][^>]*>', body, flags=re.I)
 
-        # Case 1: Known L0 GET JSON site (Tencent) — verify real 2 pages!
         if is_tencent:
-            st1, _, b1 = _rt()._safe_http_get(
-                "https://careers.tencent.com/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageIndex=1&pageSize=10"
-            )
-            st2, _, b2 = _rt()._safe_http_get(
-                "https://careers.tencent.com/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageIndex=2&pageSize=10"
-            )
-            d1 = json.loads(b1) if st1 == 200 else {}
-            d2 = json.loads(b2) if st2 == 200 else {}
-            posts1 = (d1.get("Data") or {}).get("Posts") or []
-            posts2 = (d2.get("Data") or {}).get("Posts") or []
-            ids1 = [str(p.get("PostId")) for p in posts1 if p.get("PostId")]
-            ids2 = [str(p.get("PostId")) for p in posts2 if p.get("PostId")]
-            unique_ids = list(dict.fromkeys(ids1 + ids2))
-            total = (d1.get("Data") or {}).get("Count")
-            ok = bool(ids1) and bool([i for i in ids2 if i not in set(ids1)])
-            plan = {
-                "ok": ok,
-                "ready_for_build": ok,
-                "entry_url": entry_url,
-                "ats_detected": "tencent_career_api",
-                "runtime_levels": {"list": "L0", "detail": "L0"},
-                "required_capabilities": ["http"],
-                "templates_used": ["probe/composite/page_json_api/v1"],
-                "declared_total": total,
-                "first_ids": ids1[:5],
-                "second_ids": ids2[:5],
-                "unique_2pages_count": len(unique_ids),
-                "sample_item": posts1[0] if posts1 else None,
-                "unresolved_limitations": [] if ok else ["腾讯列表接口未能取得两页不重复职位"],
-                "site_config": {
-                    "base_url": "https://careers.tencent.com",
-                    "first_page_format": "json",
-                    "page_endpoint": "/tencentcareer/api/post/Query?language=zh-cn&area=cn&pageSize=20",
-                    "page_param": "pageIndex",
-                    "offset_step": 20,
-                    "items_path": "Data.Posts",
-                    "total_path": "Data.Count",
-                    "item_id_field": "PostId",
-                    "details_required": False,
-                    "pagination": {"mode": "offset_auto", "max_pages": 300},
-                    "retry_timeout": 1,
-                },
-                "mapping_hint": {
-                    "job_id": {"source": "list", "path": "PostId"},
-                    "title": {"source": "list", "path": "RecruitPostName"},
-                    "cities": {"source": "list", "path": "LocationName"},
-                    "require": {"source": "list", "path": "Responsibility"},
-                },
-            }
-            write_json(out_dir / "plan.json", plan)
-            dec, bas = self._call_llm_for_decision(
-                "probe",
-                prompt_text,
-                plan,
-                f"腾讯招聘列表接口可在 L0 独立复现（声明总数 {total}，两页去重 {len(unique_ids)} 条）。",
-                "通过 page_json_api/v1 验证第 1、2 页返回不重复 PostId，无需浏览器。",
-                use_llm,
-            )
-            rec = self.wb.record_decision(
-                session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
-            )
-            return {"plan": plan, "decision": rec}
-
-        # Case 1B: Feishu Hire (*.jobs.feishu.cn) -> Direct L1 CSRF handshake + POST /api/v1/search/job/posts!
+            return self._probe_tencent_l0(session_id, ticket, entry_url, out_dir, prompt_text, use_llm)
         if is_feishu:
-            import http.cookiejar
-            path_segs = [p for p in parsed_u.path.strip("/").split("/") if p]
-            portal = path_segs[0] if path_segs else "index"
-            base_u = f"{parsed_u.scheme}://{parsed_u.netloc}"
-            cj = http.cookiejar.CookieJar()
-            op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-            csrf_headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "website-path": portal,
-                "Origin": base_u,
-                "Referer": entry_url,
-            }
-            try:
-                creq = urllib.request.Request(f"{base_u}/api/v1/csrf/token", data=b"{}", headers=csrf_headers, method="POST")
-                with op.open(creq, timeout=15) as cr:
-                    ctext = json.loads(cr.read().decode("utf-8", errors="replace"))
-                tok = (ctext.get("data") or {}).get("token")
-                if not tok:
-                    for ck in cj:
-                        if ck.name == "atsx-csrf-token":
-                            tok = ck.value
-                            break
-                if tok:
-                    csrf_headers["x-csrf-token"] = str(tok)
-
-                def _feishu_page(off: int) -> dict[str, Any]:
-                    b = json.dumps({"portal_type": 2, "limit": 20, "offset": off, "keyword": "", "job_category_id_list": [], "location_code_list": []}).encode("utf-8")
-                    rq = urllib.request.Request(f"{base_u}/api/v1/search/job/posts", data=b, headers=csrf_headers, method="POST")
-                    with op.open(rq, timeout=15) as rr:
-                        return json.loads(rr.read().decode("utf-8", errors="replace"))
-
-                f1 = _feishu_page(0)
-                f2 = _feishu_page(20)
-                posts1 = (f1.get("data") or {}).get("job_post_list") or []
-                posts2 = (f2.get("data") or {}).get("job_post_list") or []
-                total_f = (f1.get("data") or {}).get("count")
-                ids1 = [str(p.get("id")) for p in posts1 if p.get("id")]
-                ids2 = [str(p.get("id")) for p in posts2 if p.get("id")]
-                p2_ok = bool(ids1) and (bool(set(ids2) - set(ids1)) or (total_f is not None and len(ids1) >= int(total_f)))
-                if p2_ok:
-                    site_cfg = {
-                        "base_url": base_u,
-                        "entry_url": entry_url,
-                        "http_method": "POST",
-                        "first_page_format": "json",
-                        "page_endpoint": "/api/v1/search/job/posts",
-                        "request_headers": {
-                            "Content-Type": "application/json",
-                            "Accept": "application/json",
-                            "website-path": portal,
-                            "Origin": base_u,
-                            "Referer": entry_url,
-                        },
-                        "csrf_handshake": {
-                            "endpoint": "/api/v1/csrf/token",
-                            "method": "POST",
-                            "body": {},
-                            "headers": {"website-path": portal, "Origin": base_u, "Referer": entry_url},
-                            "token_path": "data.token",
-                            "cookie_name": "atsx-csrf-token",
-                            "header_name": "x-csrf-token",
-                        },
-                        "request_body_template": {"portal_type": 2, "limit": 20, "offset": 0, "keyword": "", "job_category_id_list": [], "location_code_list": []},
-                        "offset_body_key": "offset",
-                        "offset_step": 20,
-                        "items_path": "data.job_post_list",
-                        "total_path": "data.count",
-                        "item_id_field": "id",
-                        "details_required": False,
-                        "pagination": {"mode": "offset_auto", "max_pages": 200},
-                        "retry_timeout": 1,
-                    }
-                    mapping_hint = {
-                        "job_id": {"source": "list", "path": "id"},
-                        "title": {"source": "list", "path": "title"},
-                        "cities": {"source": "list", "path": "city_list"},
-                        "require": {"source": "list", "path": "requirement", "fallback_source": "list", "fallback_path": "description"},
-                    }
-                    plan = {
-                        "ok": True,
-                        "ready_for_build": True,
-                        "entry_url": entry_url,
-                        "ats_detected": "feishu_hire",
-                        "templates_used": ["probe/composite/feishu_hire/v1"],
-                        "runtime_levels": {"list": "L1", "detail": "inline_in_list"},
-                        "required_capabilities": ["http", "http_session"],
-                        "declared_total": total_f,
-                        "first_ids": ids1[:5],
-                        "second_ids": ids2[:5],
-                        "unique_2pages_count": len(dict.fromkeys(ids1 + ids2)),
-                        "sample_item": posts1[0] if posts1 else None,
-                        "site_config": site_cfg,
-                        "mapping_hint": mapping_hint,
-                        "unresolved_limitations": [],
-                    }
-                    write_json(out_dir / "plan.json", plan)
-                    dec, bas = self._call_llm_for_decision(
-                        "probe",
-                        prompt_text,
-                        plan,
-                        f"飞书招聘接口在 L1 CSRF 会话下验证通过（声明总数 {total_f}，两页去重 {plan['unique_2pages_count']} 条），无需浏览器，交采集开发。",
-                        f"通过 feishu_hire/v1 完成 /api/v1/csrf/token 握手并验证 offset=0/20 两页不重复，portal={portal}。",
-                        use_llm,
-                    )
-                    rec = self.wb.record_decision(
-                        session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
-                    )
-                    return {"plan": plan, "decision": rec}
-            except Exception:
-                logger.debug("Failed loading cached probe plan for ticket=%s", ticket.get("ticket_id"), exc_info=True)
-
-        # Case 2: MokaHR SPA OR any L0-unreadable SPA -> High-cap Chrome CDP + full L0/L2 downgrade ladder!
+            res = self._probe_feishu_l1(session_id, ticket, entry_url, parsed_u, out_dir, prompt_text, use_llm)
+            if res is not None:
+                return res
         if is_mokahr or status != 200 or len(script_json_blocks) == 0:
-            def _probe_progress(msg: str) -> None:
-                self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
-
-            active_proxy_url = proxy_url
-            active_proxy_node_id = proxy_node_id
-            node_failover_attempts: list[dict[str, Any]] = []
-
-            _probe_progress(f"L0 静态响应无法直接提取（HTTP {status}），启动高配有头 Chrome CDP 并执行 L0/L1/L2 降级实测...")
-            cdp_res = _rt().run_full_downgrade_probe(
-                entry_url,
-                is_mokahr=is_mokahr,
-                wait_sec=12.0,
-                proxy_url=active_proxy_url,
-                progress_cb=_probe_progress,
-                domain=domain,
-                exclude_endpoints=exclude_endpoints,
+            return self._probe_via_cdp_ladder(
+                session_id, ticket, entry_url, out_dir, prompt_text,
+                is_mokahr=is_mokahr, status=status, use_llm=use_llm, proxy_url=proxy_url,
+                proxy_node_id=proxy_node_id, probe_llm_fn=probe_llm_fn, domain=domain,
+                user_guidance=user_guidance, goal_text=goal_text,
+                exclude_endpoints=exclude_endpoints, defer_js_discovery=defer_js_discovery,
             )
-
-            # Automatic proxy-node failover: if direct/current exit hit block/error, rotate through enabled sing-box nodes.
-            # When HTTP 200 & diagnostic==ok but 0 items, try probe ReAct source/request inspection FIRST before burning proxy failovers or pausing!
-            diag_cat_first = (cdp_res.get("diagnostic") or {}).get("category") or "probe_blocked"
-            if not cdp_res.get("ok") and cdp_res.get("page_status") == 200 and diag_cat_first == "ok":
-                react_zero = self._run_probe_react_fallback(
-                    session_id,
-                    ticket,
-                    entry_url=entry_url,
-                    partial_plan={
-                        "page_title": cdp_res.get("page_title"),
-                        "captured_item_count": 0,
-                        "declared_total": None,
-                        "captured_apis": cdp_res.get("captured_apis") or [],
-                        "observed_requests": cdp_res.get("observed_requests") or [],
-                        "ssr_candidates": cdp_res.get("ssr_candidates") or [],
-                        "html_table_candidate": cdp_res.get("html_table_candidate"),
-                        "page_html_snippet": cdp_res.get("page_html_snippet") or "",
-                        "downgrade_attempts": cdp_res.get("downgrade_attempts") or [],
-                        "sample_item": None,
-                        "unresolved_limitations": ["云端 Chrome 访问 HTTP 200 但未自动捕获到列表 API，请基于全量请求清单与 HTML 源码排查接口、SSR 状态或表格。"],
-                    },
-                    use_llm=use_llm,
-                    proxy_url=active_proxy_url,
-                    llm_fn=probe_llm_fn,
-                    user_guidance=user_guidance,
-                )
-                if react_zero is not None:
-                    write_json(out_dir / "plan.json", react_zero)
-                    rec = self.wb.record_decision(
-                        session_id,
-                        role="probe",
-                        ticket_id=ticket["ticket_id"],
-                        decision=f"0 记录后经 probe ReAct 探索成功复现数据（第 1 页 {react_zero.get('page1_count')} 条、第 2 页 {react_zero.get('page2_count')} 条），交采集开发。",
-                        basis=f"通过请求日志与源码分析定位数据入口并经 verify_two_pages 验证通过（level={react_zero.get('used_level', 'L0')}）。",
-                        artifact_refs=[str(out_dir / "plan.json")],
-                    )
-                    return {"plan": react_zero, "decision": rec}
-
-            if not cdp_res.get("ok"):
-                diag_cat = diag_cat_first
-                node_failover_attempts.append(
-                    {
-                        "node_id": active_proxy_node_id or "cloud-direct",
-                        "proxy_url": active_proxy_url,
-                        "ok": False,
-                        "diagnostic": diag_cat,
-                        "captured_item_count": int(cdp_res.get("captured_item_count") or 0),
-                    }
-                )
-                failover_nodes = self._list_failover_proxy_nodes(exclude_proxy_url=active_proxy_url)[:4]
-                for fn in failover_nodes:
-                    fn_id = fn["node_id"]
-                    fn_name = fn.get("name") or fn_id
-                    fn_proxy = fn["proxy_url"]
-                    _probe_progress(f"当前出口受阻（{diag_cat}），自动切换云端代理节点【{fn_name}】重试探测...")
-                    alt_res = _rt().run_full_downgrade_probe(
-                        entry_url,
-                        is_mokahr=is_mokahr,
-                        wait_sec=12.0,
-                        proxy_url=fn_proxy,
-                        source_label=f"cloud_headed_chrome_via_{fn_id}",
-                        progress_cb=_probe_progress,
-                        domain=domain,
-                        exclude_endpoints=exclude_endpoints,
-                    )
-                    alt_diag = (alt_res.get("diagnostic") or {}).get("category") or ("ok" if alt_res.get("ok") else "probe_blocked")
-                    node_failover_attempts.append(
-                        {
-                            "node_id": fn_id,
-                            "node_name": fn_name,
-                            "proxy_url": fn_proxy,
-                            "ok": bool(alt_res.get("ok")),
-                            "diagnostic": alt_diag,
-                            "captured_item_count": int(alt_res.get("captured_item_count") or 0),
-                        }
-                    )
-                    if alt_res.get("ok"):
-                        cdp_res = alt_res
-                        active_proxy_url = fn_proxy
-                        active_proxy_node_id = fn_id
-                        break
-
-            if cdp_res.get("ok"):
-                attempts = cdp_res.get("downgrade_attempts") or []
-                attempts_summary = "；".join(
-                    f"[{a.get('level')}] {a.get('reason', '')}" for a in attempts if a.get("reason")
-                )
-                l0_win = cdp_res.get("l0_downgrade")
-                l2_ok = bool(cdp_res.get("l2_headless_ok"))
-                chosen = cdp_res.get("chosen_level") or "L3_headed_chrome_cdp"
-
-                # Subcase 2A: Successfully downgraded captured GET/POST XHR API all the way to pure L0/L1 HTTP!
-                if l0_win and l0_win.get("ok") and l0_win.get("site_config"):
-                    lvl = str(l0_win.get("used_level") or "L0")
-                    det_verified = bool(l0_win.get("detail_verified"))
-                    req_caps = ["http", "http_session"] if lvl == "L1" else ["http"]
-                    tpls = ["probe/basic/cdp_observe/v1", "probe/basic/interactive_page_detail_diff/v1"]
-                    tpls.append("probe/composite/csrf_auto_downgrade/v1" if lvl == "L1" else "probe/composite/page_json_api/v1")
-                    sc_out = dict(l0_win["site_config"])
-                    if active_proxy_node_id:
-                        sc_out["preferred_proxy_node_id"] = active_proxy_node_id
-                    plan = {
-                        "ok": True,
-                        "ready_for_build": True,
-                        "goal_text": (goal_text or "").strip(),
-                        "user_guidance": (user_guidance or "").strip(),
-                        "exclude_endpoints": list(exclude_endpoints or []),
-                        "probe_verified_via_cdp": True,
-                        "downgraded_to_l0": True,
-                        "used_level": lvl,
-                        "detail_verified": det_verified,
-                        "proxy_node_id": active_proxy_node_id,
-                        "proxy_url": active_proxy_url,
-                        "node_failover_attempts": node_failover_attempts,
-                        "entry_url": entry_url,
-                        "ats_detected": "xhr_downgraded_l1_csrf" if lvl == "L1" else "xhr_downgraded_l0",
-                        "templates_used": tpls,
-                        "runtime_levels": {"list": lvl, "detail": lvl if det_verified else "inline_in_list"},
-                        "required_capabilities": req_caps,
-                        "browser": cdp_res.get("browser"),
-                        "page_title": cdp_res.get("page_title"),
-                        "captured_item_count": l0_win.get("page1_count"),
-                        "page2_item_count": l0_win.get("page2_count"),
-                        "first_ids": l0_win.get("first_ids") or cdp_res.get("first_ids", []),
-                        "second_ids": l0_win.get("second_ids") or cdp_res.get("second_ids", []),
-                        "unique_2pages_count": l0_win.get("unique_2pages_count") or cdp_res.get("unique_2pages_count", 0),
-                        "explored_nav_steps": cdp_res.get("explored_nav_steps", []),
-                        "page2_verified": True,
-                        "declared_total": l0_win.get("declared_total"),
-                        "captured_apis": cdp_res.get("captured_apis", []),
-                        "encrypted_apis": cdp_res.get("encrypted_apis", []),
-                        "observed_requests": cdp_res.get("observed_requests", []),
-                        "page_html_snippet": cdp_res.get("page_html_snippet", ""),
-                        "downgrade_attempts": attempts,
-                        "sample_item": l0_win.get("sample_item"),
-                        "item_id_field": l0_win.get("item_id_field"),
-                        "inferred_fields": l0_win.get("inferred_fields"),
-                        "site_config": sc_out,
-                        "mapping_hint": l0_win.get("mapping_hint") or {},
-                        "unresolved_limitations": [],
-                    }
-                    write_json(out_dir / "plan.json", plan)
-                    node_note = f"（通过自动切换出口节点 {active_proxy_node_id}）" if active_proxy_node_id else ""
-                    fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
-                    fb_bas = attempts_summary
-                    dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
-                    dec_low = (dec or "").strip().lower()
-                    probe_rejected = (
-                        dec_low.startswith("blocked")
-                        or dec_low.startswith("reject")
-                        or "不符合目标" in dec
-                        or "不匹配" in dec
-                        or "并非目标" in dec
-                        or "目标不符" in dec
-                    )
-                    if probe_rejected:
-                        rejected_ep = f"{sc_out.get('base_url', '')}{sc_out.get('page_endpoint', '')}"
-                        plan["ready_for_build"] = False
-                        plan["downgraded_to_l0"] = False
-                        plan["rejected_endpoint"] = rejected_ep
-                        plan["unresolved_limitations"] = list(plan.get("unresolved_limitations") or []) + [bas or f"探测判定候选接口 {rejected_ep} 不符合目标。"]
-                        write_json(out_dir / "plan.json", plan)
-                        rec = self.wb.record_decision(
-                            session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
-                        )
-                        if defer_js_discovery:
-                            return {"plan": plan, "decision": rec}
-                        react_guidance = (
-                            f"{(user_guidance or goal_text or '').strip()}；"
-                            f"上一候选接口 {rejected_ep} 已被判定不符合用户目标（{(bas or '')[:160]}），"
-                            "请避开该接口及 exclude_endpoints，从全量请求日志（observed_requests）、JS 数据脚本（如 var xxx=[...]）或页面源码中定位真正符合目标的免登录公开接口。"
-                        ).lstrip("；")
-                        react_plan = self._run_probe_react_fallback(
-                            session_id,
-                            ticket,
-                            entry_url=entry_url,
-                            partial_plan=plan,
-                            use_llm=use_llm,
-                            proxy_url=active_proxy_url,
-                            llm_fn=probe_llm_fn,
-                            user_guidance=react_guidance,
-                        )
-                        if react_plan is not None and react_plan.get("ready_for_build") is True:
-                            write_json(out_dir / "plan.json", react_plan)
-                            rec2 = self.wb.record_decision(
-                                session_id,
-                                role="probe",
-                                ticket_id=ticket["ticket_id"],
-                                decision=f"排除不符接口后经 probe ReAct 探索成功定位目标数据（第 1 页 {react_plan.get('page1_count')} 条、第 2 页 {react_plan.get('page2_count')} 条），交采集开发。",
-                                basis=f"通过 http_probe + verify_two_pages 验证通过（level={react_plan.get('used_level', 'L0')}）。",
-                                artifact_refs=[str(out_dir / "plan.json")],
-                            )
-                            return {"plan": react_plan, "decision": rec2}
-                        return {"plan": plan, "decision": rec}
-                    rec = self.wb.record_decision(
-                        session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
-                    )
-                    return {"plan": plan, "decision": rec}
-
-                # Subcase 2B: MokaHR SPA (either downgraded to L2 headless Chrome + JS inject, OR proven L3 headed Chrome + JS inject)
-                if is_mokahr:
-                    declared_total = cdp_res.get("declared_total")
-                    p1_cnt = int(cdp_res.get("captured_item_count") or 0)
-                    p2_cnt = int(cdp_res.get("page2_item_count") or 0)
-                    p2_ok = bool(cdp_res.get("page2_verified")) or (declared_total is not None and p1_cnt >= declared_total)
-                    use_headless = l2_ok
-                    req_caps = ["http", "headless_browser"] if use_headless else ["http", "headed_cdp"]
-                    list_lvl = "L2_headless_chrome_js_inject" if use_headless else "L3_headed_chrome_js_inject"
-                    site_cfg = {
-                        "collection_mode": "mokahr_cdp",
-                        "headless": use_headless,
-                        "base_url": entry_url.split("#", 1)[0].rstrip("/"),
-                        "entry_url": entry_url,
-                        "page_url_template": cdp_res.get("page_url_template"),
-                        "detail_url_template": cdp_res.get("detail_url_template", ""),
-                        "page_size": 30,
-                        "item_id_field": "id",
-                        "details_required": False,
-                        "pagination": {"mode": "hash_route_page", "max_pages": 40},
-                        "wait_batch_sec": 15.0,
-                        "delay_sec": 0.35,
-                    }
-                    plan = {
-                        "ok": True,
-                        "ready_for_build": p2_ok,
-                        "probe_verified_via_cdp": True,
-                        "js_inject_decrypt_verified": bool(cdp_res.get("js_inject_decrypt_verified")),
-                        "entry_url": entry_url,
-                        "ats_detected": "mokahr_spa",
-                        "templates_used": ["probe/composite/mokahr_spa/v1"],
-                        "runtime_levels": {"list": list_lvl, "detail": "inline_in_list" if cdp_res.get("has_inline_description") else list_lvl},
-                        "required_capabilities": req_caps,
-                        "browser": cdp_res.get("browser"),
-                        "page_title": cdp_res.get("page_title"),
-                        "captured_item_count": p1_cnt,
-                        "page2_item_count": p2_cnt,
-                        "page2_verified": p2_ok,
-                        "first_ids": cdp_res.get("first_ids", []),
-                        "second_ids": cdp_res.get("second_ids", []),
-                        "unique_2pages_count": cdp_res.get("unique_2pages_count", p1_cnt),
-                        "declared_total": declared_total,
-                        "has_inline_description": cdp_res.get("has_inline_description", False),
-                        "captured_apis": cdp_res.get("captured_apis", []),
-                        "encrypted_apis": cdp_res.get("encrypted_apis", []),
-                        "downgrade_attempts": attempts,
-                        "sample_item": cdp_res.get("sample_item"),
-                        "site_config": site_cfg,
-                        "mapping_hint": cdp_res.get("mapping_hint") or {},
-                        "unresolved_limitations": [] if p2_ok else ["MokaHR 首屏已捕获但第 2 页哈希翻页未返回新职位，需复核分页规则。"],
-                    }
-                    write_json(out_dir / "plan.json", plan)
-                    mode_desc = "L2 无头 Google Chrome + JS 注入解密" if use_headless else "L3 有头 Google Chrome + JS 注入解密"
-                    fb_dec = (
-                        f"已完成 L0/L2/L3 阶梯降级实测，选定最小依赖【{mode_desc}】：首屏 {p1_cnt} 条、第 2 页 {p2_cnt} 条（不重复，声明总数 {declared_total}），交采集开发建包。"
-                        if p2_ok
-                        else f"Chrome CDP 首屏捕获 {p1_cnt} 条，但第 2 页翻页未验证通过。"
-                    )
-                    fb_bas = attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。"
-                    dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
-                    rec = self.wb.record_decision(
-                        session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
-                    )
-                    return {"plan": plan, "decision": rec}
-
-                # Subcase 2C: Non-MokaHR SPA where L0 failed — try probe ReAct tool loop before blocking
-                plan = {
-                    "ok": True,
-                    "ready_for_build": False,
-                    "probe_verified_via_cdp": True,
-                    "js_inject_decrypt_verified": bool(cdp_res.get("js_inject_decrypt_verified")),
-                    "entry_url": entry_url,
-                    "ats_detected": "spa_xhr_captured",
-                    "templates_used": ["probe/basic/cdp_observe/v1"],
-                    "runtime_levels": {"list": chosen, "detail": "unverified"},
-                    "required_capabilities": ["http", "headless_browser" if l2_ok else "headed_cdp"],
-                    "browser": cdp_res.get("browser"),
-                    "page_title": cdp_res.get("page_title"),
-                    "captured_item_count": cdp_res.get("captured_item_count"),
-                    "declared_total": cdp_res.get("declared_total"),
-                    "captured_apis": cdp_res.get("captured_apis", []),
-                    "encrypted_apis": cdp_res.get("encrypted_apis", []),
-                    "downgrade_attempts": attempts,
-                    "sample_item": cdp_res.get("sample_item"),
-                    "mapping_hint": cdp_res.get("mapping_hint") or {},
-                    "unresolved_limitations": [
-                        f"已完成 L0/L2/L3 降级实测（首屏 {cdp_res.get('captured_item_count')} 条），但该 SPA 翻页参数尚未自动确认，需补充翻页规则后进入采集开发。"
-                    ],
-                }
-                react_plan = self._run_probe_react_fallback(
-                    session_id,
-                    ticket,
-                    entry_url=entry_url,
-                    partial_plan=plan,
-                    use_llm=use_llm,
-                    proxy_url=active_proxy_url,
-                    llm_fn=probe_llm_fn,
-                    user_guidance=user_guidance,
-                )
-                if react_plan is not None:
-                    plan = react_plan
-                    write_json(out_dir / "plan.json", plan)
-                    rec = self.wb.record_decision(
-                        session_id,
-                        role="probe",
-                        ticket_id=ticket["ticket_id"],
-                        decision=f"probe ReAct 探索成功复现两页不重复数据（第 1 页 {plan.get('page1_count')} 条、第 2 页 {plan.get('page2_count')} 条，声明总数 {plan.get('declared_total')}），交采集开发。",
-                        basis=f"通过 http_probe + verify_two_pages 验证 site_config（level={plan.get('used_level', 'L0')}）。",
-                        artifact_refs=[str(out_dir / "plan.json")],
-                    )
-                    return {"plan": plan, "decision": rec}
-                write_json(out_dir / "plan.json", plan)
-                fb_dec = f"已完成 L0/L2/L3 接口与无头降级实测（捕获首屏 {cdp_res.get('captured_item_count')} 条），暂需补充翻页规则。"
-                fb_bas = attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。"
-                rec = self.wb.record_decision(
-                    session_id, role="probe", ticket_id=ticket["ticket_id"], decision=fb_dec, basis=fb_bas, artifact_refs=[str(out_dir / "plan.json")]
-                )
-                return {"plan": plan, "decision": rec}
-
-            # Cloud headed Chrome CDP could NOT access URL or captured 0 items -> REQUEST USER LOCAL INCOGNITO CHROME!
-            local_req = build_local_incognito_instructions(entry_url)
-            fail_reason = cdp_res.get("error") or cdp_res.get("nav_error") or (
-                f"云端有头 Google Chrome 访问返回 HTTP {cdp_res.get('page_status')}（诊断={cdp_res.get('diagnostic', {}).get('category')}，捕获记录数={cdp_res.get('captured_item_count', 0)}）"
-            )
-            plan = {
-                "ok": False,
-                "ready_for_build": False,
-                "needs_local_browser": True,
-                "entry_url": entry_url,
-                "ats_detected": "mokahr_spa" if is_mokahr else "unknown_spa",
-                "cloud_cdp_result": cdp_res,
-                "node_failover_attempts": node_failover_attempts,
-                "local_browser_request": local_req,
-                "runtime_levels": {"list": "L3_local_incognito_cdp_requested", "detail": "unverified"},
-                "required_capabilities": ["http", "headed_cdp", "local_incognito_cdp"],
-                "unresolved_limitations": [
-                    f"云端直连及 {max(0, len(node_failover_attempts) - 1)} 个自动切换的代理节点均未能通过有头 Google Chrome CDP 获取有效数据：{fail_reason}。",
-                    "已请求接入用户本地 Google Chrome（无痕模式 --incognito）继续探测。",
-                ],
-            }
-            write_json(out_dir / "plan.json", plan)
-            fb_dec = "云端有头 Chrome CDP 无法访问或未抓到目标数据，请求接入用户本地无痕模式 Google Chrome 继续探测。"
-            fb_bas = f"{fail_reason}。请在本机以 --incognito 无痕模式启动 Chrome 并接入 CDP 后点击继续探测。"
-            dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
-            rec = self.wb.record_decision(
-                session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
-            )
-            # Emit structured local_browser_request event for the Workbench UI!
-            append_jsonl(
-                self.wb._sdir(session_id) / "events.jsonl",
-                {
-                    "type": "local_browser_request",
-                    "timestamp": utc_now_iso(),
-                    "data": {
-                        "ticket_id": ticket["ticket_id"],
-                        "reason": fail_reason,
-                        **local_req,
-                    },
-                },
-            )
-            return {"plan": plan, "decision": rec}
-
-        # Case 3: Other real external URL — honest L0 probe report (never fabricate mock data!)
-        limitation = (
-            f"对真实入口 {entry_url} 执行 L0 HTTP 实测返回 HTTP {status}（诊断={diag['category']}，标题='{page_title}'，长度={len(body)}B，内嵌 JSON 块={len(script_json_blocks)} 个）。"
+        return self._probe_generic_l0(
+            session_id, ticket, entry_url, out_dir,
+            status=status, diag=diag, page_title=page_title, body=body,
+            script_json_blocks=script_json_blocks, is_feishu=is_feishu,
+            is_beisen=is_beisen, is_xiaomi=is_xiaomi, use_llm=use_llm,
+            proxy_url=proxy_url, probe_llm_fn=probe_llm_fn, user_guidance=user_guidance,
         )
-        if is_feishu:
-            hint = "识别为飞书招聘（*.jobs.feishu.cn），需通过 probe/composite/feishu_hire/v1 执行 L1 CSRF 会话握手并配置具体 portal 路径。"
-        elif is_beisen:
-            hint = "识别为北森招聘（*.zhiye.com），需通过 probe/composite/beisen_zhiye/v1 探测 GetJobAdPageList POST 接口参数。"
-        elif is_xiaomi:
-            hint = "识别为小米招聘，需通过 probe/composite/page_json_api/v1 探测 searchJobPage 接口。"
-        else:
-            hint = "未在 L0 静态响应中自动定位到可直接复现的职位列表接口，需要 CDP 抓包定位列表/详情 API 与翻页参数。"
-
-        plan = {
-            "ok": False,
-            "ready_for_build": False,
-            "entry_url": entry_url,
-            "http_status_l0": status,
-            "diagnostic": diag,
-            "page_title": page_title,
-            "body_length": len(body),
-            "embedded_json_blocks": len(script_json_blocks),
-            "runtime_levels": {"list": "unverified", "detail": "unverified"},
-            "required_capabilities": ["http", "headless_browser"],
-            "unresolved_limitations": [limitation, hint],
-        }
-        react_plan = self._run_probe_react_fallback(
-            session_id,
-            ticket,
-            entry_url=entry_url,
-            partial_plan=plan,
-            use_llm=use_llm,
-            proxy_url=proxy_url,
-            llm_fn=probe_llm_fn,
-            user_guidance=user_guidance,
-        )
-        if react_plan is not None:
-            plan = react_plan
-            write_json(out_dir / "plan.json", plan)
-            rec = self.wb.record_decision(
-                session_id,
-                role="probe",
-                ticket_id=ticket["ticket_id"],
-                decision=f"probe ReAct 探索成功复现两页不重复数据（第 1 页 {plan.get('page1_count')} 条、第 2 页 {plan.get('page2_count')} 条），交采集开发。",
-                basis=f"通过 http_probe + verify_two_pages 验证 site_config（level={plan.get('used_level', 'L0')}）。",
-                artifact_refs=[str(out_dir / "plan.json")],
-            )
-            return {"plan": plan, "decision": rec}
-
-        write_json(out_dir / "plan.json", plan)
-        rec = self.wb.record_decision(
-            session_id,
-            role="probe",
-            ticket_id=ticket["ticket_id"],
-            decision="探测暂未通过：尚未取得可独立复现的真实列表/详情接口样本，不进入采集开发。",
-            basis=f"{limitation} {hint}",
-            artifact_refs=[str(out_dir / "plan.json")],
-        )
-        return {"plan": plan, "decision": rec}
 
     def _run_probe_react_fallback(
         self,
