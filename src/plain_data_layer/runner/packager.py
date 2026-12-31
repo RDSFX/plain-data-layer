@@ -9,21 +9,23 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from .utils import read_json, sha256_file, utc_now_iso, write_json
+from .manifest import check_component, check_relative, require_valid_package
+from .manifest import verify_package_manifest as verify_package_manifest
+from .utils import sha256_file, utc_now_iso, write_json
 
-RUNNER_VERSION = "0.5.0"
+RUNNER_VERSION = "0.5.1"
 
 BIN_FLOW_SH = """#!/usr/bin/env sh
 set -eu
 PKG_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-PYTHONPATH="$PKG_DIR/src" exec python3 -m runner.cli "$@" --package "$PKG_DIR"
+PYTHONPATH="$PKG_DIR/src" exec python3 -X utf8 -B -m runner.cli "$@" --package "$PKG_DIR"
 """
 
 BIN_FLOW_CMD = """@echo off
 setlocal
 set "PKG_DIR=%~dp0.."
 set "PYTHONPATH=%PKG_DIR%\\src"
-python -m runner.cli %* --package "%PKG_DIR%"
+python -X utf8 -B -m runner.cli %* --package "%PKG_DIR%"
 exit /b %ERRORLEVEL%
 """
 
@@ -64,6 +66,10 @@ def build_package(
     readme_notes: str = "",
 ) -> dict[str, Any]:
     """Assemble a complete self-contained flow package directory and write manifest.json."""
+    check_component(target.get("source_id"))
+    check_component(flow_version)
+    for rel in extra_src_files or {}:
+        check_relative(rel)
     pkg = Path(dest_dir).resolve()
     if pkg.exists():
         shutil.rmtree(pkg)
@@ -150,8 +156,8 @@ def build_package(
         f"- Required capabilities: `{required_capabilities or ['http']}`\n\n"
         "## Standalone Usage\n\n"
         "```bash\n"
-        "./bin/flow run --config config/local.example.json --output ./runs\n"
-        "./bin/flow replay --input ./runs/<run_id> --output ./checks\n"
+        "./bin/flow run --config config/local.example.json --output ../runs\n"
+        "./bin/flow replay --input ../runs/<run_id> --output ../checks\n"
         "```\n\n"
         "Exit codes: `0` allow, `2` quality/assertion failed, `3` execution failed.\n"
         + (f"\n## Notes\n\n{readme_notes}\n" if readme_notes else ""),
@@ -162,7 +168,7 @@ def build_package(
     # 6. Compute SHA-256 checksums for all package files (excluding manifest.json itself)
     checksums: dict[str, str] = {}
     for p in sorted(pkg.rglob("*")):
-        if p.is_file() and p.name != "manifest.json":
+        if p.is_file() and p != pkg / "manifest.json":
             rel = p.relative_to(pkg).as_posix()
             checksums[rel] = sha256_file(p)
 
@@ -182,34 +188,17 @@ def build_package(
         "checksums": checksums,
     }
     write_json(pkg / "manifest.json", manifest)
-    return manifest
-
-
-def verify_package_manifest(package_dir: str | Path) -> dict[str, Any]:
-    pkg = Path(package_dir).resolve()
-    manifest = read_json(pkg / "manifest.json")
-    missing = []
-    mismatched = []
-    for rel, expected_sha in manifest.get("checksums", {}).items():
-        fp = pkg / rel
-        if not fp.exists():
-            missing.append(rel)
-        elif sha256_file(fp) != expected_sha:
-            mismatched.append(rel)
-    return {
-        "valid": not missing and not mismatched,
-        "missing": missing,
-        "mismatched": mismatched,
-        "file_count": len(manifest.get("checksums", {})),
-    }
+    return require_valid_package(pkg)
 
 
 def export_package_zip(package_dir: str | Path, zip_path: str | Path) -> Path:
+    manifest = require_valid_package(package_dir)
     pkg = Path(package_dir).resolve()
     out = Path(zip_path).resolve()
+    if out.is_relative_to(pkg):
+        raise ValueError("Export destination must be outside package")
     out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(pkg.rglob("*")):
-            if p.is_file():
-                zf.write(p, arcname=p.relative_to(pkg).as_posix())
+        for name in ["manifest.json", *sorted(manifest["checksums"])]:
+            zf.write(pkg / name, arcname=name)
     return out

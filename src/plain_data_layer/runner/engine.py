@@ -10,11 +10,12 @@ from typing import Any
 from .clean import run_clean
 from .collect import run_collection
 from .inspect import run_inspect
+from .manifest import check_component, require_valid_package
 from .utils import new_run_id, read_json, sha256_file, utc_now_iso, write_json
 
 
 def _load_package_configs(package_dir: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
-    manifest = read_json(package_dir / "manifest.json")
+    manifest = require_valid_package(package_dir)
     target = read_json(package_dir / "target.json")
     site_cfg = read_json(package_dir / "config" / "site.json")
     dispatch_cfg = read_json(package_dir / "config" / "dispatch.json")
@@ -26,6 +27,7 @@ def run(
     config: str | Path | dict[str, Any] | None,
     output: str | Path,
     *,
+    run_id: str | None = None,
     mode: str = "run",
     baseline_dir: str | Path | None = None,
     platform_batch_id: str | None = None,
@@ -39,7 +41,7 @@ def run(
     - Zero LLM/model calls and zero controller callbacks.
     - Every invocation creates a unique batch directory under `output` (never overwrites).
     """
-    package_dir = Path(package).resolve()
+    package_dir = Path(package).absolute()
     manifest, target, site_cfg, dispatch_cfg = _load_package_configs(package_dir)
 
     if config is None:
@@ -60,8 +62,11 @@ def run(
         clean_overrides = run_cfg["clean_overrides"]
 
     output_root = Path(output).resolve()
+    if output_root.is_relative_to(package_dir.resolve()):
+        raise ValueError("Runner output must be outside package")
     output_root.mkdir(parents=True, exist_ok=True)
-    run_id = new_run_id("run")
+    run_id = run_id or new_run_id("run")
+    check_component(run_id)
     batch_dir = output_root / run_id
     batch_dir.mkdir(parents=True, exist_ok=False)
 
@@ -161,7 +166,7 @@ def replay(
     check_expected: bool | None = None,
 ) -> dict[str, Any]:
     """Offline replay from an existing raw batch directory: zero site requests, zero model calls."""
-    package_dir = Path(package).resolve()
+    package_dir = Path(package).absolute()
     raw_src = Path(input_dir).resolve()
     manifest, target, _site_cfg, _dispatch_cfg = _load_package_configs(package_dir)
 
@@ -182,6 +187,8 @@ def replay(
         clean_overrides = run_cfg["clean_overrides"]
 
     output_root = Path(output).resolve()
+    if output_root.is_relative_to(package_dir.resolve()):
+        raise ValueError("Runner output must be outside package")
     output_root.mkdir(parents=True, exist_ok=True)
     run_id = new_run_id("replay")
     batch_dir = output_root / run_id
