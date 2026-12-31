@@ -11,7 +11,6 @@ from typing import Any
 from ..agents.config import load_llm_config, save_llm_config, validate_llm_config
 from ..runner.utils import read_json, utc_now_iso
 from .cron import BEIJING, next_cron
-from .pg_store import save_db_config
 from .singbox import make_node_id, next_free_port, parse_proxy_uris
 
 logger = logging.getLogger(__name__)
@@ -27,19 +26,10 @@ class _PlatformOpsMixin:
         return self.store.pg.test_connection(cfg_override)
 
     def update_db_config(self, updates: dict[str, Any]) -> dict[str, Any]:
-        saved = save_db_config(self.store.pg.config_path, updates)
-        self.store.pg._enabled_flag = bool(saved.get("enabled", True))
-        connected = self.store.pg.probe(force=True)
-        if connected:
-            self.store._bootstrap_pg()
-        return self.store.db_status()
+        return self.store.configure_database(updates)
 
     def sync_local_to_pg(self) -> dict[str, Any]:
-        if not self.store.pg.probe(force=True):
-            raise RuntimeError(self.store.pg.status().get("last_error") or "PostgreSQL 无法连接")
-        disk_state = read_json(self.store.state_file)
-        summary = self.store.pg.sync_from_disk(disk_state, self.store.runs_dir, self.data_dir / "sessions")
-        return {"synced": summary, "database": self.store.db_status()}
+        return self.store.preview_migration()
 
     # ---------------- Manual Revision (A09) ----------------
     def initiate_manual_revision(

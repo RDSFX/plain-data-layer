@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -10,8 +11,6 @@ from .pg_schema import (
     _iso_from_db,
     _jsonb,
     _now_iso,
-    _read_json_safe,
-    _read_jsonl_safe,
     _ts_or_none,
 )
 
@@ -80,7 +79,8 @@ def _save_sources_and_versions(conn: Any, sources: dict[str, Any]) -> None:
                     template_versions = EXCLUDED.template_versions,
                     dual_verify = EXCLUDED.dual_verify,
                     status = EXCLUDED.status,
-                    note = EXCLUDED.note
+                    note = EXCLUDED.note,
+                    registered_at = EXCLUDED.registered_at
                 """,
                 (
                     sid,
@@ -165,8 +165,8 @@ def _save_in_flight(conn: Any, in_flight: dict[str, Any]) -> None:
         conn.execute(
             """
             INSERT INTO pdl_in_flight
-                (platform_batch_id, source_id, pinned_version, package_dir, baseline_batch_id, started_at)
-            VALUES (%s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()))
+                (platform_batch_id, source_id, pinned_version, package_dir, baseline_batch_id, started_at, payload)
+            VALUES (%s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s)
             """,
             (
                 pbid,
@@ -175,6 +175,7 @@ def _save_in_flight(conn: Any, in_flight: dict[str, Any]) -> None:
                 str(h.get("package_dir") or ""),
                 h.get("baseline_batch_id"),
                 _ts_or_none(h.get("started_at")),
+                _jsonb(h),
             ),
         )
 
@@ -217,8 +218,8 @@ def _save_schedules(conn: Any, schedules: list[dict[str, Any]]) -> None:
         conn.execute(
             """
             INSERT INTO pdl_schedules
-                (schedule_id, source_id, name, cron, enabled, next_run_at, last_run_at, last_exit_code, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s::timestamptz, %s::timestamptz, %s, COALESCE(%s::timestamptz, NOW()))
+                (schedule_id, source_id, name, cron, enabled, next_run_at, last_run_at, last_exit_code, last_error, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s::timestamptz, %s::timestamptz, %s, %s, COALESCE(%s::timestamptz, NOW()))
             """,
             (
                 str(sch["schedule_id"]),
@@ -229,6 +230,7 @@ def _save_schedules(conn: Any, schedules: list[dict[str, Any]]) -> None:
                 _ts_or_none(sch.get("next_run_at")),
                 _ts_or_none(sch.get("last_run_at")),
                 sch.get("last_exit_code"),
+                sch.get("last_error"),
                 _ts_or_none(sch.get("created_at")),
             ),
         )
@@ -262,7 +264,23 @@ def _save_agent_invocations(conn: Any, invocations: list[dict[str, Any]]) -> Non
 class _PostgresSyncMixin:
     """Snapshot persistence, clean-record ingest, session sync, and disk import helpers."""
 
-    def save_state_snapshot(self, state: dict[str, Any]) -> None:
+    @contextmanager
+    def _transaction(self, conn):
+        if conn is not None:
+            yield conn
+        else:
+            with self._lock, self._connect() as owned:
+                yield owned
+
+    @staticmethod
+    def _snapshot_revision(conn: Any) -> int:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext('plain_data_layer.snapshot'), 1)")
+        row = conn.execute("SELECT value FROM pdl_schema_meta WHERE key = 'state_revision'").fetchone()
+        return int(row["value"]) if row else 0
+
+    def save_state_snapshot(
+        self, state: dict[str, Any], *, batch_records=None, expected_revision=None, _conn=None
+    ) -> int:
         """Transactionally upsert canonical platform state into PostgreSQL."""
         sources: dict[str, Any] = state.get("sources") or {}
         batches: dict[str, Any] = state.get("batches") or {}
@@ -271,18 +289,31 @@ class _PostgresSyncMixin:
         schedules: list[dict[str, Any]] = state.get("schedules") or []
         invocations: list[dict[str, Any]] = state.get("agent_invocations") or []
 
-        with self._lock, self._connect() as conn:
+        with self._transaction(_conn) as conn:
+            revision = self._snapshot_revision(conn)
+            if expected_revision is not None and expected_revision != revision:
+                raise RuntimeError("PostgreSQL state revision conflict")
             _save_sources_and_versions(conn, sources)
             _save_batches(conn, batches, sources)
             _save_in_flight(conn, in_flight)
             _save_nodes(conn, nodes)
             _save_schedules(conn, schedules)
             _save_agent_invocations(conn, invocations)
-            self._tables = self._refresh_table_counts(conn)
+            if batch_records is not None:
+                self.ingest_batch_clean_records(*batch_records, _conn=conn)
+            conn.execute(
+                """INSERT INTO pdl_schema_meta (key, value) VALUES ('state_revision', %s)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()""",
+                (_jsonb(revision + 1),),
+            )
+            if _conn is None:
+                self._tables = self._refresh_table_counts(conn)
+            return revision + 1
 
-    def load_state_snapshot(self) -> dict[str, Any]:
+    def load_state_snapshot(self, *, _conn=None) -> dict[str, Any]:
         """Load canonical state dict matching state.json format."""
-        with self._lock, self._connect() as conn:
+        with self._transaction(_conn) as conn:
+            revision = self._snapshot_revision(conn)
             sources: dict[str, Any] = {}
             for r in conn.execute("SELECT * FROM pdl_sources ORDER BY source_id").fetchall():
                 extra = r.get("meta") if isinstance(r.get("meta"), dict) else {}
@@ -337,7 +368,7 @@ class _PostgresSyncMixin:
 
             in_flight: dict[str, Any] = {}
             for ir in conn.execute("SELECT * FROM pdl_in_flight ORDER BY started_at").fetchall():
-                in_flight[ir["platform_batch_id"]] = {
+                in_flight[ir["platform_batch_id"]] = ir.get("payload") or {
                     "platform_batch_id": ir["platform_batch_id"],
                     "source_id": ir["source_id"],
                     "pinned_version": ir["pinned_version"],
@@ -385,6 +416,7 @@ class _PostgresSyncMixin:
                         "next_run_at": _iso_from_db(sr.get("next_run_at")),
                         "last_run_at": _iso_from_db(sr.get("last_run_at")),
                         "last_exit_code": sr.get("last_exit_code"),
+                        **({"last_error": sr["last_error"]} if sr.get("last_error") else {}),
                         "created_at": _iso_from_db(sr.get("created_at")),
                     }
                 )
@@ -402,8 +434,10 @@ class _PostgresSyncMixin:
                     }
                 )
 
-            self._tables = self._refresh_table_counts(conn)
+            if _conn is None:
+                self._tables = self._refresh_table_counts(conn)
             return {
+                "_pg_revision": revision,
                 "sources": sources,
                 "batches": batches,
                 "in_flight": in_flight,
@@ -420,11 +454,11 @@ class _PostgresSyncMixin:
         source_id: str,
         domain: str,
         rows: list[dict[str, Any]],
+        *, _conn=None,
     ) -> int:
-        if not rows:
-            return 0
         count = 0
-        with self._lock, self._connect() as conn:
+        with self._transaction(_conn) as conn:
+            conn.execute("DELETE FROM pdl_clean_records WHERE run_id = %s", (run_id,))
             for idx, r in enumerate(rows):
                 rec_id = str(r.get("record_id") or r.get("job_id") or r.get("news_id") or f"{source_id}:{idx}")
                 title = str(r.get("title") or r.get("name") or rec_id)
@@ -467,7 +501,11 @@ class _PostgresSyncMixin:
                     ),
                 )
                 count += 1
-            self._tables = self._refresh_table_counts(conn)
+            actual = conn.execute("SELECT COUNT(*) AS n FROM pdl_clean_records WHERE run_id = %s", (run_id,)).fetchone()
+            if int(actual["n"]) != len(rows):
+                raise ValueError(f"Incomplete clean record index for {run_id}")
+            if _conn is None:
+                self._tables = self._refresh_table_counts(conn)
         return count
 
     def sync_session(
@@ -478,9 +516,10 @@ class _PostgresSyncMixin:
         *,
         ticket_count: int = 0,
         decision_count: int = 0,
+        _conn=None,
     ) -> None:
         sid = str(session_meta["session_id"])
-        with self._lock, self._connect() as conn:
+        with self._transaction(_conn) as conn:
             conn.execute(
                 """
                 INSERT INTO pdl_agent_sessions
@@ -546,56 +585,15 @@ class _PostgresSyncMixin:
                             _ts_or_none(ev.get("timestamp")),
                         ),
                     )
-            self._tables = self._refresh_table_counts(conn)
+            if _conn is None:
+                self._tables = self._refresh_table_counts(conn)
 
     def delete_session(self, session_id: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM pdl_agent_sessions WHERE session_id = %s", (session_id,))
             self._tables = self._refresh_table_counts(conn)
 
-    def sync_from_disk(self, state: dict[str, Any], runs_dir: Path, sessions_dir: Path) -> dict[str, int]:
-        """Idempotently migrate local state.json, clean.jsonl files, and sessions into PostgreSQL."""
-        self.save_state_snapshot(state)
-        sources = state.get("sources") or {}
-        batches = state.get("batches") or {}
-        records_synced = 0
-        for run_id, b in batches.items():
-            sid = str(b.get("source_id") or "")
-            dom = str(b.get("domain") or (sources.get(sid) or {}).get("domain") or "")
-            bdir = Path(b.get("batch_dir") or (runs_dir / sid / run_id))
-            rows = _read_jsonl_safe(bdir / "clean.jsonl")
-            if rows:
-                records_synced += self.ingest_batch_clean_records(run_id, sid, dom, rows)
+    def sync_from_disk(self, state, runs_dir: Path, sessions_dir: Path, *, dry_run=True, confirm_replace=False):
+        from .pg_migration import migrate
 
-        sessions_synced = 0
-        events_synced = 0
-        if sessions_dir.exists():
-            for sdir in sorted(sessions_dir.iterdir()):
-                if not sdir.is_dir():
-                    continue
-                meta = _read_json_safe(sdir / "session.json")
-                if not isinstance(meta, dict) or not meta.get("session_id"):
-                    continue
-                target = _read_json_safe(sdir / "target.json", {}) or {}
-                events = _read_jsonl_safe(sdir / "events.jsonl")
-                dispatches = _read_jsonl_safe(sdir / "dispatches.jsonl")
-                decisions = _read_jsonl_safe(sdir / "decisions.jsonl")
-                self.sync_session(
-                    meta,
-                    target,
-                    events,
-                    ticket_count=len(dispatches),
-                    decision_count=len(decisions),
-                )
-                sessions_synced += 1
-                events_synced += len(events)
-
-        return {
-            "sources": len(sources),
-            "batches": len(batches),
-            "clean_records": records_synced,
-            "sessions": sessions_synced,
-            "events": events_synced,
-            "nodes": len(state.get("nodes") or []),
-            "schedules": len(state.get("schedules") or []),
-        }
+        return migrate(self, state, runs_dir, sessions_dir, dry_run=dry_run, confirm_replace=confirm_replace)

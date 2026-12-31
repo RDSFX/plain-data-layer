@@ -8,6 +8,10 @@ from typing import Any
 from .pg_schema import _iso_from_db
 
 
+def _literal_search(q: str) -> str:
+    return "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 class _PostgresQueryMixin:
     """Read-only paginated query helpers for PostgresStore."""
 
@@ -36,11 +40,12 @@ class _PostgresQueryMixin:
             params.append(mode)
         if q:
             where.append("(run_id ILIKE %s OR source_id ILIKE %s OR COALESCE(batch_label,'') ILIKE %s)")
-            like = f"%{q.strip()}%"
+            like = _literal_search(q)
             params.extend([like, like, like])
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""
 
         with self._connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM pdl_batches {where_sql}", params).fetchone()["cnt"])
             stats_row = conn.execute(
                 """
@@ -55,7 +60,7 @@ class _PostgresQueryMixin:
             ).fetchone()
             offset = (page - 1) * page_size
             rows = conn.execute(
-                f"SELECT * FROM pdl_batches {where_sql} ORDER BY started_at DESC LIMIT %s OFFSET %s",
+                f'SELECT * FROM pdl_batches {where_sql} ORDER BY started_at DESC, run_id COLLATE "C" DESC LIMIT %s OFFSET %s',
                 [*params, page_size, offset],
             ).fetchall()
 
@@ -109,22 +114,22 @@ class _PostgresQueryMixin:
         if anomalies_only:
             where.append("has_anomalies = TRUE")
         if q:
-            like = f"%{q.strip()}%"
+            like = _literal_search(q)
             where.append("(record_id ILIKE %s OR title ILIKE %s OR record_json::text ILIKE %s)")
             params.extend([like, like, like])
         where_sql = f"WHERE {' AND '.join(where)}"
 
         with self._connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM pdl_clean_records {where_sql}", params).fetchone()["cnt"])
-            anom_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM pdl_clean_records WHERE run_id = %s AND has_anomalies = TRUE",
-                    (run_id,),
-                ).fetchone()["cnt"]
-            )
+            stats = conn.execute(
+                "SELECT COUNT(*) AS indexed, COUNT(*) FILTER (WHERE has_anomalies) AS anomalies "
+                "FROM pdl_clean_records WHERE run_id = %s",
+                (run_id,),
+            ).fetchone()
             offset = (page - 1) * page_size
             rows = conn.execute(
-                f"SELECT record_json FROM pdl_clean_records {where_sql} ORDER BY has_anomalies DESC, record_id ASC LIMIT %s OFFSET %s",
+                f"SELECT record_json FROM pdl_clean_records {where_sql} ORDER BY has_anomalies DESC, record_id COLLATE \"C\" ASC LIMIT %s OFFSET %s",
                 [*params, page_size, offset],
             ).fetchall()
 
@@ -134,8 +139,22 @@ class _PostgresQueryMixin:
             "page": page,
             "page_size": page_size,
             "total_pages": max(1, math.ceil(total / page_size)) if total else 1,
-            "anomaly_count": anom_cnt,
+            "anomaly_count": int(stats["anomalies"]),
+            "indexed_count": int(stats["indexed"]),
         }
+
+    def load_domain_records(self, domain: str, run_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Read dimensions and page input from a single snapshot, before any filtering."""
+        grouped: dict[str, list[dict[str, Any]]] = {rid: [] for rid in run_ids}
+        if run_ids:
+            with self._connect() as conn:
+                for row in conn.execute(
+                    'SELECT run_id, record_json FROM pdl_clean_records WHERE domain = %s AND run_id = ANY(%s) '
+                    'ORDER BY run_id, record_id COLLATE "C"',
+                    (domain, run_ids),
+                ):
+                    grouped[row["run_id"]].append(row["record_json"])
+        return grouped
 
     def query_domain_records(
         self,
@@ -157,16 +176,17 @@ class _PostgresQueryMixin:
             where.append("source_id = %s")
             params.append(source_id)
         if q:
-            like = f"%{q.strip()}%"
+            like = _literal_search(q)
             where.append("(record_id ILIKE %s OR title ILIKE %s OR record_json::text ILIKE %s)")
             params.extend([like, like, like])
         where_sql = f"WHERE {' AND '.join(where)}"
 
         with self._connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             total = int(conn.execute(f"SELECT COUNT(*) AS cnt FROM pdl_clean_records {where_sql}", params).fetchone()["cnt"])
             offset = (page - 1) * page_size
             rows = conn.execute(
-                f"SELECT record_json FROM pdl_clean_records {where_sql} ORDER BY source_id ASC, record_id ASC LIMIT %s OFFSET %s",
+                f"SELECT record_json FROM pdl_clean_records {where_sql} ORDER BY source_id COLLATE \"C\" ASC, record_id COLLATE \"C\" ASC LIMIT %s OFFSET %s",
                 [*params, page_size, offset],
             ).fetchall()
 

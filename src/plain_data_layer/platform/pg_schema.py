@@ -10,6 +10,8 @@ from typing import Any
 
 import yaml
 
+from ..runner.utils import _atomic_write_text
+
 try:
     import psycopg
     from psycopg.rows import dict_row
@@ -22,7 +24,7 @@ except ImportError:  # pragma: no cover - optional runtime dependency fallback
     Jsonb = None  # type: ignore[assignment]
     HAS_PSYCOPG = False
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _DISABLED_DSN_VALUES = {"disabled", "off", "none", "false", "0"}
 
 SCHEMA_SQL = """
@@ -123,6 +125,8 @@ CREATE TABLE IF NOT EXISTS pdl_in_flight (
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE pdl_in_flight ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb;
+
 CREATE TABLE IF NOT EXISTS pdl_nodes (
     node_id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -153,6 +157,7 @@ CREATE TABLE IF NOT EXISTS pdl_schedules (
     last_exit_code INTEGER,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE pdl_schedules ADD COLUMN IF NOT EXISTS last_error TEXT;
 CREATE INDEX IF NOT EXISTS idx_pdl_schedules_source
     ON pdl_schedules (source_id);
 
@@ -364,7 +369,7 @@ def save_db_config(config_path: str | Path, updates: dict[str, Any]) -> dict[str
     path.parent.mkdir(parents=True, exist_ok=True)
     header = "# PostgreSQL 数据库连接配置（支持通过环境变量 PDL_PG_DSN 或 DATABASE_URL 覆盖）\n"
     body = yaml.safe_dump({"postgres": current}, allow_unicode=True, sort_keys=False)
-    path.write_text(header + body, encoding="utf-8")
+    _atomic_write_text(path, header + body)
     return current
 
 

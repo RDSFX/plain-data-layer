@@ -14,6 +14,42 @@ from ..runner.utils import read_json, read_jsonl, utc_now_iso
 logger = logging.getLogger(__name__)
 
 
+def _expected_count(meta: dict[str, Any]) -> int | None:
+    return (meta.get("quality_summary") or {}).get("clean_records")
+
+
+def _disk_records(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    path = Path(meta["batch_dir"]) / "clean.jsonl"
+    expected = _expected_count(meta)
+    rows = read_jsonl(path)
+    if meta.get("status") != "failed" and (
+        (expected is None and not path.is_file()) or (expected is not None and expected != len(rows))
+    ):
+        raise RuntimeError(f"Incomplete clean record evidence for batch {meta.get('run_id')}")
+    return rows
+
+
+def _partial_evidence(path: Path, warnings: list[str]) -> Any:
+    """A crash may leave a torn last line. Keep all preceding readable evidence."""
+    if path.suffix == ".jsonl":
+        rows = []
+        if path.is_file():
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if line.strip():
+                        try:
+                            rows.append(json.loads(line))
+                        except ValueError:
+                            warnings.append(path.name)
+                            break
+        return rows
+    try:
+        return read_json(path) if path.is_file() else None
+    except ValueError:
+        warnings.append(path.name)
+        return None
+
+
 class _PlatformQueryMixin:
     """Read-only queries, pagination config/preview, and pipeline overview for PlatformService."""
 
@@ -23,6 +59,18 @@ class _PlatformQueryMixin:
         if not meta:
             raise KeyError(f"Batch not found: {run_id}")
         bdir = Path(meta["batch_dir"])
+        if meta.get("status") == "failed":
+            warnings: list[str] = []
+            run = _partial_evidence(bdir / "run.json", warnings)
+            return {
+                "run": {**(run if isinstance(run, dict) else {}), **meta},
+                "quality": _partial_evidence(bdir / "quality.json", warnings) or meta.get("quality_summary", {}),
+                "anomalies": _partial_evidence(bdir / "anomalies.json", warnings),
+                "repair_log": None,
+                **{key: _partial_evidence(bdir / f"{key}.jsonl", warnings)
+                   for key in ("tasks", "attempts", "clean", "changes")},
+                "incomplete_files": warnings,
+            }
         run_data = read_json(bdir / "run.json")
         source_id = run_data.get("source_id", "")
         repair_log_path = self.data_dir / "repair_logs" / f"{source_id}.json"
@@ -33,7 +81,7 @@ class _PlatformQueryMixin:
             "repair_log": read_json(repair_log_path) if repair_log_path.exists() else None,
             "tasks": read_jsonl(bdir / "tasks.jsonl"),
             "attempts": read_jsonl(bdir / "attempts.jsonl"),
-            "clean": read_jsonl(bdir / "clean.jsonl"),
+            "clean": _disk_records(meta),
             "changes": read_jsonl(bdir / "changes.jsonl"),
         }
 
@@ -92,9 +140,6 @@ class _PlatformQueryMixin:
             b = st["batches"][abid]
             if b.get("exit_code") not in (0, 2) or b.get("gate_decision") == "block":
                 continue
-            bdir = Path(b["batch_dir"])
-            rows = read_jsonl(bdir / "clean.jsonl")
-            records.extend(rows)
             run_ids.append(abid)
             used_batches.append(
                 {
@@ -102,9 +147,25 @@ class _PlatformQueryMixin:
                     "flow_version": b.get("flow_version"),
                     "run_id": abid,
                     "gate_decision": b.get("gate_decision") or ("allow" if b.get("exit_code") == 0 else "allow_with_warning"),
-                    "record_count": len(rows),
                 }
             )
+        # The response includes all records and dimensions. Page that same verified snapshot.
+        grouped = None
+        if self.store.pg_ready and run_ids:
+            try:
+                indexed = self.store.pg.load_domain_records(domain, run_ids)
+                if all(len(indexed[rid]) == _expected_count(st["batches"][rid]) for rid in run_ids):
+                    grouped = indexed
+                else:
+                    logger.warning("Incomplete PostgreSQL domain index; falling back to JSON")
+            except Exception:
+                logger.warning("PostgreSQL domain query failed; falling back to JSON")
+        for batch in used_batches:
+            rid = batch["run_id"]
+            rows = grouped[rid] if grouped is not None else _disk_records(st["batches"][rid])
+            batch["record_count"] = len(rows)
+            records.extend(rows)
+        records.sort(key=lambda r: (str(r.get("source_id", "")), str(r.get("record_id", ""))))
         # B1: Compute cross-source aggregation dimensions
         by_source: dict[str, int] = {}
         by_city: dict[str, int] = {}
@@ -122,6 +183,7 @@ class _PlatformQueryMixin:
 
         out: dict[str, Any] = {
             "domain": domain,
+            "backend": "postgresql" if grouped is not None else "json_fallback",
             "used_batches": used_batches,
             "total_records": len(records),
             "dimensions": {
@@ -134,22 +196,12 @@ class _PlatformQueryMixin:
         if page is not None:
             pg_num = max(1, int(page))
             ps = max(1, min(100, int(page_size)))
-            if self.store.pg.connected:
-                try:
-                    paged = self.store.pg.query_domain_records(
-                        domain, run_ids, source_id=source_id, q=q, page=pg_num, page_size=ps
-                    )
-                    out.update(paged)
-                    return out
-                except Exception:
-                    logger.warning("PostgreSQL domain aggregation query failed for domain=%s; falling back to JSON", domain, exc_info=True)
             filtered = records
             if source_id:
                 filtered = [r for r in filtered if str(r.get("source_id") or "") == source_id]
             if q:
                 ql = q.strip().lower()
                 filtered = [r for r in filtered if ql in json.dumps(r, ensure_ascii=False).lower()]
-            filtered.sort(key=lambda x: (str(x.get("source_id", "")), str(x.get("record_id", ""))))
             total = len(filtered)
             start = (pg_num - 1) * ps
             out.update(
@@ -176,7 +228,7 @@ class _PlatformQueryMixin:
     ) -> dict[str, Any]:
         pg_num = max(1, int(page))
         ps = max(1, min(100, int(page_size)))
-        if self.store.pg.connected:
+        if self.store.pg_ready:
             try:
                 res = self.store.pg.query_batches(
                     source_id=source_id,
@@ -214,9 +266,9 @@ class _PlatformQueryMixin:
                 for b in filtered
                 if ql in str(b.get("run_id", "")).lower()
                 or ql in str(b.get("source_id", "")).lower()
-                or ql in str(b.get("batch_label", "")).lower()
+                or ql in str(b.get("batch_label") or "").lower()
             ]
-        filtered.sort(key=lambda x: str(x.get("started_at", "")), reverse=True)
+        filtered.sort(key=lambda x: (str(x.get("started_at", "")), x.get("run_id", "")), reverse=True)
         total = len(filtered)
         start = (pg_num - 1) * ps
         return {
@@ -240,7 +292,12 @@ class _PlatformQueryMixin:
     ) -> dict[str, Any]:
         pg_num = max(1, int(page))
         ps = max(1, min(100, int(page_size)))
-        if self.store.pg.connected:
+        st = self.store.read()
+        meta = st.get("batches", {}).get(run_id)
+        if not meta:
+            raise KeyError(f"Batch not found: {run_id}")
+        expected = _expected_count(meta)
+        if self.store.pg_ready and expected is not None and meta.get("status") != "failed":
             try:
                 res = self.store.pg.query_batch_records(
                     run_id,
@@ -249,17 +306,14 @@ class _PlatformQueryMixin:
                     page=pg_num,
                     page_size=ps,
                 )
-                if res["total"] > 0 or not anomalies_only and not q:
+                if res.get("indexed_count") == expected and (anomalies_only or q or res["total"] == expected):
                     res["backend"] = "postgresql"
                     return res
+                logger.warning("Incomplete PostgreSQL batch index; falling back to JSON")
             except Exception:
-                logger.warning("PostgreSQL batch records query failed for run_id=%s; falling back to JSON", run_id, exc_info=True)
+                logger.warning("PostgreSQL batch records query failed for run_id=%s; falling back to JSON", run_id)
 
-        st = self.store.read()
-        meta = st.get("batches", {}).get(run_id)
-        if not meta:
-            raise KeyError(f"Batch not found: {run_id}")
-        rows = read_jsonl(Path(meta["batch_dir"]) / "clean.jsonl")
+        rows = _disk_records(meta)
         anom_cnt = sum(1 for r in rows if (r.get("anomalies") or []))
         filtered = rows
         if anomalies_only:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -62,6 +63,8 @@ class PostgresStore(_PostgresSyncMixin, _PostgresQueryMixin):
         self._enabled_flag = enabled
         self._lock = threading.Lock()
         self._connected = False
+        self._bound_dsn: str | None = None
+        self.storage_id: str | None = None
         self._server_version = ""
         self._latency_ms: int | None = None
         self._last_checked_at: str | None = None
@@ -74,7 +77,12 @@ class PostgresStore(_PostgresSyncMixin, _PostgresQueryMixin):
         return self._connected
 
     def record_error(self, context: str, exc: Exception) -> str:
-        detail = str(exc).strip().splitlines()[0] if str(exc) else exc.__class__.__name__
+        detail = type(exc).__name__
+        # Driver errors may embed connection details, SQL parameters or row values.
+        if type(exc) is RuntimeError and not any(
+            token in str(exc).lower() for token in ("password", "secret", "token", "key", "dsn", "@", "=", ":", "/")
+        ) and str(exc):
+            detail = str(exc).splitlines()[0]
         msg = f"{context}: {detail}"
         self._last_error = msg
         self._last_checked_at = _now_iso()
@@ -89,7 +97,7 @@ class PostgresStore(_PostgresSyncMixin, _PostgresQueryMixin):
     def _connect(self, dsn: str | None = None) -> Iterator[Any]:
         if not HAS_PSYCOPG:
             raise RuntimeError("psycopg is not installed; run `pip install 'psycopg[binary]>=3.2.0'`")
-        target_dsn = dsn
+        target_dsn = dsn or self._bound_dsn
         if target_dsn is None:
             target_dsn, _ = self.effective_dsn()
         if not target_dsn:
@@ -107,6 +115,10 @@ class PostgresStore(_PostgresSyncMixin, _PostgresQueryMixin):
     def init_schema(self, conn: Any) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('plain_data_layer.bootstrap'), 1)")
         conn.execute(SCHEMA_SQL)
+        conn.execute(
+            "INSERT INTO pdl_schema_meta (key, value) VALUES ('storage_id', %s) ON CONFLICT DO NOTHING",
+            (_jsonb(uuid.uuid4().hex),),
+        )
         conn.execute(
             """
             INSERT INTO pdl_schema_meta (key, value, updated_at)
@@ -143,26 +155,31 @@ class PostgresStore(_PostgresSyncMixin, _PostgresQueryMixin):
         if self._connected and not force:
             return True
 
+        self._bound_dsn = None
         t0 = time.monotonic()
         try:
             with self._connect(dsn) as conn:
                 self.init_schema(conn)
+                self.storage_id = conn.execute(
+                    "SELECT value FROM pdl_schema_meta WHERE key = 'storage_id'"
+                ).fetchone()["value"]
                 ver_row = conn.execute("SHOW server_version").fetchone()
                 self._server_version = str(ver_row["server_version"]) if ver_row else ""
                 self._tables = self._refresh_table_counts(conn)
             self._latency_ms = int((time.monotonic() - t0) * 1000)
+            self._bound_dsn = dsn
             self._connected = True
             self._last_error = None
             return True
         except Exception as exc:
             self._latency_ms = int((time.monotonic() - t0) * 1000)
             self._connected = False
-            self._last_error = str(exc).strip().splitlines()[0] if str(exc) else exc.__class__.__name__
+            self.record_error("probe", exc)
             return False
 
     def is_empty(self) -> bool:
         with self._connect() as conn:
-            for tbl in ("pdl_sources", "pdl_batches", "pdl_nodes", "pdl_schedules"):
+            for tbl in TABLE_NAMES:
                 row = conn.execute(f"SELECT 1 FROM {tbl} LIMIT 1").fetchone()
                 if row is not None:
                     return False
@@ -194,7 +211,7 @@ class PostgresStore(_PostgresSyncMixin, _PostgresQueryMixin):
             return {"ok": True, "server_version": ver, "latency_ms": ms}
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            msg = str(exc).strip().splitlines()[0] if str(exc) else exc.__class__.__name__
+            msg = type(exc).__name__
             return {"ok": False, "error": msg, "latency_ms": ms}
 
     def status(self) -> dict[str, Any]:
