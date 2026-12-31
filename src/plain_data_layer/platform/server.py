@@ -28,8 +28,10 @@ def create_server(
     port: int = 8765,
     data_dir: str | Path | None = None,
     default_mock_base_url: str | None = None,
+    pg_dsn: str | None = None,
+    enable_pg: bool | None = None,
 ) -> tuple[ThreadingHTTPServer, PlatformService]:
-    service = PlatformService(project_root, data_dir=data_dir)
+    service = PlatformService(project_root, data_dir=data_dir, pg_dsn=pg_dsn, enable_pg=enable_pg)
     orchestrator = CollaborativeOrchestrator(service)
 
     class Handler(BaseHTTPRequestHandler):
@@ -82,10 +84,20 @@ def create_server(
                     self._send_bytes(200, (WEB_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
                     return
                 if path.startswith("/assets/"):
-                    fname = path[len("/assets/") :]
+                    fname = path[len("/assets/") :].lstrip("/")
                     fp = (WEB_DIR / fname).resolve()
-                    if fp.exists() and fp.parent == WEB_DIR:
+                    try:
+                        in_web = fp.is_relative_to(WEB_DIR.resolve())
+                    except AttributeError:
+                        in_web = str(fp).startswith(str(WEB_DIR.resolve()))
+                    if fp.exists() and fp.is_file() and in_web:
                         ctype, _ = mimetypes.guess_type(str(fp))
+                        if fp.suffix == ".svg":
+                            ctype = "image/svg+xml"
+                        elif fp.suffix == ".css":
+                            ctype = "text/css"
+                        elif fp.suffix == ".js":
+                            ctype = "application/javascript"
                         self._send_bytes(200, fp.read_bytes(), (ctype or "application/octet-stream") + "; charset=utf-8")
                         return
                     self._send_json(404, {"error": "asset not found"})
@@ -93,15 +105,65 @@ def create_server(
 
                 # REST API
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "version": "0.5.0"})
+                    self._send_json(200, {"ok": True, "version": "0.5.0", "database": service.get_db_status().get("backend")})
+                    return
+
+                if path == "/api/db/status":
+                    self._send_json(200, service.get_db_status())
                     return
 
                 if path == "/api/state":
                     self._send_json(200, service.get_pipeline_overview())
                     return
 
+                if path == "/api/schedules":
+                    scheds = list(service.store.read().get("schedules", []))
+                    source_id = (qs.get("source_id", [""])[0] or "").strip() or None
+                    if source_id:
+                        scheds = [s for s in scheds if s.get("source_id") == source_id]
+                    page_raw = qs.get("page", [None])[0]
+                    if page_raw is not None:
+                        pg_num = max(1, int(page_raw or 1))
+                        ps = max(1, min(100, int(qs.get("page_size", ["8"])[0] or 8)))
+                        total = len(scheds)
+                        start = (pg_num - 1) * ps
+                        total_pages = max(1, (total + ps - 1) // ps) if total else 1
+                        self._send_json(
+                            200,
+                            {
+                                "items": scheds[start : start + ps],
+                                "total": total,
+                                "page": pg_num,
+                                "page_size": ps,
+                                "total_pages": total_pages,
+                            },
+                        )
+                        return
+                    self._send_json(200, {"schedules": scheds, "total": len(scheds)})
+                    return
+
                 if path == "/api/nodes":
                     self._send_json(200, {"nodes": service.list_nodes(), "singbox": service.singbox.status()})
+                    return
+
+                if path == "/api/domains/schemas/rebuild":
+                    dom = (body.get("domain") or "").strip() if isinstance(body, dict) else ""
+                    if dom:
+                        self._send_json(200, service.get_domain_schema_profile(dom, refresh=True))
+                    else:
+                        self._send_json(200, {"schemas": service.list_domain_schema_profiles(refresh=True)})
+                    return
+
+                if path == "/api/db/test":
+                    self._send_json(200, service.test_db_connection(body or None))
+                    return
+
+                if path == "/api/db/config":
+                    self._send_json(200, service.update_db_config(body))
+                    return
+
+                if path == "/api/db/sync":
+                    self._send_json(200, service.sync_local_to_pg())
                     return
 
                 if path == "/api/agent/config":
@@ -110,7 +172,52 @@ def create_server(
 
                 if path == "/api/agent/prompts":
                     data = {r: service.prompts.get_active_prompt(r) for r in AGENT_ROLES}
+                    for ca in service.custom_agents.list_agents():
+                        rid = str(ca["role_id"])
+                        try:
+                            data[rid] = service.prompts.get_active_prompt(rid)
+                        except Exception:
+                            pass
                     self._send_json(200, {"prompts": data})
+                    return
+
+                if path == "/api/agent/orchestrations":
+                    from ..agents.orchestrations import FAILURE_POLICIES, ORCH_CATEGORIES, PROMPT_FIELD_TYPES, STEP_CONDITIONS
+
+                    cat = qs.get("category", [None])[0]
+                    self._send_json(
+                        200,
+                        {
+                            "orchestrations": service.orchestrations.list_orchestrations(category=cat),
+                            "available_roles": service.orchestrations.available_roles(),
+                            "categories": ORCH_CATEGORIES,
+                            "conditions": STEP_CONDITIONS,
+                            "failure_policies": FAILURE_POLICIES,
+                            "prompt_field_types": PROMPT_FIELD_TYPES,
+                        },
+                    )
+                    return
+
+                if path.startswith("/api/agent/orchestrations/"):
+                    oid = unquote(path.split("/api/agent/orchestrations/", 1)[1].strip("/"))
+                    item = service.orchestrations.get_orchestration(oid)
+                    if not item:
+                        raise FileNotFoundError(f"未找到编排：{oid}")
+                    self._send_json(200, {"orchestration": item})
+                    return
+
+                if path == "/api/agent/custom":
+                    from ..agents.custom_agents import CUSTOM_AGENT_PRESETS, HOOK_STAGES, TOOL_PROFILES
+
+                    self._send_json(
+                        200,
+                        {
+                            "agents": service.custom_agents.list_agents(),
+                            "presets": CUSTOM_AGENT_PRESETS,
+                            "tool_profiles": TOOL_PROFILES,
+                            "hook_stages": HOOK_STAGES,
+                        },
+                    )
                     return
 
                 if path == "/api/agent/templates":
@@ -159,9 +266,57 @@ def create_server(
                         pass
                     return
 
+                if path.startswith("/api/agent/custom/"):
+                    rid = unquote(path.split("/api/agent/custom/", 1)[1].strip("/"))
+                    ag = service.custom_agents.get_agent(rid)
+                    if not ag:
+                        raise FileNotFoundError(f"未找到自定义 Agent：{rid}")
+                    self._send_json(200, {"agent": ag})
+                    return
                 if path.startswith("/api/agent/sessions/"):
                     sid = unquote(path.split("/api/agent/sessions/", 1)[1].strip("/"))
                     self._send_json(200, service.workbench.get_session_detail(sid))
+                    return
+
+                if path == "/api/batches":
+                    source_id = (qs.get("source_id", [""])[0] or "").strip() or None
+                    exit_raw = (qs.get("exit_code", [""])[0] or "").strip()
+                    exit_code = int(exit_raw) if exit_raw != "" else None
+                    mode = (qs.get("mode", [""])[0] or "").strip() or None
+                    q = (qs.get("q", [""])[0] or "").strip() or None
+                    pg_num = int(qs.get("page", ["1"])[0] or 1)
+                    ps = int(qs.get("page_size", ["10"])[0] or 10)
+                    self._send_json(
+                        200,
+                        service.list_batches_paginated(
+                            source_id=source_id,
+                            exit_code=exit_code,
+                            mode=mode,
+                            q=q,
+                            page=pg_num,
+                            page_size=ps,
+                        ),
+                    )
+                    return
+
+                if path.startswith("/api/batches/") and path.endswith("/records"):
+                    parts = path.strip("/").split("/")
+                    run_id = unquote(parts[2])
+                    anom_raw = (qs.get("anomalies_only", ["0"])[0] or "0").strip().lower()
+                    anomalies_only = anom_raw in ("1", "true", "yes")
+                    q = (qs.get("q", [""])[0] or "").strip() or None
+                    pg_num = int(qs.get("page", ["1"])[0] or 1)
+                    ps = int(qs.get("page_size", ["10"])[0] or 10)
+                    self._send_json(
+                        200,
+                        service.list_batch_records_paginated(
+                            run_id,
+                            anomalies_only=anomalies_only,
+                            q=q,
+                            page=pg_num,
+                            page_size=ps,
+                        ),
+                    )
                     return
 
                 if path.startswith("/api/batches/") and path.endswith("/provenance"):
@@ -176,9 +331,41 @@ def create_server(
                     self._send_json(200, service.get_batch_detail(run_id))
                     return
 
+                if path == "/api/domains/schemas":
+                    refresh_flag = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(200, {"schemas": service.list_domain_schema_profiles(refresh=refresh_flag)})
+                    return
+
+                if path.startswith("/api/domains/") and path.endswith("/schema"):
+                    parts = path.strip("/").split("/")
+                    dom = unquote(parts[2])
+                    refresh_flag = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(200, service.get_domain_schema_profile(dom, refresh=refresh_flag))
+                    return
+
                 if path.startswith("/api/aggregate/"):
                     dom = unquote(path.split("/api/aggregate/", 1)[1].strip("/"))
-                    self._send_json(200, service.get_domain_aggregation(dom))
+                    page_raw = qs.get("page", [None])[0]
+                    page_val = int(page_raw) if page_raw not in (None, "") else None
+                    ps = int(qs.get("page_size", ["10"])[0] or 10)
+                    src_filter = (qs.get("source_id", [""])[0] or "").strip() or None
+                    q = (qs.get("q", [""])[0] or "").strip() or None
+                    self._send_json(
+                        200,
+                        service.get_domain_aggregation(
+                            dom,
+                            page=page_val,
+                            page_size=ps,
+                            source_id=src_filter,
+                            q=q,
+                        ),
+                    )
+                    return
+
+                if path.startswith("/api/sources/") and path.endswith("/pagination-preview"):
+                    parts = path.strip("/").split("/")
+                    source_id = unquote(parts[2])
+                    self._send_json(200, service.preview_pagination_decision(source_id))
                     return
 
                 if path.startswith("/api/sources/") and path.endswith("/export"):
@@ -200,6 +387,26 @@ def create_server(
             try:
                 body = self._read_json_body()
 
+                if path == "/api/domains/schemas/rebuild":
+                    dom = (body.get("domain") or "").strip() if isinstance(body, dict) else ""
+                    if dom:
+                        self._send_json(200, service.get_domain_schema_profile(dom, refresh=True))
+                    else:
+                        self._send_json(200, {"schemas": service.list_domain_schema_profiles(refresh=True)})
+                    return
+
+                if path == "/api/db/test":
+                    self._send_json(200, service.test_db_connection(body or None))
+                    return
+
+                if path == "/api/db/config":
+                    self._send_json(200, service.update_db_config(body))
+                    return
+
+                if path == "/api/db/sync":
+                    self._send_json(200, service.sync_local_to_pg())
+                    return
+
                 if path == "/api/agent/config":
                     res = service.update_llm_config(body.get("agents") or body)
                     self._send_json(200, res)
@@ -213,6 +420,138 @@ def create_server(
                     enable = bool(body.get("enable", True))
                     res = service.prompts.save_and_enable_prompt(role, content, actor_role=actor, note=note, enable=enable)
                     self._send_json(200, res)
+                    return
+
+                if path == "/api/agent/orchestrations":
+                    created = service.orchestrations.create_orchestration(
+                        orch_id=str(body.get("orch_id") or ""),
+                        name=str(body.get("name") or ""),
+                        description=str(body.get("description") or ""),
+                        category=str(body.get("category") or "custom"),
+                        steps=body.get("steps") or [],
+                        prompt_template=body.get("prompt_template"),
+                        enabled=bool(body.get("enabled", True)),
+                        base_template=str(body.get("base_template") or "custom"),
+                        input_hint=str(body.get("input_hint") or "source_id"),
+                    )
+                    self._send_json(200, {"orchestration": created, "orchestrations": service.orchestrations.list_orchestrations()})
+                    return
+
+                if path.startswith("/api/agent/orchestrations/") and path.endswith("/update"):
+                    oid = unquote(path[len("/api/agent/orchestrations/") : -len("/update")].strip("/"))
+                    updated = service.orchestrations.update_orchestration(oid, body)
+                    self._send_json(200, {"orchestration": updated, "orchestrations": service.orchestrations.list_orchestrations()})
+                    return
+
+                if path.startswith("/api/agent/orchestrations/") and path.endswith("/clone"):
+                    oid = unquote(path[len("/api/agent/orchestrations/") : -len("/clone")].strip("/"))
+                    cloned = service.orchestrations.clone_orchestration(
+                        oid,
+                        str(body.get("new_orch_id") or ""),
+                        body.get("new_name"),
+                    )
+                    self._send_json(200, {"orchestration": cloned, "orchestrations": service.orchestrations.list_orchestrations()})
+                    return
+
+                if path.startswith("/api/agent/orchestrations/") and path.endswith("/reset"):
+                    oid = unquote(path[len("/api/agent/orchestrations/") : -len("/reset")].strip("/"))
+                    reset = service.orchestrations.reset_builtin(oid)
+                    self._send_json(200, {"orchestration": reset, "orchestrations": service.orchestrations.list_orchestrations()})
+                    return
+
+                if path.startswith("/api/agent/orchestrations/") and path.endswith("/delete"):
+                    oid = unquote(path[len("/api/agent/orchestrations/") : -len("/delete")].strip("/"))
+                    res = service.orchestrations.delete_orchestration(oid)
+                    self._send_json(200, {**res, "orchestrations": service.orchestrations.list_orchestrations()})
+                    return
+
+                if path.startswith("/api/agent/orchestrations/") and path.endswith("/run"):
+                    oid = unquote(path[len("/api/agent/orchestrations/") : -len("/run")].strip("/"))
+                    in_url = str(body.get("url") or "").strip() or None
+                    src_id = str(body.get("source_id") or "").strip() or None
+                    is_demo = (in_url and "example.org" in in_url.lower()) or src_id in ("demo_jobs", "demo_news")
+                    base_ov = body.get("base_url_override") or (default_mock_base_url if is_demo else None)
+                    async_mode = bool(body.get("async", False))
+                    tpl_inputs = body.get("inputs") if isinstance(body.get("inputs"), dict) else {}
+                    if async_mode:
+                        sess = service.workbench.create_session(
+                            title=f"编排运行 · {oid}",
+                            target={"source_id": src_id or "", "url": in_url or ""},
+                            kind="orchestration",
+                            status="running",
+                        )
+                        sid = sess["session_id"]
+                        orch_obj = service.orchestrations.get_orchestration(oid)
+                        service.workbench.lock_session_orchestration(
+                            sid,
+                            orchestration_id=oid,
+                            orchestration_name=(orch_obj or {}).get("name") or oid,
+                        )
+
+                        def _bg_orch() -> None:
+                            orchestrator.run_orchestration(
+                                oid,
+                                url=in_url,
+                                source_id=src_id,
+                                batch_id=body.get("batch_id"),
+                                goal_text=str(body.get("goal_text") or ""),
+                                field_name=body.get("field_name"),
+                                raw_path=body.get("raw_path"),
+                                inputs=tpl_inputs,
+                                use_llm=bool(body.get("use_llm", True)),
+                                activate=bool(body.get("activate", True)),
+                                session_id=sid,
+                                base_url_override=str(base_ov) if base_ov else None,
+                                proxy_node_id=body.get("proxy_node_id"),
+                            )
+
+                        threading.Thread(target=_bg_orch, daemon=True, name=f"orch-{sid}").start()
+                        self._send_json(202, {"session_id": sid, "status": "running", "orch_id": oid})
+                        return
+
+                    res = orchestrator.run_orchestration(
+                        oid,
+                        url=in_url,
+                        source_id=src_id,
+                        batch_id=body.get("batch_id"),
+                        goal_text=str(body.get("goal_text") or ""),
+                        field_name=body.get("field_name"),
+                        raw_path=body.get("raw_path"),
+                        inputs=tpl_inputs,
+                        use_llm=bool(body.get("use_llm", True)),
+                        activate=bool(body.get("activate", True)),
+                        base_url_override=str(base_ov) if base_ov else None,
+                        proxy_node_id=body.get("proxy_node_id"),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/agent/custom":
+                    created = service.custom_agents.create_agent(
+                        role_id=str(body.get("role_id") or ""),
+                        name=str(body.get("name") or ""),
+                        short_label=str(body.get("short_label") or ""),
+                        description=str(body.get("description") or ""),
+                        tool_profile=str(body.get("tool_profile") or "readonly_data"),
+                        hook_stage=str(body.get("hook_stage") or "manual"),
+                        execution_mode=str(body.get("execution_mode") or "llm"),
+                        inherit_llm_from=str(body.get("inherit_llm_from") or "controller"),
+                        system_prompt=str(body.get("system_prompt") or ""),
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    self._send_json(200, {"agent": created, "agents": service.custom_agents.list_agents()})
+                    return
+
+                if path.startswith("/api/agent/custom/") and path.endswith("/update"):
+                    rid = unquote(path[len("/api/agent/custom/") : -len("/update")].strip("/"))
+                    updated = service.custom_agents.update_agent(rid, body)
+                    self._send_json(200, {"agent": updated, "agents": service.custom_agents.list_agents()})
+                    return
+
+                if path.startswith("/api/agent/custom/") and path.endswith("/delete"):
+                    rid = unquote(path[len("/api/agent/custom/") : -len("/delete")].strip("/"))
+                    res = service.custom_agents.delete_agent(rid)
+                    self._send_json(200, {**res, "agents": service.custom_agents.list_agents()})
                     return
 
                 if path == "/api/agent/target/normalize":
@@ -250,6 +589,67 @@ def create_server(
                     sid = unquote(path[len("/api/agent/sessions/") : -len("/message")].strip("/"))
                     task_kind = str(body.get("task_kind") or "onboard").strip()
                     use_llm = bool(body.get("use_llm", True))
+                    default_orch_map = {
+                        "onboard": "orch_intake_full",
+                        "probe": "orch_probe_only",
+                        "pagination_decide": "orch_pagination_decide",
+                        "fields": "orch_fields_offline",
+                        "warn": "orch_repair_abcd",
+                    }
+                    req_orch_id = str(body.get("orchestration_id") or "").strip()
+                    if not req_orch_id and task_kind in default_orch_map:
+                        req_orch_id = default_orch_map[task_kind]
+                    if req_orch_id:
+                        orch_obj = service.orchestrations.get_orchestration(req_orch_id)
+                        service.workbench.lock_session_orchestration(
+                            sid,
+                            orchestration_id=req_orch_id,
+                            orchestration_name=(orch_obj or {}).get("name") or req_orch_id,
+                        )
+                    if task_kind == "orchestration":
+                        if not req_orch_id:
+                            raise ValueError("请选择要运行的编排。")
+                        tpl_inputs = body.get("inputs") if isinstance(body.get("inputs"), dict) else {}
+                        src_id = str(body.get("source_id") or tpl_inputs.get("source_id") or "").strip() or None
+                        in_url = str(body.get("url") or tpl_inputs.get("url") or "").strip() or None
+                        content = str(body.get("content") or tpl_inputs.get("content") or tpl_inputs.get("goal_text") or f"启动编排 {req_orch_id}").strip()
+                        service.workbench.record_user_message(
+                            sid,
+                            content,
+                            task_kind="orchestration",
+                            meta={"orchestration_id": req_orch_id, "source_id": src_id, "url": in_url, "inputs": tpl_inputs},
+                        )
+                        is_demo = (in_url and "example.org" in in_url.lower()) or src_id in ("demo_jobs", "demo_news")
+                        base_ov = body.get("base_url_override") or (default_mock_base_url if is_demo else None)
+
+                        def _bg_sess_orch() -> None:
+                            orchestrator.run_orchestration(
+                                req_orch_id,
+                                url=in_url,
+                                source_id=src_id,
+                                goal_text=content,
+                                field_name=body.get("field_name") or tpl_inputs.get("field_name"),
+                                raw_path=body.get("raw_path") or tpl_inputs.get("raw_path"),
+                                inputs=tpl_inputs,
+                                use_llm=use_llm,
+                                session_id=sid,
+                                base_url_override=str(base_ov) if base_ov else None,
+                                proxy_node_id=body.get("proxy_node_id") or tpl_inputs.get("proxy_node_id"),
+                            )
+
+                        threading.Thread(target=_bg_sess_orch, daemon=True, name=f"sess-orch-{sid}").start()
+                        self._send_json(202, {"session_id": sid, "status": "running", "task_kind": "orchestration", "orchestration_id": req_orch_id})
+                        return
+                    if task_kind == "pagination_decide":
+                        src_id = str(body.get("source_id") or "").strip()
+                        if not src_id:
+                            raise ValueError("请选择要执行分页决策的数据源。")
+                        msg = str(body.get("content") or f"派发分页决策 Agent 对 {src_id} 执行只读分页预估").strip()
+                        service.workbench.record_user_message(sid, msg, task_kind="pagination_decide", meta={"source_id": src_id})
+                        res = orchestrator.run_pagination_decide(source_id=src_id, session_id=sid)
+                        self._send_json(200, res)
+                        return
+
                     if task_kind == "follow":
                         content = str(body.get("content") or body.get("notes") or "").strip()
                         if not content:
@@ -262,10 +662,90 @@ def create_server(
                         self._send_json(202, {"session_id": sid, "status": "running", "task_kind": "follow"})
                         return
 
-                    if task_kind in ("warn", "fields", "fix"):
+                    if task_kind == "custom":
+                        role_id = str(body.get("role_id") or "").strip()
+                        src_id = str(body.get("source_id") or "").strip() or None
+                        batch_id = str(body.get("batch_id") or "").strip() or None
+                        content = str(body.get("content") or body.get("notes") or f"执行自定义 Agent {role_id}").strip()
+                        if not role_id:
+                            raise ValueError("请选择要派发的自定义 Agent。")
+                        service.workbench.record_user_message(
+                            sid,
+                            content,
+                            task_kind="custom",
+                            meta={"role_id": role_id, "source_id": src_id},
+                        )
+
+                        def _bg_custom() -> None:
+                            orchestrator.run_custom_agent(
+                                role_id=role_id,
+                                task_prompt=content,
+                                source_id=src_id,
+                                batch_id=batch_id,
+                                session_id=sid,
+                                use_llm=use_llm,
+                            )
+
+                        threading.Thread(target=_bg_custom, daemon=True, name=f"custom-{sid}").start()
+                        self._send_json(202, {"session_id": sid, "status": "running", "task_kind": "custom", "role_id": role_id})
+                        return
+
+                    if task_kind == "fields":
+                        src_id = str(body.get("source_id") or "").strip()
+                        field_name = str(body.get("field_name") or "").strip() or None
+                        raw_path = str(body.get("raw_path") or "").strip() or None
+                        content = str(body.get("content") or body.get("notes") or f"新增字段 {field_name or ''}").strip()
+                        if not src_id:
+                            raise ValueError("请选择要新增字段的数据源。")
+                        service.workbench.record_user_message(
+                            sid,
+                            content,
+                            task_kind="fields",
+                            meta={"source_id": src_id, "field_name": field_name, "raw_path": raw_path},
+                        )
+
+                        def _bg_fields() -> None:
+                            orchestrator.run_field_update(
+                                source_id=src_id,
+                                field_request=content,
+                                field_name=field_name,
+                                raw_path=raw_path,
+                                session_id=sid,
+                                use_llm=use_llm,
+                            )
+
+                        threading.Thread(target=_bg_fields, daemon=True, name=f"fields-{sid}").start()
+                        self._send_json(202, {"session_id": sid, "status": "running", "task_kind": "fields", "source_id": src_id})
+                        return
+
+                    if task_kind in ("warn", "fix"):
                         src_id = str(body.get("source_id") or "").strip()
                         content = str(body.get("content") or body.get("notes") or f"人工发起 {task_kind} 排查").strip()
                         service.workbench.record_user_message(sid, content, task_kind=task_kind, meta={"source_id": src_id})
+                        st_snap = service.store.read()
+                        src_batches = [b for b in st_snap.get("batches", {}).values() if b.get("source_id") == src_id]
+                        src_batches.sort(key=lambda x: x.get("started_at", ""), reverse=True)
+                        target_batch = next((b for b in src_batches if b.get("exit_code") != 0), None) or (src_batches[0] if src_batches else None)
+
+                        if src_id and target_batch:
+                            target_batch_id = target_batch["run_id"]
+
+                            def _bg_repair() -> None:
+                                orchestrator.run_repair_triage(
+                                    source_id=src_id,
+                                    batch_id=target_batch_id,
+                                    issue=content,
+                                    initiated_by="human",
+                                    session_id=sid,
+                                    use_llm=use_llm,
+                                )
+
+                            threading.Thread(target=_bg_repair, daemon=True, name=f"repair-{sid}").start()
+                            self._send_json(
+                                202,
+                                {"session_id": sid, "status": "running", "task_kind": task_kind, "batch_id": target_batch_id},
+                            )
+                            return
 
                         def _bg_rev() -> None:
                             orchestrator.handle_followup_message(sid, f"[{task_kind}] source={src_id} {content}", use_llm=use_llm)
@@ -281,7 +761,7 @@ def create_server(
                     is_demo_url = "example.org" in in_url.lower()
                     base_override = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
                     probe_only = task_kind == "probe"
-                    enable_js_reverse = bool(body.get("enable_js_reverse", False))
+                    enable_js_reverse = bool(body.get("enable_js_reverse", True))
                     proxy_node_id = str(body.get("proxy_node_id") or "").strip() or None
                     sess, tgt = orchestrator.prepare_intake_session(
                         url=in_url,
@@ -332,7 +812,7 @@ def create_server(
                     base_override = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
                     async_mode = bool(body.get("async", False))
                     probe_only = bool(body.get("probe_only", False))
-                    enable_js_reverse = bool(body.get("enable_js_reverse", False))
+                    enable_js_reverse = bool(body.get("enable_js_reverse", True))
                     proxy_node_id = str(body.get("proxy_node_id") or "").strip() or None
                     sid_reuse = str(body.get("session_id") or "").strip() or None
                     if async_mode:
@@ -385,6 +865,71 @@ def create_server(
                     self._send_json(200, res)
                     return
 
+                if path.startswith("/api/agent/sessions/") and path.endswith("/approve-candidate"):
+                    sid = unquote(path[len("/api/agent/sessions/") : -len("/approve-candidate")].strip("/"))
+                    action = str(body.get("action") or "verify_and_activate").strip()
+                    note = str(body.get("note") or "").strip()
+                    base_ov = body.get("base_url_override") or None
+                    if not base_ov and default_mock_base_url:
+                        d_sess = service.workbench.get_session_detail(sid)
+                        sid_src = str((d_sess.get("pending_approval") or {}).get("source_id") or "")
+                        if sid_src in ("demo_jobs", "demo_news"):
+                            base_ov = default_mock_base_url
+                    res = orchestrator.approve_candidate_package(
+                        sid,
+                        action=action,
+                        base_url_override=str(base_ov) if base_ov else None,
+                        note=note,
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path.startswith("/api/agent/sessions/") and path.endswith("/reprobe"):
+                    sid = unquote(path[len("/api/agent/sessions/") : -len("/reprobe")].strip("/"))
+                    d_sess = service.workbench.get_session_detail(sid)
+                    sugg = (d_sess.get("reprobe_suggestions") or [None])[-1] or {}
+                    src_id = str(body.get("source_id") or sugg.get("source_id") or d_sess["session"].get("source_id") or "").strip()
+                    in_url = str(body.get("url") or sugg.get("url") or d_sess["target"].get("url") or "").strip()
+                    next_ver = str(body.get("flow_version") or sugg.get("next_version") or orchestrator._next_flow_version(src_id))
+                    if not src_id or not in_url:
+                        raise ValueError("缺少重探所需的 source_id 或 url。")
+                    is_demo_url = "example.org" in in_url.lower()
+                    base_ov = body.get("base_url_override") or (default_mock_base_url if is_demo_url else None)
+                    sess, tgt = orchestrator.prepare_intake_session(
+                        url=in_url,
+                        goal_text=str(body.get("goal_text") or f"增量重探修订 {src_id} ({next_ver})"),
+                        source_id_override=src_id,
+                        user_message=f"由会话 {sid} 触发增量重探修订 {src_id} → {next_ver}",
+                    )
+
+                    def _bg_reprobe() -> None:
+                        orchestrator.run_intake_pipeline(
+                            url=in_url,
+                            base_url_override=str(base_ov) if base_ov else None,
+                            flow_version=next_ver,
+                            use_llm=bool(body.get("use_llm", False)),
+                            activate=bool(body.get("activate", False)),
+                            existing_session=sess,
+                            existing_target=tgt,
+                        )
+
+                    threading.Thread(target=_bg_reprobe, daemon=True, name=f"reprobe-{sess['session_id']}").start()
+                    self._send_json(202, {"session_id": sess["session_id"], "status": "running", "source_id": src_id, "flow_version": next_ver})
+                    return
+
+                if path.startswith("/api/agent/sessions/") and path.endswith("/curate-from-session"):
+                    sid = unquote(path[len("/api/agent/sessions/") : -len("/curate-from-session")].strip("/"))
+                    res = orchestrator.curate_template_from_session(
+                        sid,
+                        target_role=body.get("target_role"),
+                        kind=str(body.get("kind") or "composite"),
+                        name=body.get("name"),
+                        version=str(body.get("version") or "v1"),
+                        use_llm=bool(body.get("use_llm", False)),
+                    )
+                    self._send_json(200, res)
+                    return
+
                 if path.startswith("/api/agent/sessions/") and path.endswith("/attach-local-browser"):
                     sid = unquote(path[len("/api/agent/sessions/") : -len("/attach-local-browser")].strip("/"))
                     cdp_url = str(body.get("cdp_url") or "http://127.0.0.1:19222").strip()
@@ -408,6 +953,33 @@ def create_server(
                         batch_id=str(body["batch_id"]),
                         issue=str(body.get("issue") or "人工发起字段/口径修正"),
                         initiated_by=str(body.get("initiated_by") or "human"),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/agent/repair":
+                    res = orchestrator.run_repair_triage(
+                        source_id=str(body["source_id"]),
+                        batch_id=str(body["batch_id"]),
+                        issue=str(body.get("issue") or "人工发起批次异常 A/B/C/D 四分类归因与修复"),
+                        initiated_by=str(body.get("initiated_by") or "human"),
+                        session_id=body.get("session_id"),
+                        use_llm=bool(body.get("use_llm", False)),
+                        max_rounds=int(body.get("max_rounds", 2)),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/agent/curate-template":
+                    res = orchestrator.run_template_curation(
+                        target_role=str(body["target_role"]),
+                        kind=str(body["kind"]),
+                        name=str(body["name"]),
+                        version=str(body["version"]),
+                        candidate_dir=str(body["candidate_dir"]),
+                        depends_on=body.get("depends_on"),
+                        use_llm=bool(body.get("use_llm", False)),
+                        session_id=body.get("session_id"),
                     )
                     self._send_json(200, res)
                     return
@@ -436,6 +1008,13 @@ def create_server(
                     self._send_json(200, res)
                     return
 
+                if path.startswith("/api/sources/") and path.endswith("/pagination-config"):
+                    parts = path.strip("/").split("/")
+                    source_id = unquote(parts[2])
+                    res = service.update_source_pagination_config(source_id, body)
+                    self._send_json(200, res)
+                    return
+
                 if path.startswith("/api/sources/") and path.endswith("/run"):
                     parts = path.strip("/").split("/")
                     source_id = unquote(parts[2])
@@ -453,6 +1032,16 @@ def create_server(
                         clean_overrides=body.get("clean_overrides"),
                         check_expected=body.get("check_expected"),
                     )
+                    if bool(body.get("record_pagination_session", False)) and res.get("pagination_decision"):
+                        try:
+                            pd_sess = orchestrator.run_pagination_decide(
+                                source_id=source_id,
+                                actual_decision=res["pagination_decision"],
+                                batch_run_id=res.get("run_id"),
+                            )
+                            res["pagination_session_id"] = pd_sess["session_id"]
+                        except Exception:
+                            pass
                     self._send_json(200, res)
                     return
 
@@ -509,6 +1098,13 @@ def create_server(
                     self._send_json(200, {"singbox": res})
                     return
 
+                if path.startswith("/api/schedules/") and path.endswith("/toggle"):
+                    parts = path.strip("/").split("/")
+                    sch_id = unquote(parts[2])
+                    enabled = bool(body.get("enabled", True))
+                    self._send_json(200, service.toggle_schedule(sch_id, enabled))
+                    return
+
                 if path == "/api/schedules":
                     res = service.add_schedule(
                         str(body["source_id"]),
@@ -526,9 +1122,25 @@ def create_server(
             parsed = urlsplit(self.path)
             path = parsed.path
             try:
+                if path.startswith("/api/schedules/"):
+                    sch_id = unquote(path.split("/api/schedules/", 1)[1].strip("/"))
+                    res = service.delete_schedule(sch_id)
+                    self._send_json(200, res)
+                    return
+                if path.startswith("/api/agent/orchestrations/"):
+                    oid = unquote(path.split("/api/agent/orchestrations/", 1)[1].strip("/"))
+                    res = service.orchestrations.delete_orchestration(oid)
+                    self._send_json(200, {**res, "orchestrations": service.orchestrations.list_orchestrations()})
+                    return
+                if path.startswith("/api/agent/custom/"):
+                    rid = unquote(path.split("/api/agent/custom/", 1)[1].strip("/"))
+                    res = service.custom_agents.delete_agent(rid)
+                    self._send_json(200, {**res, "agents": service.custom_agents.list_agents()})
+                    return
                 if path.startswith("/api/agent/sessions/"):
                     sid = unquote(path.split("/api/agent/sessions/", 1)[1].strip("/"))
                     res = service.workbench.delete_session(sid)
+                    service.store.delete_session_record(sid)
                     self._send_json(200, res)
                     return
                 self._send_json(404, {"error": f"Unknown DELETE endpoint: {path}"})

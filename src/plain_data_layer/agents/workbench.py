@@ -49,12 +49,15 @@ class Workbench:
         meta = {
             "session_id": session_id,
             "title": title,
-            "kind": kind,  # intake | probe | revision
+            "kind": kind,  # intake | probe | revision | orchestration
             "initiated_by": initiated_by,
             "source_id": tgt.get("source_id", ""),
             "domain": tgt.get("domain", ""),
             "target_version": tgt.get("target_version", 1),
             "controller_prompt_version": ctrl_prompt["version"],
+            "orchestration_id": "",
+            "orchestration_name": "",
+            "orchestration_locked": False,
             "linked_batch_id": linked_batch_id,
             "linked_batch_dir": linked_batch_dir,
             "base_flow_version": base_flow_version,
@@ -97,6 +100,35 @@ class Workbench:
             write_json(sdir / "user_input_raw.json", raw_input)
         return meta
 
+    def lock_session_orchestration(
+        self,
+        session_id: str,
+        *,
+        orchestration_id: str,
+        orchestration_name: str = "",
+    ) -> dict[str, Any]:
+        """Bind and lock an orchestration onto a session; reject changes once locked."""
+        oid = str(orchestration_id or "").strip()
+        if not oid:
+            return read_json(self._sdir(session_id) / "session.json")
+        sdir = self._sdir(session_id)
+        sf = sdir / "session.json"
+        if not sf.exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = read_json(sf)
+        if meta.get("orchestration_locked"):
+            existing = str(meta.get("orchestration_id") or "")
+            if existing and existing != oid:
+                raise ValueError(f"会话已开始，绑定的编排已锁定为 '{existing}'，不得变更为 '{oid}'。")
+            return meta
+        meta["orchestration_id"] = oid
+        if orchestration_name:
+            meta["orchestration_name"] = orchestration_name
+        meta["orchestration_locked"] = True
+        meta["updated_at"] = utc_now_iso()
+        write_json(sf, meta)
+        return meta
+
     def delete_session(self, session_id: str) -> dict[str, Any]:
         sdir = self._sdir(session_id)
         sf = sdir / "session.json"
@@ -114,7 +146,7 @@ class Workbench:
         if not sf.exists():
             raise FileNotFoundError(f"Session not found: {session_id}")
         meta = read_json(sf)
-        was_running = meta.get("status") in ("running", "active", "waiting_local_browser")
+        was_running = meta.get("status") in ("running", "active", "waiting_local_browser", "awaiting_approval")
         meta["status"] = "cancelled"
         meta["active_role"] = ""
         meta["progress_message"] = "用户已手动停止本会话"
@@ -200,6 +232,7 @@ class Workbench:
                 "decisions": [],
                 "artifacts": [],
                 "local_browser_requests": [],
+                "tool_events": [],
             }
 
         for dec in decisions:
@@ -218,18 +251,59 @@ class Workbench:
                 else:
                     sub["status"] = "ok"
 
+        approval_candidates: list[dict[str, Any]] = []
+        approval_results: dict[str, dict[str, Any]] = {}
+        reprobe_suggestions: list[dict[str, Any]] = []
+        template_curation_suggestions: list[dict[str, Any]] = []
+        overlap_warnings: list[dict[str, Any]] = []
+
         for ev in events:
-            if ev.get("type") == "local_browser_request":
-                tid = (ev.get("data") or {}).get("ticket_id")
+            ev_type = ev.get("type")
+            ev_data = ev.get("data") or {}
+            if ev_type == "local_browser_request":
+                tid = ev_data.get("ticket_id")
                 if tid and tid in subsessions:
-                    subsessions[tid]["local_browser_requests"].append(ev["data"])
+                    subsessions[tid]["local_browser_requests"].append(ev_data)
                     if subsessions[tid]["status"] == "running":
                         subsessions[tid]["status"] = "waiting_local_browser"
+            elif ev_type in ("tool_call", "tool_result"):
+                tid = ev_data.get("ticket_id")
+                if tid and tid in subsessions:
+                    subsessions[tid]["tool_events"].append(ev)
+            elif ev_type == "pagination_decision":
+                tid = ev_data.get("ticket_id")
+                if tid and tid in subsessions:
+                    subsessions[tid]["pagination_decision"] = ev_data.get("pagination_decision")
+            elif ev_type == "approval_candidate":
+                cand = dict(ev_data)
+                approval_candidates.append(cand)
+                tid = cand.get("ticket_id")
+                if tid and tid in subsessions:
+                    subsessions[tid]["approval_candidate"] = cand
+            elif ev_type == "approval_result":
+                cid = str(ev_data.get("candidate_id") or "")
+                if cid:
+                    approval_results[cid] = dict(ev_data)
+            elif ev_type == "reprobe_suggestion":
+                reprobe_suggestions.append(dict(ev_data))
+            elif ev_type == "template_curation_suggestion":
+                template_curation_suggestions.append(dict(ev_data))
+            elif ev_type == "overlap_warning":
+                overlap_warnings.append(dict(ev_data))
+
+        for cand in approval_candidates:
+            cid = str(cand.get("candidate_id") or "")
+            if cid and cid in approval_results:
+                cand["approval_result"] = approval_results[cid]
+        pending_approval = next(
+            (c for c in reversed(approval_candidates) if str(c.get("candidate_id") or "") not in approval_results),
+            None,
+        )
 
         sess_status = session.get("status", "")
         for tid, sub in subsessions.items():
-            if sub["status"] == "running" and sess_status in ("completed", "blocked", "error", "cancelled"):
-                sub["status"] = "ok" if sess_status == "completed" else sess_status
+            if sub["status"] == "running" and sess_status in ("completed", "blocked", "error", "cancelled", "awaiting_approval"):
+                sub["status"] = "ok" if sess_status in ("completed", "awaiting_approval") else sess_status
 
         return {
             "session": session,
@@ -239,6 +313,11 @@ class Workbench:
             "events": events,
             "subsession_order": subsession_order,
             "subsessions": subsessions,
+            "approval_candidates": approval_candidates,
+            "pending_approval": pending_approval,
+            "reprobe_suggestions": reprobe_suggestions,
+            "template_curation_suggestions": template_curation_suggestions,
+            "overlap_warnings": overlap_warnings,
         }
 
     def record_decision(
@@ -286,6 +365,47 @@ class Workbench:
         meta["updated_at"] = entry["timestamp"]
         write_json(sdir / "session.json", meta)
         return entry
+
+    def record_session_event(
+        self,
+        session_id: str,
+        event_type: str,
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Append a structured workflow event to events.jsonl and bump session updated_at."""
+        sdir = self._sdir(session_id)
+        if not (sdir / "session.json").exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        ts = utc_now_iso()
+        ev = {"type": event_type, "timestamp": ts, "data": dict(data)}
+        append_jsonl(sdir / "events.jsonl", ev)
+        meta = read_json(sdir / "session.json")
+        meta["updated_at"] = ts
+        write_json(sdir / "session.json", meta)
+        return ev
+
+    def record_pagination_receipt(
+        self,
+        session_id: str,
+        ticket_id: str,
+        pagination_decision: dict[str, Any],
+    ) -> None:
+        """Attach a structured pagination decision card to a schedule sub-session."""
+        sdir = self._sdir(session_id)
+        if not (sdir / "session.json").exists():
+            return
+        ts = utc_now_iso()
+        append_jsonl(
+            sdir / "events.jsonl",
+            {
+                "type": "pagination_decision",
+                "timestamp": ts,
+                "data": {"ticket_id": ticket_id, "pagination_decision": pagination_decision},
+            },
+        )
+        meta = read_json(sdir / "session.json")
+        meta["updated_at"] = ts
+        write_json(sdir / "session.json", meta)
 
     def dispatch_ticket(
         self,

@@ -123,9 +123,54 @@ def redact_dict(obj: Any) -> Any:
     return obj
 
 
+def _extract_balanced_json_object(text: str, start_pos: int) -> str | None:
+    """Extract a balanced JSON object/array starting at start_pos, respecting strings and escapes."""
+    if start_pos < 0 or start_pos >= len(text) or text[start_pos] not in "{[":
+        return None
+    stack: list[str] = []
+    in_str: str | None = None
+    esc = False
+    for idx in range(start_pos, len(text)):
+        ch = text[idx]
+        if in_str is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]"):
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return text[start_pos : idx + 1]
+    return None
+
+
 def extract_embedded_json(html_text: str, selector: str) -> Any:
-    """Extract JSON from an HTML <script id="..."> tag (supports script#id or #id)."""
-    m_sel = re.match(r"^(?:script)?#([A-Za-z0-9_:-]+)$", selector.strip())
+    """Extract JSON from an HTML <script id="..."> tag or window.<VAR> assignment."""
+    sel = selector.strip()
+    if sel.startswith("window."):
+        var_name = re.escape(sel[len("window.") :].strip())
+        m = re.search(rf"window\.{var_name}\s*=\s*", html_text)
+        if not m:
+            raise ValueError(f"Embedded window state not found for selector: {selector}")
+        pos = m.end()
+        while pos < len(html_text) and html_text[pos].isspace():
+            pos += 1
+        blob = _extract_balanced_json_object(html_text, pos)
+        if not blob:
+            raise ValueError(f"Could not parse JSON object for selector: {selector}")
+        return json.loads(blob)
+    m_sel = re.match(r"^(?:script)?#([A-Za-z0-9_:-]+)$", sel)
     if m_sel:
         script_id = re.escape(m_sel.group(1))
         pattern = rf"<script\b[^>]*\bid\s*=\s*['\"]{script_id}['\"][^>]*>(.*?)</script>"
@@ -139,6 +184,152 @@ def extract_embedded_json(html_text: str, selector: str) -> Any:
     if not match:
         raise ValueError(f"Embedded JSON script block not found for selector: {selector}")
     return json.loads(match.group(1).strip())
+
+
+def extract_ssr_json_candidates(html_text: str) -> list[dict[str, Any]]:
+    """Scan HTML for SSR embedded JSON payloads (__NEXT_DATA__, application/json, window.__INITIAL_STATE__, etc.)."""
+    out: list[dict[str, Any]] = []
+    seen_selectors: set[str] = set()
+    # 1. Named <script id="..." type="application/json"> or __NEXT_DATA__
+    for m in re.finditer(
+        r"<script\b([^>]*)>(.*?)</script>",
+        html_text or "",
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        attrs = m.group(1) or ""
+        content = (m.group(2) or "").strip()
+        if not content or len(content) > 2_000_000 or content[0] not in "{[":
+            continue
+        id_m = re.search(r"""\bid\s*=\s*['"]([A-Za-z0-9_:-]+)['"]""", attrs, flags=re.I)
+        type_m = re.search(r"""\btype\s*=\s*['"]([^'"]+)['"]""", attrs, flags=re.I)
+        script_id = id_m.group(1) if id_m else ""
+        script_type = (type_m.group(1) if type_m else "").lower()
+        if script_id == "__NEXT_DATA__" or "json" in script_type or script_id in ("jobs", "init-data", "__NUXT_DATA__"):
+            sel = f"script#{script_id}" if script_id else 'script[type="application/json"]'
+            if sel in seen_selectors:
+                continue
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, (dict, list)):
+                    seen_selectors.add(sel)
+                    out.append({"selector": sel, "data": parsed})
+            except Exception:
+                continue
+
+    # 2. window.__INITIAL_STATE__ / __NUXT__ / __PRELOADED_STATE__ / __DATA__
+    for var_name in ("__INITIAL_STATE__", "__PRELOADED_STATE__", "__NUXT__", "__DATA__", "__APOLLO_STATE__"):
+        sel = f"window.{var_name}"
+        if sel in seen_selectors:
+            continue
+        m = re.search(rf"window\.{re.escape(var_name)}\s*=\s*", html_text or "")
+        if not m:
+            continue
+        pos = m.end()
+        while pos < len(html_text) and html_text[pos].isspace():
+            pos += 1
+        blob = _extract_balanced_json_object(html_text, pos)
+        if not blob or len(blob) > 2_000_000:
+            continue
+        try:
+            parsed = json.loads(blob)
+            if isinstance(parsed, (dict, list)):
+                seen_selectors.add(sel)
+                out.append({"selector": sel, "data": parsed})
+        except Exception:
+            continue
+    return out
+
+
+def extract_html_table_rows(html_text: str) -> list[dict[str, str]]:
+    """Pure-stdlib HTML <table> extractor: returns rows from the largest data table (>= 2 rows)."""
+    from html.parser import HTMLParser
+
+    class _TableParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tables: list[list[tuple[bool, list[str]]]] = []
+            self._in_table = 0
+            self._cur_rows: list[tuple[bool, list[str]]] = []
+            self._in_row = False
+            self._cur_cells: list[str] = []
+            self._row_is_header = False
+            self._in_cell = False
+            self._cell_buf: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t == "table":
+                if self._in_table == 0:
+                    self._cur_rows = []
+                self._in_table += 1
+            elif self._in_table == 1 and t == "tr":
+                self._in_row = True
+                self._cur_cells = []
+                self._row_is_header = False
+            elif self._in_table == 1 and self._in_row and t in ("th", "td"):
+                self._in_cell = True
+                self._cell_buf = []
+                if t == "th":
+                    self._row_is_header = True
+
+        def handle_data(self, data: str) -> None:
+            if self._in_cell:
+                self._cell_buf.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if self._in_table == 1 and self._in_cell and t in ("th", "td"):
+                txt = re.sub(r"\s+", " ", "".join(self._cell_buf)).strip()
+                self._cur_cells.append(txt)
+                self._in_cell = False
+                self._cell_buf = []
+            elif self._in_table == 1 and self._in_row and t == "tr":
+                if any(c for c in self._cur_cells):
+                    self._cur_rows.append((self._row_is_header, self._cur_cells))
+                self._in_row = False
+                self._cur_cells = []
+            elif t == "table" and self._in_table > 0:
+                self._in_table -= 1
+                if self._in_table == 0 and self._cur_rows:
+                    self.tables.append(self._cur_rows)
+                    self._cur_rows = []
+
+    parser = _TableParser()
+    parser.feed(html_text or "")
+
+    best_rows: list[dict[str, str]] = []
+    for raw_rows in parser.tables:
+        if len(raw_rows) < 2:
+            continue
+        headers: list[str] = []
+        data_rows: list[list[str]] = []
+        if raw_rows[0][0] or (len(raw_rows) >= 3 and len(raw_rows[0][1]) == len(raw_rows[1][1])):
+            raw_h = raw_rows[0][1]
+            headers = [h.strip() or f"col_{i}" for i, h in enumerate(raw_h)]
+            data_rows = [r[1] for r in raw_rows[1:]]
+        else:
+            max_c = max(len(r[1]) for r in raw_rows)
+            headers = [f"col_{i}" for i in range(max_c)]
+            data_rows = [r[1] for r in raw_rows]
+        if len(data_rows) < 2:
+            continue
+        # Ensure headers are unique
+        seen_h: dict[str, int] = {}
+        uniq_h: list[str] = []
+        for h in headers:
+            cnt = seen_h.get(h, 0)
+            seen_h[h] = cnt + 1
+            uniq_h.append(h if cnt == 0 else f"{h}_{cnt}")
+        parsed_dicts: list[dict[str, str]] = []
+        for cells in data_rows:
+            if len(cells) < 1:
+                continue
+            row_dict = {uniq_h[i]: (cells[i] if i < len(cells) else "") for i in range(len(uniq_h))}
+            if any(v for v in row_dict.values()):
+                parsed_dicts.append(row_dict)
+        if len(parsed_dicts) > len(best_rows):
+            best_rows = parsed_dicts
+    return best_rows
 
 
 def read_dotted_path(obj: Any, path: str, default: Any = None) -> tuple[bool, Any]:
@@ -158,6 +349,64 @@ def read_dotted_path(obj: Any, path: str, default: Any = None) -> tuple[bool, An
         else:
             return False, default
     return True, cur
+
+
+_JSONP_RE = re.compile(r"^[A-Za-z_$][\w$.]*\s*\(([\s\S]*)\)\s*;?\s*$")
+
+
+def is_jsonp_text(text: str) -> bool:
+    """Return True if text looks like a JSONP callback wrapper around a JSON object/array."""
+    s = (text or "").strip()
+    if not s or s[0] in "{[":
+        return False
+    m = _JSONP_RE.match(s)
+    if not m:
+        return False
+    inner = m.group(1).strip()
+    return bool(inner) and inner[0] in "{["
+
+
+def parse_json_or_jsonp(text: str) -> Any:
+    """Parse raw JSON or a JSONP-wrapped payload (pure stdlib)."""
+    s = (text or "").strip()
+    if not s:
+        raise ValueError("Empty response body")
+    if s[0] in "{[":
+        return json.loads(s)
+    m = _JSONP_RE.match(s)
+    if m:
+        return json.loads(m.group(1).strip())
+    return json.loads(s)
+
+
+def extract_item_id(item: Any, id_spec: str | list[str] | tuple[str, ...]) -> str | None:
+    """Extract a single or composite business ID from a record dict.
+
+    Supports single dotted paths (e.g. 'id', 'itemMap.id') and composite specs
+    as a list/tuple (['c', 'tm', 't']) or '+'-delimited string ('c+tm+t').
+    Returns None if any required part is missing or empty.
+    """
+    if not isinstance(item, dict):
+        return None
+    if isinstance(id_spec, (list, tuple)):
+        parts = [str(p).strip() for p in id_spec if str(p).strip()]
+    else:
+        raw_spec = str(id_spec or "").strip()
+        if not raw_spec:
+            return None
+        parts = [p.strip() for p in raw_spec.split("+") if p.strip()]
+    if not parts:
+        return None
+    vals: list[str] = []
+    for p in parts:
+        found, v = read_dotted_path(item, p)
+        if not found or v is None:
+            return None
+        sv = str(v).strip()
+        if not sv:
+            return None
+        vals.append(sv)
+    return "_".join(vals)
 
 
 def make_record_id(source_id: str, key_fields: list[str], values: dict[str, Any]) -> str | None:

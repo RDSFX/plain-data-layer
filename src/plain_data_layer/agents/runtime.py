@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -12,8 +13,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from ..runner.diagnostics import classify_http_response
+from ..runner.engine import replay
+from ..runner.inspect import build_anomaly_bundle
 from ..runner.packager import build_package
 from ..runner.utils import append_jsonl, extract_embedded_json, read_json, read_jsonl, utc_now_iso, write_json
+from .blueprint import classify_probe_blueprint, compile_blueprint_artifacts
 from .cdp_helper import (
     build_local_incognito_instructions,
     find_google_chrome,
@@ -24,7 +28,10 @@ from .cdp_helper import (
 )
 from .config import get_resolved_role_config
 from .llm_client import chat_completion
+from .local_scheduler import decide_dispatch_strategy
 from .target import normalize_target
+from .templates import TemplateLibrary
+from .tool_loop import run_agent_tool_loop
 
 if TYPE_CHECKING:
     from ..platform.service import PlatformService
@@ -175,6 +182,9 @@ class CollaborativeOrchestrator:
         use_llm: bool = False,
         proxy_url: str | None = None,
         proxy_node_id: str | None = None,
+        probe_llm_fn: Any | None = None,
+        domain: str = "recruitment",
+        field_hints: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Actually probe an external URL over L0 HTTP and detect ATS / SPA / browser capability requirements."""
         out_dir = Path(ticket["out_dir"])
@@ -396,11 +406,49 @@ class CollaborativeOrchestrator:
                 wait_sec=12.0,
                 proxy_url=active_proxy_url,
                 progress_cb=_probe_progress,
+                domain=domain,
+                field_hints=field_hints,
             )
 
-            # Automatic proxy-node failover: if direct/current exit hit verification, IP block, or 0 items, rotate through enabled sing-box nodes!
+            # Automatic proxy-node failover: if direct/current exit hit block/error, rotate through enabled sing-box nodes.
+            # When HTTP 200 & diagnostic==ok but 0 items, try probe ReAct source/request inspection FIRST before burning proxy failovers or pausing!
+            diag_cat_first = (cdp_res.get("diagnostic") or {}).get("category") or "probe_blocked"
+            if not cdp_res.get("ok") and cdp_res.get("page_status") == 200 and diag_cat_first == "ok":
+                react_zero = self._run_probe_react_fallback(
+                    session_id,
+                    ticket,
+                    entry_url=entry_url,
+                    partial_plan={
+                        "page_title": cdp_res.get("page_title"),
+                        "captured_item_count": 0,
+                        "declared_total": None,
+                        "captured_apis": cdp_res.get("captured_apis") or [],
+                        "observed_requests": cdp_res.get("observed_requests") or [],
+                        "ssr_candidates": cdp_res.get("ssr_candidates") or [],
+                        "html_table_candidate": cdp_res.get("html_table_candidate"),
+                        "page_html_snippet": cdp_res.get("page_html_snippet") or "",
+                        "downgrade_attempts": cdp_res.get("downgrade_attempts") or [],
+                        "sample_item": None,
+                        "unresolved_limitations": ["云端 Chrome 访问 HTTP 200 但未自动捕获到列表 API，请基于全量请求清单与 HTML 源码排查接口、SSR 状态或表格。"],
+                    },
+                    use_llm=use_llm,
+                    proxy_url=active_proxy_url,
+                    llm_fn=probe_llm_fn,
+                )
+                if react_zero is not None:
+                    write_json(out_dir / "plan.json", react_zero)
+                    rec = self.wb.record_decision(
+                        session_id,
+                        role="probe",
+                        ticket_id=ticket["ticket_id"],
+                        decision=f"0 记录后经 probe ReAct 探索成功复现数据（第 1 页 {react_zero.get('page1_count')} 条、第 2 页 {react_zero.get('page2_count')} 条），交采集开发。",
+                        basis=f"通过请求日志与源码分析定位数据入口并经 verify_two_pages 验证通过（level={react_zero.get('used_level', 'L0')}）。",
+                        artifact_refs=[str(out_dir / "plan.json")],
+                    )
+                    return {"plan": react_zero, "decision": rec}
+
             if not cdp_res.get("ok"):
-                diag_cat = (cdp_res.get("diagnostic") or {}).get("category") or "probe_blocked"
+                diag_cat = diag_cat_first
                 node_failover_attempts.append(
                     {
                         "node_id": active_proxy_node_id or "cloud-direct",
@@ -423,6 +471,8 @@ class CollaborativeOrchestrator:
                         proxy_url=fn_proxy,
                         source_label=f"cloud_headed_chrome_via_{fn_id}",
                         progress_cb=_probe_progress,
+                        domain=domain,
+                        field_hints=field_hints,
                     )
                     alt_diag = (alt_res.get("diagnostic") or {}).get("category") or ("ok" if alt_res.get("ok") else "probe_blocked")
                     node_failover_attempts.append(
@@ -489,13 +539,22 @@ class CollaborativeOrchestrator:
                         "encrypted_apis": cdp_res.get("encrypted_apis", []),
                         "downgrade_attempts": attempts,
                         "sample_item": l0_win.get("sample_item"),
+                        "item_id_field": l0_win.get("item_id_field"),
+                        "inferred_fields": l0_win.get("inferred_fields"),
+                        "field_sniff_report": l0_win.get("field_sniff_report") or cdp_res.get("field_sniff_report"),
                         "site_config": sc_out,
                         "mapping_hint": l0_win.get("mapping_hint") or {},
                         "unresolved_limitations": [],
                     }
                     write_json(out_dir / "plan.json", plan)
                     node_note = f"（通过自动切换出口节点 {active_proxy_node_id}）" if active_proxy_node_id else ""
-                    fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
+                    sniff_rep = plan.get("field_sniff_report") or {}
+                    sniff_note = ""
+                    if sniff_rep.get("hint_source_count", 0) > 0:
+                        mc = len(sniff_rep.get("matched_common_fields") or [])
+                        tc = mc + len(sniff_rep.get("unmatched_common_fields") or [])
+                        sniff_note = f"；同大类公共字段嗅探命中 {mc}/{tc} 个"
+                    fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复）{sniff_note}，运行期无需浏览器，交采集开发。"
                     fb_bas = attempts_summary
                     dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                     rec = self.wb.record_decision(
@@ -568,7 +627,7 @@ class CollaborativeOrchestrator:
                     )
                     return {"plan": plan, "decision": rec}
 
-                # Subcase 2C: Non-MokaHR SPA where L0 failed — record full downgrade proof
+                # Subcase 2C: Non-MokaHR SPA where L0 failed — try probe ReAct tool loop before blocking
                 plan = {
                     "ok": True,
                     "ready_for_build": False,
@@ -592,12 +651,32 @@ class CollaborativeOrchestrator:
                         f"已完成 L0/L2/L3 降级实测（首屏 {cdp_res.get('captured_item_count')} 条），但该 SPA 翻页参数尚未自动确认，需补充翻页规则后进入采集开发。"
                     ],
                 }
+                react_plan = self._run_probe_react_fallback(
+                    session_id,
+                    ticket,
+                    entry_url=entry_url,
+                    partial_plan=plan,
+                    use_llm=use_llm,
+                    proxy_url=active_proxy_url,
+                    llm_fn=probe_llm_fn,
+                )
+                if react_plan is not None:
+                    plan = react_plan
+                    write_json(out_dir / "plan.json", plan)
+                    rec = self.wb.record_decision(
+                        session_id,
+                        role="probe",
+                        ticket_id=ticket["ticket_id"],
+                        decision=f"probe ReAct 探索成功复现两页不重复数据（第 1 页 {plan.get('page1_count')} 条、第 2 页 {plan.get('page2_count')} 条，声明总数 {plan.get('declared_total')}），交采集开发。",
+                        basis=f"通过 http_probe + verify_two_pages 验证 site_config（level={plan.get('used_level', 'L0')}）。",
+                        artifact_refs=[str(out_dir / "plan.json")],
+                    )
+                    return {"plan": plan, "decision": rec}
                 write_json(out_dir / "plan.json", plan)
                 fb_dec = f"已完成 L0/L2/L3 接口与无头降级实测（捕获首屏 {cdp_res.get('captured_item_count')} 条），暂需补充翻页规则。"
                 fb_bas = attempts_summary or f"浏览器 {cdp_res.get('browser')} 访问 {entry_url} 成功。"
-                dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
                 rec = self.wb.record_decision(
-                    session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                    session_id, role="probe", ticket_id=ticket["ticket_id"], decision=fb_dec, basis=fb_bas, artifact_refs=[str(out_dir / "plan.json")]
                 )
                 return {"plan": plan, "decision": rec}
 
@@ -670,19 +749,118 @@ class CollaborativeOrchestrator:
             "required_capabilities": ["http", "headless_browser"],
             "unresolved_limitations": [limitation, hint],
         }
-        write_json(out_dir / "plan.json", plan)
-        dec, bas = self._call_llm_for_decision(
-            "probe",
-            prompt_text,
-            plan,
-            "探测暂未通过：尚未取得可独立复现的真实列表/详情接口样本，不进入采集开发。",
-            f"{limitation} {hint}",
-            use_llm,
+        react_plan = self._run_probe_react_fallback(
+            session_id,
+            ticket,
+            entry_url=entry_url,
+            partial_plan=plan,
+            use_llm=use_llm,
+            proxy_url=proxy_url,
+            llm_fn=probe_llm_fn,
         )
+        if react_plan is not None:
+            plan = react_plan
+            write_json(out_dir / "plan.json", plan)
+            rec = self.wb.record_decision(
+                session_id,
+                role="probe",
+                ticket_id=ticket["ticket_id"],
+                decision=f"probe ReAct 探索成功复现两页不重复数据（第 1 页 {plan.get('page1_count')} 条、第 2 页 {plan.get('page2_count')} 条），交采集开发。",
+                basis=f"通过 http_probe + verify_two_pages 验证 site_config（level={plan.get('used_level', 'L0')}）。",
+                artifact_refs=[str(out_dir / "plan.json")],
+            )
+            return {"plan": plan, "decision": rec}
+
+        write_json(out_dir / "plan.json", plan)
         rec = self.wb.record_decision(
-            session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+            session_id,
+            role="probe",
+            ticket_id=ticket["ticket_id"],
+            decision="探测暂未通过：尚未取得可独立复现的真实列表/详情接口样本，不进入采集开发。",
+            basis=f"{limitation} {hint}",
+            artifact_refs=[str(out_dir / "plan.json")],
         )
         return {"plan": plan, "decision": rec}
+
+    def _run_probe_react_fallback(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        *,
+        entry_url: str,
+        partial_plan: dict[str, Any],
+        use_llm: bool,
+        proxy_url: str | None = None,
+        llm_fn: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Invoke probe ReAct tool loop when deterministic probing cannot confirm pagination."""
+        probe_llm_cfg = None
+        if llm_fn is not None:
+            can_loop = True
+        elif use_llm:
+            try:
+                probe_llm_cfg = get_resolved_role_config(self.service.llm_config_path, "probe")
+                can_loop = True
+            except ValueError:
+                can_loop = False
+        else:
+            can_loop = False
+        if not can_loop:
+            return None
+
+        out_dir = Path(ticket["out_dir"])
+        ctx_file = out_dir / "captured_context.json"
+        compact_ctx = {
+            "entry_url": entry_url,
+            "page_title": partial_plan.get("page_title"),
+            "captured_item_count": partial_plan.get("captured_item_count"),
+            "declared_total": partial_plan.get("declared_total"),
+            "captured_apis": (partial_plan.get("captured_apis") or [])[:12],
+            "observed_requests": (partial_plan.get("observed_requests") or [])[:30],
+            "ssr_candidates": (partial_plan.get("ssr_candidates") or [])[:5],
+            "html_table_candidate": partial_plan.get("html_table_candidate"),
+            "page_html_snippet": (partial_plan.get("page_html_snippet") or "")[:3000],
+            "downgrade_attempts": partial_plan.get("downgrade_attempts") or [],
+            "sample_item": partial_plan.get("sample_item"),
+            "unresolved_limitations": partial_plan.get("unresolved_limitations") or [],
+        }
+        write_json(ctx_file, compact_ctx)
+        self.wb.update_session_status(
+            session_id,
+            status="running",
+            active_role="probe",
+            progress_message="常规降级未确认数据入口或翻页规则，正在启动 probe ReAct 工具环探索...",
+        )
+        _, probe_prompt = self.wb.get_ticket_prompt("probe", ticket["ticket_id"])
+        loop_res = run_agent_tool_loop(
+            project_root=self.root,
+            session_dir=self.wb._sdir(session_id),
+            role="probe",
+            ticket=ticket,
+            prompt_text=probe_prompt,
+            user_task_message=(
+                f"常规 L0/CDP 降级探测未能自动确认 `{entry_url}` 的数据接口或翻页参数。\n"
+                f"已将捕获的接口、全量请求日志、SSR 状态候选、HTML 表格候选与源码片段写入 `{ctx_file}`，请：\n"
+                "1. 使用 `http_probe`（支持 GET/POST/Form/JSONP）试探候选接口、分页参数（page/offset/cursor/GraphQL variables）或 SSR 页面；\n"
+                "2. 确定方案后调用 `verify_two_pages`（支持 JSON/JSONP/Form POST/cursor/embedded_json/html_table 及单页全量）实测验证并自动落盘 `out/plan.json`；\n"
+                "3. 验证成功后调用 `finish_task(status='ok', ...)`；若确实无法复现则调用 `finish_task(status='blocked', ...)`。"
+            ),
+            llm_cfg=probe_llm_cfg,
+            llm_fn=llm_fn,
+            max_steps=min(10, int((probe_llm_cfg or {}).get("max_steps", 10))),
+            proxy_url=proxy_url,
+        )
+        plan_file = out_dir / "plan.json"
+        if plan_file.exists():
+            try:
+                loaded = read_json(plan_file)
+                if isinstance(loaded, dict) and loaded.get("ready_for_build") is True and loaded.get("site_config"):
+                    loaded["probe_react_recovered"] = True
+                    loaded["react_steps"] = loop_res.get("steps")
+                    return loaded
+            except Exception:
+                pass
+        return None
 
     # ---------------- Optional JS Reverse Engineering Ticket (Opt-In Only!) ----------------
     def run_js_reverse_ticket(
@@ -742,12 +920,46 @@ class CollaborativeOrchestrator:
 
         # Use dedicated js_reverse LLM only if configured; otherwise fall back cleanly to real trace evidence
         js_llm_ready = False
+        js_llm_cfg = None
         if use_llm:
             try:
-                get_resolved_role_config(self.service.llm_config_path, "js_reverse")
+                js_llm_cfg = get_resolved_role_config(self.service.llm_config_path, "js_reverse")
                 js_llm_ready = True
             except ValueError:
                 fb_bas = f"{fb_bas}（注：config/agents/llm.yaml 尚未配置 js_reverse 独立模型渠道，已按实测追踪证据生成结论）"
+
+        # If deterministic MokaHR/AES trace didn't produce offline proof yet, run js_reverse ReAct loop to inspect bundle JS & test keys!
+        if (not offline_ok) and js_llm_ready and (caller or report.get("script_urls")):
+            try:
+                trace_ctx = out_dir / "trace_context.json"
+                write_json(
+                    trace_ctx,
+                    {
+                        "entry_url": entry_url,
+                        "encrypted_api": target_api,
+                        "cipher_analysis": ca,
+                        "caller": caller,
+                        "caller_snippet": (report.get("caller_snippet") or "")[:1200],
+                        "script_urls": (report.get("script_urls") or [])[:10],
+                    },
+                )
+                run_agent_tool_loop(
+                    project_root=self.root,
+                    session_dir=self.wb._sdir(session_id),
+                    role="js_reverse",
+                    ticket=ticket,
+                    prompt_text=prompt_text,
+                    user_task_message=(
+                        f"确定性追踪未能自动完成 `{entry_url}` 的离线解密。已将调用栈与密文指纹写入 `{trace_ctx}`。\n"
+                        "请使用 `fetch_script_snippet` 查看相关 JS 解密函数，并用 `test_offline_decrypt` 验证候选密钥/IV；"
+                        "完成后调用 `finish_task` 汇报结论。"
+                    ),
+                    llm_cfg=js_llm_cfg,
+                    max_steps=6,
+                    proxy_url=proxy_url,
+                )
+            except Exception:
+                pass
 
         dec, bas = self._call_llm_for_decision(
             "js_reverse",
@@ -917,6 +1129,35 @@ class CollaborativeOrchestrator:
         )
         return {"plan": plan, "decision": rec}
 
+    def _extract_missing_field_evidence(
+        self,
+        bdir: Path,
+        target_biz_id: str,
+        alert_field: str,
+    ) -> dict[str, Any]:
+        """Shared evidence extractor used by both legacy A11 triage and run_repair_triage."""
+        quality = read_json(bdir / "quality.json") if (bdir / "quality.json").exists() else {}
+        clean_rows = read_jsonl(bdir / "clean.jsonl")
+        raw_records = read_jsonl(bdir / "records.jsonl")
+        target_clean = next((r for r in clean_rows if r.get("job_id") == target_biz_id), {})
+        detail_raw = next(
+            (r for r in raw_records if r.get("business_id") == target_biz_id and r.get("kind") == "detail"),
+            {},
+        )
+        list_raw = next(
+            (r for r in raw_records if r.get("business_id") == target_biz_id and r.get("kind") == "list"),
+            {},
+        )
+        raw_payload = detail_raw.get("payload", {}) or list_raw.get("payload", {})
+        return {
+            "quality": quality,
+            "target_clean": target_clean,
+            "raw_payload": raw_payload,
+            "raw_req_val": raw_payload.get("requirement"),
+            "anomalies": target_clean.get("anomalies", []),
+            "alert_field": alert_field,
+        }
+
     # ---------------- A11 Evidence-Based Missing-Field Triage ----------------
     def triage_missing_field_alert(
         self,
@@ -931,14 +1172,11 @@ class CollaborativeOrchestrator:
         st = self.service.store.read()
         batch = st["batches"][batch_id]
         bdir = Path(batch["batch_dir"])
-        quality = read_json(bdir / "quality.json")
-        clean_rows = read_jsonl(bdir / "clean.jsonl")
-        raw_records = read_jsonl(bdir / "records.jsonl")
-
-        target_clean = next((r for r in clean_rows if r.get("job_id") == target_biz_id), {})
-        detail_raw = next((r for r in raw_records if r.get("business_id") == target_biz_id and r.get("kind") == "detail"), {})
-        raw_payload = detail_raw.get("payload", {})
-        raw_req_val = raw_payload.get("requirement")
+        ev = self._extract_missing_field_evidence(bdir, target_biz_id, alert_field)
+        quality = ev["quality"]
+        target_clean = ev["target_clean"]
+        raw_payload = ev["raw_payload"]
+        raw_req_val = ev["raw_req_val"]
 
         session = self.service.initiate_manual_revision(
             source_id=source_id,
@@ -1094,8 +1332,27 @@ class CollaborativeOrchestrator:
             session["session_id"],
             status="running",
             active_role="controller",
-            progress_message="主控已解析目标，准备派发站点探测",
+            progress_message="主控已解析目标，正在聚合数据大类公共字段",
         )
+        try:
+            dom = str(target.get("domain") or "general")
+            profile = self.service.get_domain_schema_profile(dom, refresh=True)
+            c_fields = list(profile.get("common_fields") or [])
+            hints = self.service.domain_fields.build_sniff_hints(profile)
+            self.wb.record_decision(
+                session["session_id"],
+                role="controller",
+                decision=(
+                    f"已敲定数据大类 `{dom}`（{profile.get('domain_name', dom)}），"
+                    f"聚合 {profile.get('source_count', 0)} 个同大类数据源沉淀 {len(c_fields)} 个公共字段作为嗅探线索。"
+                ),
+                basis=(
+                    f"公共字段：{', '.join(c_fields[:12]) or '无'}；"
+                    f"累计原始键嗅探别名 {len(hints.get('all_raw_key_hints') or [])} 个。"
+                ),
+            )
+        except Exception:
+            pass
         return session, target
 
     def _continue_from_verified_plan(
@@ -1116,108 +1373,253 @@ class CollaborativeOrchestrator:
         use_llm: bool = False,
         activate: bool = True,
     ) -> dict[str, Any]:
-        """Execute stages 2..6 (build -> schedule -> clean -> package -> dual-entry execute -> inspect -> register)."""
-        # 2. Build
-        self.wb.update_session_status(sid, status="running", active_role="build", progress_message="采集开发 Agent 正在生成任务生成器与配置")
-        t_build = self.wb.dispatch_ticket(
-            sid,
-            actor_role="controller",
-            target_role="build",
-            purpose="按探测方案生成采集配置与幂等任务生成器",
-            authorized_inputs=[str(probe_out_dir / "plan.json")],
-        )
-        build_out = Path(t_build["out_dir"])
-        site_cfg = dict(plan["site_config"])
-        write_json(build_out / "site.json", site_cfg)
-        tpl_build = "probe/composite/mokahr_spa/v1" if site_cfg.get("collection_mode") == "mokahr_cdp" else "build/composite/list_with_details/v1"
-        b_dec, b_bas = self._call_llm_for_decision(
-            "build",
-            self.wb.get_ticket_prompt("build", t_build["ticket_id"])[1],
-            {
-                "site_cfg": site_cfg,
-                "probe_plan": {k: plan.get(k) for k in ("first_ids", "second_ids", "unique_ids", "unique_2pages_count", "declared_total", "cursor", "stop_condition", "list_samples", "detail_probe", "sample_item") if k in plan},
-                "template_used": tpl_build,
-            },
-            f"交付基于 {tpl_build} 的采集配置与幂等任务生成器。",
-            "按已验证的列表/分页结构分离站点参数与通用逻辑，保留完整批次与原始响应证据。",
-            use_llm,
-        )
-        self.wb.record_decision(sid, role="build", ticket_id=t_build["ticket_id"], decision=b_dec, basis=b_bas, artifact_refs=[str(build_out / "site.json")])
+        """Execute stages 2..6 (blueprint fast-path OR specialist build/clean -> local schedule -> dual-entry verify)."""
+        dom = str(target.get("domain") or "recruitment")
+        if dom not in ("recruitment", "news") and isinstance(plan.get("inferred_fields"), dict) and plan["inferred_fields"]:
+            target = dict(target)
+            target["fields"] = dict(plan["inferred_fields"])
+            mm = dict(target.get("max_missing") or {})
+            for fk in target["fields"]:
+                if fk == "item_id":
+                    mm[fk] = 0.0
+                elif fk == "title":
+                    mm[fk] = max(float(mm.get(fk, 0.05)), 0.05)
+                else:
+                    mm[fk] = max(float(mm.get(fk, 0.15)), 0.15)
+            target["max_missing"] = mm
+        bp = classify_probe_blueprint(plan)
+        nodes = self.service.list_nodes()
 
-        # 3. Schedule
-        self.wb.update_session_status(sid, status="running", active_role="schedule", progress_message="串并决策 Agent 正在评估分发配置")
-        t_sched = self.wb.dispatch_ticket(
-            sid,
-            actor_role="controller",
-            target_role="schedule",
-            purpose="对照串行基线与并发配置，选定完整且高效的分发策略",
-            authorized_inputs=[str(build_out / "site.json")],
-        )
-        sched_out = Path(t_sched["out_dir"])
-        is_cdp_flow = site_cfg.get("collection_mode") == "mokahr_cdp"
-        dispatch_cfg = {
-            "list_mode": "mokahr_cdp_serial" if is_cdp_flow else ("serial" if site_cfg.get("pagination", {}).get("mode", "cursor") == "cursor" else "parallel"),
-            "list_parallelism": 1 if is_cdp_flow else 4,
-            "details_parallelism": 1 if is_cdp_flow else (6 if site_cfg.get("details_required") else 1),
-            "local_fallback": 1,
-            "detail_timeout_retries": int((constraints or {}).get("retry_timeout", 1)),
-        }
-        write_json(sched_out / "dispatch.json", dispatch_cfg)
-        s_dec, s_bas = self._call_llm_for_decision(
-            "schedule",
-            self.wb.get_ticket_prompt("schedule", t_sched["ticket_id"])[1],
-            {"dispatch_cfg": dispatch_cfg, "pagination_mode": site_cfg.get("pagination", {}).get("mode")},
-            "单有头 Chrome 会话内串行哈希翻页，避免重复拉起浏览器与触发风控。" if is_cdp_flow else "列表游标链保持串行，详情采用并发 2，无节点池时本地降级为串行 1。",
-            "满足完整性优先原则，保留超时重试与本地降级路径。",
-            use_llm,
-        )
-        self.wb.record_decision(sid, role="schedule", ticket_id=t_sched["ticket_id"], decision=s_dec, basis=s_bas, artifact_refs=[str(sched_out / "dispatch.json")])
+        if bp["supported"]:
+            # Fast path: ZERO LLM calls for build / schedule / clean when probe hit a standard blueprint!
+            compiled = compile_blueprint_artifacts(
+                target,
+                plan,
+                constraints=constraints,
+                flow_version=flow_version,
+                nodes=nodes,
+            )
+            site_cfg = compiled["site_cfg"]
+            dispatch_cfg = compiled["dispatch_cfg"]
+            mapping_cfg = compiled["mapping_cfg"]
+            keywords_cfg = compiled["keywords_cfg"]
+            template_versions = compiled["template_versions"]
+            tpl_build = template_versions["build"]
 
-        # 4. Clean
-        self.wb.update_session_status(sid, status="running", active_role="clean", progress_message="清洗处理 Agent 正在生成字段映射与词表规则")
-        t_clean = self.wb.dispatch_ticket(
-            sid,
-            actor_role="controller",
-            target_role="clean",
-            purpose="建立字段映射、类型规范化与关键词规则",
-            authorized_inputs=[str(probe_out_dir / "plan.json")],
-        )
-        clean_out = Path(t_clean["out_dir"])
-        mapping_fields = plan.get("mapping_hint") or {
-            "job_id": {"source": "list", "path": "id"},
-            "title": {"source": "list", "path": "name"},
-            "cities": {"source": "list", "path": "city"},
-            "require": {"source": "detail", "path": "requirement"},
-        }
-        mapping_cfg = {"rule_version": f"{target['source_id']}-map-{flow_version}", "fields": mapping_fields}
-        keywords_cfg = {
-            "rule_version": f"{target['source_id']}-kw-{flow_version}",
-            "terms": list((constraints or {}).get("terms", ["SQL"])),
-            "fields": ["require", "title"],
-        }
-        write_json(clean_out / "mapping.json", mapping_cfg)
-        write_json(clean_out / "keywords.json", keywords_cfg)
-        cl_dec, cl_bas = self._call_llm_for_decision(
-            "clean",
-            self.wb.get_ticket_prompt("clean", t_clean["ticket_id"])[1],
-            {"mapping": mapping_cfg, "keywords": keywords_cfg, "sample": plan.get("list_samples") or plan.get("sample_item")},
-            "交付可离线重放的字段映射与词表匹配规则。",
-            "按主键关联原始记录，支持城市对象归一化与 HTML 清洗，保留全部原始引用与四类缺失标记。",
-            use_llm,
-        )
-        self.wb.record_decision(sid, role="clean", ticket_id=t_clean["ticket_id"], decision=cl_dec, basis=cl_bas, artifact_refs=[str(clean_out / "mapping.json")])
+            self.wb.update_session_status(sid, status="running", active_role="build", progress_message=f"命中标准蓝图 {bp['blueprint_id']}，正在走零 LLM 快车道编译产物")
+            t_build = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="build",
+                purpose=f"标准蓝图快车道（{bp['blueprint_id']}）确定性生成采集配置与任务生成器",
+                authorized_inputs=[str(probe_out_dir / "plan.json")],
+            )
+            build_out = Path(t_build["out_dir"])
+            write_json(build_out / "site.json", site_cfg)
+            self.wb.record_decision(
+                sid,
+                role="build",
+                ticket_id=t_build["ticket_id"],
+                decision=f"蓝图快车道已生成基于 {tpl_build} 的采集配置（fast_path=true，零 LLM）。",
+                basis=bp["reason"],
+                artifact_refs=[str(build_out / "site.json")],
+            )
 
-        # Adjust live external scope/coverage appropriately: ALWAYS full snapshot (never truncate to 2 pages!)
+            t_sched = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="schedule",
+                purpose="本地确定性规则引擎生成串并分发策略",
+                authorized_inputs=[str(build_out / "site.json")],
+            )
+            sched_out = Path(t_sched["out_dir"])
+            write_json(sched_out / "dispatch.json", dispatch_cfg)
+            self.wb.record_decision(
+                sid,
+                role="schedule",
+                ticket_id=t_sched["ticket_id"],
+                decision=f"本地规则选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
+                basis=dispatch_cfg["reason"],
+                artifact_refs=[str(sched_out / "dispatch.json")],
+            )
+            self.wb.record_pagination_receipt(
+                sid,
+                t_sched["ticket_id"],
+                dispatch_cfg.get("pagination_decision")
+                or {
+                    "agent_id": "scheduler_agent",
+                    "task_id": "pagination_decide",
+                    "source_id": target.get("source_id", ""),
+                    "status": "ok",
+                    "summary": f"本轮选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
+                    "decisions": [{"channel": "default", "mode": "serial", "reason": "serial_only", "window_size": 1}],
+                },
+            )
+
+            t_clean = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="clean",
+                purpose="确定性生成字段映射与关键词规则",
+                authorized_inputs=[str(probe_out_dir / "plan.json")],
+            )
+            clean_out = Path(t_clean["out_dir"])
+            write_json(clean_out / "mapping.json", mapping_cfg)
+            write_json(clean_out / "keywords.json", keywords_cfg)
+            self.wb.record_decision(
+                sid,
+                role="clean",
+                ticket_id=t_clean["ticket_id"],
+                decision="蓝图快车道已生成可离线重放的字段映射与词表规则（fast_path=true）。",
+                basis="按探测映射线索生成规则，保留全部原始引用与四类缺失标记。",
+                artifact_refs=[str(clean_out / "mapping.json")],
+            )
+        else:
+            # 2. Build (specialist path)
+            self.wb.update_session_status(sid, status="running", active_role="build", progress_message="采集开发 Agent 正在生成任务生成器与配置")
+            t_build = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="build",
+                purpose="按探测方案生成采集配置与幂等任务生成器",
+                authorized_inputs=[str(probe_out_dir / "plan.json")],
+            )
+            build_out = Path(t_build["out_dir"])
+            site_cfg = dict(plan["site_config"])
+            write_json(build_out / "site.json", site_cfg)
+            tpl_build = "probe/composite/mokahr_spa/v1" if site_cfg.get("collection_mode") == "mokahr_cdp" else "build/composite/list_with_details/v1"
+            self.wb.record_decision(
+                sid,
+                role="build",
+                ticket_id=t_build["ticket_id"],
+                decision=f"交付基于 {tpl_build} 的采集配置与幂等任务生成器。",
+                basis="按已验证的列表/分页结构分离站点参数与通用逻辑，保留完整批次与原始响应证据。",
+                artifact_refs=[str(build_out / "site.json")],
+            )
+
+            # 3. Schedule (always local deterministic rules!)
+            self.wb.update_session_status(sid, status="running", active_role="schedule", progress_message="本地确定性规则引擎正在评估分发配置")
+            t_sched = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="schedule",
+                purpose="本地确定性规则引擎对照完整性约束选定分发策略",
+                authorized_inputs=[str(build_out / "site.json")],
+            )
+            sched_out = Path(t_sched["out_dir"])
+            dispatch_cfg = decide_dispatch_strategy(
+                site_cfg,
+                target=target,
+                nodes=nodes,
+                constraints=constraints,
+                independent_pages=plan.get("independent_pages"),
+            )
+            write_json(sched_out / "dispatch.json", dispatch_cfg)
+            self.wb.record_decision(
+                sid,
+                role="schedule",
+                ticket_id=t_sched["ticket_id"],
+                decision=f"本地规则选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
+                basis=dispatch_cfg["reason"],
+                artifact_refs=[str(sched_out / "dispatch.json")],
+            )
+            self.wb.record_pagination_receipt(
+                sid,
+                t_sched["ticket_id"],
+                dispatch_cfg.get("pagination_decision")
+                or {
+                    "agent_id": "scheduler_agent",
+                    "task_id": "pagination_decide",
+                    "source_id": target.get("source_id", ""),
+                    "status": "ok",
+                    "summary": f"本轮选定 {dispatch_cfg['list_mode']}（list={dispatch_cfg['list_parallelism']}, details={dispatch_cfg['details_parallelism']}）。",
+                    "decisions": [{"channel": "default", "mode": "serial", "reason": "serial_only", "window_size": 1}],
+                },
+            )
+
+            # 4. Clean
+            self.wb.update_session_status(sid, status="running", active_role="clean", progress_message="清洗处理 Agent 正在生成字段映射与词表规则")
+            t_clean = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="clean",
+                purpose="建立字段映射、类型规范化与关键词规则",
+                authorized_inputs=[str(probe_out_dir / "plan.json")],
+            )
+            clean_out = Path(t_clean["out_dir"])
+            mapping_fields = plan.get("mapping_hint") or {}
+            if not mapping_fields and isinstance(plan.get("sample_item"), dict):
+                from ..runner.cdp_runtime import sniff_fields_with_domain_hints
+                dom_hints = None
+                try:
+                    dom_hints = self.service.domain_fields.build_sniff_hints(
+                        self.service.get_domain_schema_profile(dom, refresh=False)
+                    )
+                except Exception:
+                    pass
+                sn_fb = sniff_fields_with_domain_hints(plan["sample_item"], domain=dom, field_hints=dom_hints)
+                mapping_fields = sn_fb["mapping_hint"]
+                if dom not in ("recruitment", "news") and sn_fb.get("inferred_fields"):
+                    target = dict(target)
+                    target["fields"] = dict(sn_fb["inferred_fields"])
+            if not mapping_fields:
+                mapping_fields = (
+                    {
+                        "job_id": {"source": "list", "path": "id"},
+                        "title": {"source": "list", "path": "name"},
+                        "cities": {"source": "list", "path": "city"},
+                        "require": {"source": "detail", "path": "requirement"},
+                    }
+                    if dom == "recruitment"
+                    else {
+                        "item_id": {"source": "list", "path": "id"},
+                        "title": {"source": "list", "path": "title"},
+                    }
+                )
+            mapping_cfg = {"rule_version": f"{target['source_id']}-map-{flow_version}", "fields": mapping_fields}
+            kw_terms = list((constraints or {}).get("terms", ["SQL"] if dom == "recruitment" else []))
+            kw_fields = ["require", "title"] if dom == "recruitment" else (["title"] if "title" in (target.get("fields") or {}) else [])
+            keywords_cfg = {
+                "rule_version": f"{target['source_id']}-kw-{flow_version}",
+                "terms": kw_terms,
+                "fields": kw_fields,
+            }
+            write_json(clean_out / "mapping.json", mapping_cfg)
+            write_json(clean_out / "keywords.json", keywords_cfg)
+            self.wb.record_decision(
+                sid,
+                role="clean",
+                ticket_id=t_clean["ticket_id"],
+                decision="交付可离线重放的字段映射与词表匹配规则。",
+                basis="按主键关联原始记录，支持城市对象归一化与 HTML 清洗，保留全部原始引用与四类缺失标记。",
+                artifact_refs=[str(clean_out / "mapping.json")],
+            )
+            template_versions = {
+                "probe": (plan.get("templates_used") or ["jobs_cursor/v1"])[0],
+                "build": tpl_build,
+                "schedule": "local_scheduler/v1",
+                "execute": "run_batch/v1",
+                "clean": "clean_record/v1",
+                "inspect": "inspect_batch/v1",
+            }
+
+        # Adjust live external scope/coverage appropriately
         if not use_mock:
-            # Real production job boards occasionally omit optional city/require on 1-2% of postings; keep strict on ID/title
             target.setdefault("max_missing", {})
-            target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
-            target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
+            if dom == "recruitment":
+                # Real production job boards occasionally omit optional city/require on 1-2% of postings; keep strict on ID/title
+                target["max_missing"]["cities"] = max(float(target["max_missing"].get("cities", 0.0)), 0.05)
+                target["max_missing"]["require"] = max(float(target["max_missing"].get("require", 0.05)), 0.05)
 
             dec_total = plan.get("declared_total")
             has_declared_total = isinstance(dec_total, int) and dec_total > 0
-            if site_cfg.get("pagination", {}).get("mode") in ("offset_auto", "cursor"):
-                target["scope"] = {"mode": "snapshot", "filter": "在招"}
+            if dom == "market":
+                # Real-time market streams mutate every second; always use bounded window verification
+                win_pages = int((target.get("scope") or {}).get("pages") or 5)
+                target["scope"] = {"mode": "window", "pages": win_pages}
+                target["coverage"] = {"basis": "pages", "required": win_pages}
+            elif site_cfg.get("pagination", {}).get("mode") in ("offset_auto", "cursor"):
+                target["scope"] = {"mode": "snapshot", "filter": "在招" if dom == "recruitment" else "全部"}
                 if has_declared_total:
                     target["coverage"] = {"basis": "declared_total", "min_ratio": 0.95}
                 else:
@@ -1245,14 +1647,7 @@ class CollaborativeOrchestrator:
             mapping_cfg=mapping_cfg,
             keywords_cfg=keywords_cfg,
             flow_version=flow_version,
-            template_versions={
-                "probe": (plan.get("templates_used") or ["jobs_cursor/v1"])[0],
-                "build": tpl_build,
-                "schedule": "compare_dispatch/v1",
-                "execute": "run_batch/v1",
-                "clean": "clean_record/v1",
-                "inspect": "inspect_batch/v1",
-            },
+            template_versions=template_versions,
             required_capabilities=plan["required_capabilities"],
             fixtures_dir=fixtures_dir,
             expected_jsonl_path=expected_jsonl_path,
@@ -1280,11 +1675,12 @@ class CollaborativeOrchestrator:
         if proxy_url:
             verify_cfg["proxy_url"] = proxy_url
 
+        drift = 0.0 if use_mock else (0.15 if dom == "market" else 0.02)
         verify_report = self.service.dual_entry_verify(
             cand_pkg_dir,
             verify_cfg,
             repeat=2 if use_mock else 1,
-            allow_live_inventory_drift=0.0 if use_mock else 0.02,
+            allow_live_inventory_drift=drift,
         )
         self.wb.record_decision(
             sid,
@@ -1295,54 +1691,119 @@ class CollaborativeOrchestrator:
             artifact_refs=[str(cand_pkg_dir / "manifest.json")],
         )
 
-        self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率与质量报告")
+        self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率、重合度与质量报告")
         t_insp = self.wb.dispatch_ticket(
             sid,
             actor_role="controller",
             target_role="inspect",
-            purpose="独立核验双端试跑覆盖率、字段质量与预期回归",
+            purpose="独立核验双端试跑覆盖率、同域重合度、字段质量与预期回归",
             authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
         )
+        overlap = self._check_cross_source_overlap(
+            source_id=str(target.get("source_id") or ""),
+            domain=str(target.get("domain") or ""),
+            entry_url=str(target.get("url") or plan.get("entry_url") or ""),
+            verify_report=verify_report,
+        )
+        for ow in overlap.get("warnings") or []:
+            self.wb.record_session_event(sid, "overlap_warning", ow)
+
+        effective_passed = bool(verify_report["passed"]) and not bool(overlap.get("blocked"))
+        overlap_note = ""
+        if overlap.get("blocked"):
+            top = overlap["warnings"][0]
+            overlap_note = f" 同域跨频道重合阻断：与 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}），疑似未区分校招/社招/实习过滤参数。"
+        elif overlap.get("warnings"):
+            top = overlap["warnings"][0]
+            overlap_note = f" 注意：与同域源 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}）。"
+        sem_note = ""
+        if overlap.get("semantic_sample_count"):
+            sem_note = f" 语义抽检 {overlap['semantic_sample_count']} 条（标题非空 {overlap['title_non_empty']}/{overlap['semantic_sample_count']}）。"
+
         self.wb.record_decision(
             sid,
             role="inspect",
             ticket_id=t_insp["ticket_id"],
-            decision="双端校验全部通过，建议放行交付。" if verify_report["passed"] else "候选包未通过双端校验，建议阻断。",
-            basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。",
+            decision=(
+                "双端校验全部通过，建议放行交付。"
+                if effective_passed
+                else ("双端复跑完成，但触发同域跨频道高重合度阻断，暂不上线。" if overlap.get("blocked") else "候选包未通过双端校验，建议阻断。")
+            ),
+            basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。{sem_note}{overlap_note}",
         )
 
         registered = None
-        if verify_report["passed"]:
+        if effective_passed:
             registered = self.service.register_package_version(
                 cand_pkg_dir,
                 activate=activate,
                 dual_verify_report=verify_report,
                 note=f"Agent collaborative intake {sid}",
             )
+            if (not bp["supported"]) or plan.get("probe_react_recovered") or plan.get("downgraded_to_l1_offline_decrypt"):
+                suggest_name = re.sub(r"[^a-z0-9_]+", "_", str(target.get("source_id") or "custom").lower()).strip("_") or "custom_site"
+                self.wb.record_session_event(
+                    sid,
+                    "template_curation_suggestion",
+                    {
+                        "source_id": target.get("source_id"),
+                        "target_role": "js_reverse" if plan.get("downgraded_to_l1_offline_decrypt") else "probe",
+                        "kind": "composite",
+                        "name": suggest_name,
+                        "version": "v1",
+                        "plan_path": str(probe_out_dir / "plan.json"),
+                        "reason": (
+                            "经 probe ReAct 工具环成功攻克的非标站点"
+                            if plan.get("probe_react_recovered")
+                            else ("经 JS 逆向验证可离线解密的 L1 站点" if plan.get("downgraded_to_l1_offline_decrypt") else "非标准蓝图站点首次验收上线")
+                        ),
+                    },
+                )
+            # Trigger user-defined custom agents configured with hook_stage="post_inspect" on live intake only
+            if not use_mock and hasattr(self.service, "custom_agents"):
+                for ca in self.service.custom_agents.list_agents(enabled_only=True):
+                    if ca.get("hook_stage") == "post_inspect":
+                        try:
+                            self.run_custom_agent(
+                                role_id=str(ca["role_id"]),
+                                task_prompt=f"新源 `{target.get('source_id')}`（{flow_version}）已完成双端验收上线，请按你的职责执行附加复核。",
+                                source_id=str(target.get("source_id") or ""),
+                                session_id=sid,
+                                use_llm=use_llm,
+                                close_session=False,
+                            )
+                        except Exception as exc:
+                            self.wb.record_decision(
+                                sid,
+                                role="controller",
+                                decision=f"附加复核自定义 Agent `{ca.get('role_id')}` 执行失败（不影响已通过的主流程）。",
+                                basis=f"{type(exc).__name__}: {exc}",
+                            )
             self.wb.record_decision(
                 sid,
                 role="controller",
                 decision=f"验收通过并交付 {target['source_id']} {flow_version}。",
-                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。",
+                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。{overlap_note}",
                 artifact_refs=[str(cand_pkg_dir / "manifest.json")],
             )
-            self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report})
+            self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report, "overlap": overlap})
         else:
             self.wb.record_decision(
                 sid,
                 role="controller",
-                decision="候选包双端校验未通过，不启用新版本。",
-                basis=f"verify_report={verify_report}",
+                decision="候选包未通过验收门禁，不启用新版本。",
+                basis=f"{overlap_note.strip() or f'verify_report={verify_report}'}",
             )
-            self.wb.close_session(sid, status="blocked", summary={"verify": verify_report})
+            self.wb.close_session(sid, status="blocked", summary={"verify": verify_report, "overlap": overlap})
 
         return {
             "session_id": sid,
-            "status": "completed" if verify_report["passed"] else "blocked",
+            "status": "completed" if effective_passed else "blocked",
             "target": target,
             "manifest": manifest,
             "candidate_dir": str(cand_pkg_dir),
             "dual_verify": verify_report,
+            "overlap": overlap,
             "registered": registered,
         }
 
@@ -1361,7 +1822,7 @@ class CollaborativeOrchestrator:
         use_llm: bool = False,
         activate: bool = True,
         probe_only: bool = False,
-        enable_js_reverse: bool = False,
+        enable_js_reverse: bool = True,
         proxy_node_id: str | None = None,
         proxy_url: str | None = None,
         session_id: str | None = None,
@@ -1369,6 +1830,7 @@ class CollaborativeOrchestrator:
         user_message: str | None = None,
         existing_session: dict[str, Any] | None = None,
         existing_target: dict[str, Any] | None = None,
+        probe_llm_fn: Any | None = None,
     ) -> dict[str, Any]:
         """Full B5 collaborative flow with strict real-URL vs mock isolation, headed Chrome CDP & local fallback."""
         effective_proxy = proxy_url or self._resolve_proxy_url(proxy_node_id)
@@ -1394,6 +1856,13 @@ class CollaborativeOrchestrator:
             t_probe = self.wb.dispatch_ticket(
                 sid, actor_role="controller", target_role="probe", purpose=f"核实 {url} 的真实数据来源、分页方式与最小运行依赖"
             )
+            sniff_hints: dict[str, Any] | None = None
+            try:
+                dom_prof = self.service.get_domain_schema_profile(str(target.get("domain") or "general"), refresh=True)
+                sniff_hints = self.service.domain_fields.build_sniff_hints(dom_prof)
+                write_json(Path(t_probe["in_dir"]) / "domain_field_hints.json", sniff_hints)
+            except Exception:
+                pass
             use_mock = _is_mock_or_fixture_url(url, base_url_override)
             if use_mock and base_url_override:
                 probe_res = self.run_probe_ticket(sid, t_probe, base_url=base_url_override, use_llm=use_llm)
@@ -1405,6 +1874,9 @@ class CollaborativeOrchestrator:
                     use_llm=use_llm,
                     proxy_url=effective_proxy,
                     proxy_node_id=proxy_node_id,
+                    probe_llm_fn=probe_llm_fn,
+                    domain=str(target.get("domain") or "recruitment"),
+                    field_hints=sniff_hints,
                 )
 
             plan = probe_res["plan"]
@@ -1413,15 +1885,13 @@ class CollaborativeOrchestrator:
 
             # STRICT GATE 1: If probe requested local incognito Chrome, pause cleanly in waiting_local_browser!
             if plan.get("needs_local_browser"):
-                ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
                 fb_dec = f"等待用户接入本地无痕 Google Chrome：{target['source_id']} 云端有头 CDP 探测受阻，暂不进入采集开发。"
                 fb_bas = "；".join(plan.get("unresolved_limitations") or ["云端有头 CDP 无法访问目标页"])
-                c_dec, c_bas = self._call_llm_for_decision("controller", ctrl_prompt, {"probe_plan": plan}, fb_dec, fb_bas, use_llm)
                 self.wb.record_decision(
                     sid,
                     role="controller",
-                    decision=c_dec,
-                    basis=c_bas,
+                    decision=fb_dec,
+                    basis=fb_bas,
                     artifact_refs=[str(Path(t_probe["out_dir"]) / "plan.json")],
                 )
                 self.wb.update_session_status(
@@ -1439,13 +1909,13 @@ class CollaborativeOrchestrator:
                     "registered": None,
                 }
 
-            # OPTIONAL OPT-IN STAGE: Dispatch js_reverse ONLY when user explicitly opted in AND encrypted response was detected!
+            # Automatic stage: Dispatch js_reverse when encrypted response was detected and L0 downgrade did not succeed
             if enable_js_reverse and plan.get("encrypted_apis") and not plan.get("downgraded_to_l0"):
                 t_jsr = self.wb.dispatch_ticket(
                     sid,
                     actor_role="controller",
                     target_role="js_reverse",
-                    purpose=f"用户已勾选尝试 JS 逆向解密：追踪 {url} 加密接口的解密调用栈、算法特征并评估离线复现可行性",
+                    purpose=f"检测到加密接口密文，自动派发 JS 逆向解密：追踪 {url} 加密接口的解密调用栈、算法特征并评估离线复现可行性",
                     authorized_inputs=[str(Path(t_probe["out_dir"]) / "plan.json")],
                 )
                 jsr_res = self.run_js_reverse_ticket(
@@ -1526,15 +1996,13 @@ class CollaborativeOrchestrator:
 
             # STRICT GATE 2: If probe did NOT verify reproducible real data ready for build, STOP HERE and block!
             if not plan.get("ready_for_build"):
-                ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
                 fb_dec = f"接入暂停：{target['source_id']} 已留存探测证据，但尚未满足自动建包交付条件，不发布候选流程包。"
                 fb_bas = "；".join(plan.get("unresolved_limitations") or ["探测未取得可复现样本"])
-                c_dec, c_bas = self._call_llm_for_decision("controller", ctrl_prompt, {"probe_plan": plan}, fb_dec, fb_bas, use_llm)
                 self.wb.record_decision(
                     sid,
                     role="controller",
-                    decision=c_dec,
-                    basis=c_bas,
+                    decision=fb_dec,
+                    basis=fb_bas,
                     artifact_refs=[str(Path(t_probe["out_dir"]) / "plan.json")],
                 )
                 self.wb.close_session(
@@ -1628,6 +2096,14 @@ class CollaborativeOrchestrator:
         out_dir = Path(t_local["out_dir"])
         _pver, prompt_text = self.wb.get_ticket_prompt("probe", t_local["ticket_id"])
 
+        sniff_hints_local: dict[str, Any] | None = None
+        try:
+            dom_prof = self.service.get_domain_schema_profile(str(target.get("domain") or "general"), refresh=True)
+            sniff_hints_local = self.service.domain_fields.build_sniff_hints(dom_prof)
+            write_json(Path(t_local["in_dir"]) / "domain_field_hints.json", sniff_hints_local)
+        except Exception:
+            pass
+
         def _local_progress(msg: str) -> None:
             self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
 
@@ -1640,6 +2116,8 @@ class CollaborativeOrchestrator:
                 existing_cdp_url=cdp_url,
                 source_label="user_local_incognito_chrome",
                 progress_cb=_local_progress,
+                domain=str(target.get("domain") or "recruitment"),
+                field_hints=sniff_hints_local,
             )
         except Exception as exc:
             cdp_res = {"ok": False, "error": f"连接本地无痕 Chrome CDP ({cdp_url}) 失败：{exc}", "needs_local_browser": True}
@@ -1687,6 +2165,8 @@ class CollaborativeOrchestrator:
                     "captured_apis": cdp_res.get("captured_apis", []),
                     "downgrade_attempts": attempts,
                     "sample_item": l0_win.get("sample_item"),
+                    "item_id_field": l0_win.get("item_id_field"),
+                    "inferred_fields": l0_win.get("inferred_fields"),
                     "site_config": l0_win["site_config"],
                     "mapping_hint": l0_win.get("mapping_hint") or {},
                     "unresolved_limitations": [],
@@ -1788,7 +2268,7 @@ class CollaborativeOrchestrator:
             return {"session_id": session_id, "status": "completed", "plan": plan}
 
         write_json(out_dir / "plan_local_cdp.json", {"ok": False, "cdp_url": cdp_url, "result": cdp_res})
-        err_msg = cdp_res.get("error") or cdp_res.get("nav_error") or "本地无痕 Chrome 未捕获到有效职位列表数据"
+        err_msg = cdp_res.get("error") or cdp_res.get("nav_error") or "本地无痕 Chrome 未捕获到有效列表数据（XHR / Fetch / JSONP）"
         self.wb.record_decision(
             session_id,
             role="probe",
@@ -1804,3 +2284,1822 @@ class CollaborativeOrchestrator:
             progress_message=f"本地无痕 Chrome 接入未成功：{err_msg}",
         )
         return {"session_id": session_id, "status": "waiting_local_browser", "error": err_msg, "plan": cdp_res}
+
+    # ---------------- Production A/B/C/D Repair Triage (Optional `repair` Role) ----------------
+    def _repair_log_path(self, source_id: str) -> Path:
+        p = self.service.data_dir / "repair_logs" / f"{source_id}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def _load_repair_log(self, source_id: str) -> dict[str, Any]:
+        p = self._repair_log_path(source_id)
+        if p.exists():
+            try:
+                doc = read_json(p)
+                if isinstance(doc, dict) and isinstance(doc.get("reviews"), list):
+                    return doc
+            except Exception:
+                pass
+        return {"source_id": source_id, "reviews": []}
+
+    def _append_repair_log(self, source_id: str, entry: dict[str, Any]) -> Path:
+        p = self._repair_log_path(source_id)
+        doc = self._load_repair_log(source_id)
+        doc["reviews"].append(entry)
+        write_json(p, doc)
+        return p
+
+    def _find_semantic_raw_candidate(self, raw_payload: dict[str, Any] | None, field_name: str, old_path: str) -> str | None:
+        if not isinstance(raw_payload, dict):
+            return None
+        alias_groups = {
+            "require": ["requirement", "requirements", "jobDescription", "description", "qualifications", "qualification", "duty"],
+            "title": ["title", "name", "positionShowName", "positionName", "recruitPostName", "RecruitPostName"],
+            "cities": ["cities", "city", "city_list", "locations", "LocationName", "workPlace"],
+            "job_id": ["id", "job_id", "postId", "PostId", "code"],
+        }
+        for key in alias_groups.get(field_name, []):
+            if key == old_path:
+                continue
+            val = raw_payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return key
+            if isinstance(val, list) and len(val) > 0:
+                return key
+        return None
+
+    def run_pagination_decide(
+        self,
+        *,
+        source_id: str,
+        session_id: str | None = None,
+        actual_decision: dict[str, Any] | None = None,
+        batch_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch the local deterministic 分页决策 Agent (`schedule`) to forecast or record a batch receipt.
+
+        Strictly zero LLM calls, zero HTTP requests, and NEVER appends to `agent_invocations` (preserves A09).
+        """
+        st_snap = self.service.store.read()
+        src = st_snap.get("sources", {}).get(source_id)
+        if not src:
+            raise KeyError(f"Source not found: {source_id}")
+
+        if session_id:
+            sid = session_id
+            self.wb.update_session_target(
+                sid,
+                title=f"分页决策 · {source_id}",
+                target={"source_id": source_id, "domain": src.get("domain", ""), "url": src.get("url", "")},
+                kind="pagination_decide",
+            )
+        else:
+            sess = self.wb.create_session(
+                title=f"分页决策 · {source_id}" + (f" · {batch_run_id}" if batch_run_id else ""),
+                target={"source_id": source_id, "domain": src.get("domain", ""), "url": src.get("url", "")},
+                kind="pagination_decide",
+                linked_batch_id=batch_run_id,
+                status="running",
+            )
+            sid = sess["session_id"]
+
+        is_actual = isinstance(actual_decision, dict)
+        pd = actual_decision if is_actual else self.service.preview_pagination_decision(source_id)["preview"]
+        purpose = (
+            f"记录正式采集批次 {batch_run_id} 的分页决策与实际在途并发指标。"
+            if is_actual and batch_run_id
+            else f"对数据源 {source_id} 进行只读分页决策预估（零 LLM、零站点请求）。"
+        )
+        t_sched = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="schedule",
+            purpose=purpose,
+        )
+        out_file = Path(t_sched["out_dir"]) / "pagination_decision.json"
+        write_json(out_file, pd)
+
+        decisions = pd.get("decisions") or []
+        first_d = decisions[0] if decisions else {}
+        d_mode = first_d.get("mode", "serial")
+        d_reason = first_d.get("reason", "unknown")
+        d_win = first_d.get("window_size", 1)
+        summary_text = pd.get("summary") or f"分页决策：{d_mode}（window={d_win}, reason={d_reason}）"
+
+        self.wb.record_decision(
+            sid,
+            role="schedule",
+            ticket_id=t_sched["ticket_id"],
+            decision=summary_text,
+            basis=f"mode={d_mode}, reason={d_reason}, window_size={d_win}, min_parallel_pages={pd.get('min_parallel_pages')}",
+            artifact_refs=[str(out_file)],
+        )
+        self.wb.record_pagination_receipt(sid, t_sched["ticket_id"], pd)
+        self.wb.close_session(sid, status="completed", summary={"source_id": source_id, "pagination_decision": pd})
+        return {"session_id": sid, "ticket_id": t_sched["ticket_id"], "status": "completed", "pagination_decision": pd}
+
+    def run_repair_triage(
+        self,
+        *,
+        source_id: str,
+        batch_id: str,
+        issue: str = "人工发起批次异常四分类归因与最小修复",
+        initiated_by: str = "human",
+        session_id: str | None = None,
+        use_llm: bool = False,
+        llm_fn: Any | None = None,
+        max_rounds: int = 2,
+    ) -> dict[str, Any]:
+        """Run production A/B/C/D triage & <=2-round offline replay repair (NEVER auto-activates!)."""
+        st = self.service.store.read()
+        src = st["sources"].get(source_id)
+        if not src:
+            raise KeyError(f"Source not found: {source_id}")
+        batch = st["batches"].get(batch_id)
+        if not batch:
+            raise KeyError(f"Batch not found: {batch_id}")
+        bdir = Path(batch["batch_dir"])
+        active_ver = batch.get("pinned_version") or src["active_version"]
+        pkg_dir = Path(src["versions"][active_ver]["package_dir"])
+        target = read_json(pkg_dir / "target.json")
+
+        quality = read_json(bdir / "quality.json") if (bdir / "quality.json").exists() else {}
+        if (bdir / "anomalies.json").exists():
+            anomalies = read_json(bdir / "anomalies.json")
+        else:
+            key_fields = target.get("key", ["source_id", "id"])
+            primary_id = next((k for k in key_fields if k != "source_id"), "id")
+            anomalies = build_anomaly_bundle(
+                source_id=source_id,
+                run_id=batch_id,
+                primary_id_field=primary_id,
+                quality=quality,
+                tasks=read_jsonl(bdir / "tasks.jsonl"),
+                attempts=read_jsonl(bdir / "attempts.jsonl"),
+                raw_records=read_jsonl(bdir / "records.jsonl"),
+                clean_rows=read_jsonl(bdir / "clean.jsonl"),
+            )
+            write_json(bdir / "anomalies.json", anomalies)
+
+        sig = str(anomalies.get("anomaly_signature") or "")
+        repair_log = self._load_repair_log(source_id)
+
+        if session_id:
+            sid = session_id
+        else:
+            sess = self.service.initiate_manual_revision(
+                source_id=source_id,
+                batch_id=batch_id,
+                issue=issue,
+                initiated_by=initiated_by,
+            )
+            sid = sess["session_id"]
+
+        t_repair = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="repair",
+            purpose=f"离线执行批次 {batch_id} 的 A/B/C/D 四分类归因与受控修复（≤{max_rounds} 轮，严禁造假或自动上线）",
+            authorized_inputs=[str(bdir), str(pkg_dir), str(self._repair_log_path(source_id))],
+        )
+        out_dir = Path(t_repair["out_dir"])
+        _, repair_prompt = self.wb.get_ticket_prompt("repair", t_repair["ticket_id"])
+
+        # 1. Signature deduplication: skip already-accepted/transient noise fingerprints
+        prior = next(
+            (
+                r
+                for r in reversed(repair_log.get("reviews") or [])
+                if r.get("anomaly_signature") == sig
+                and r.get("disposition") in ("accepted_source_limit", "transient_noise")
+            ),
+            None,
+        )
+        if prior:
+            report = {
+                "source_id": source_id,
+                "batch_id": batch_id,
+                "anomaly_signature": sig,
+                "category": prior.get("category", "D"),
+                "disposition": "skipped",
+                "summary": f"异常指纹 {sig} 已于 {prior.get('reviewed_at')} 处置为 {prior.get('disposition')}，跳过重复修复。",
+                "changed_files": [],
+                "before_metrics": {"exit_code": quality.get("exit_code")},
+                "after_metrics": {"exit_code": quality.get("exit_code")},
+                "candidate_package_dir": None,
+                "suggested_next_step": "保持当前处置，仅在异常指纹变化时重新排查。",
+            }
+            write_json(out_dir / "repair_report.json", report)
+            self.wb.record_decision(
+                sid,
+                role="repair",
+                ticket_id=t_repair["ticket_id"],
+                decision=f"跳过重复异常指纹 {sig}（disposition=skipped）。",
+                basis=report["summary"],
+                artifact_refs=[str(out_dir / "repair_report.json")],
+            )
+            self.wb.close_session(sid, status="completed", summary=report)
+            return {"session_id": sid, "report": report}
+
+        # 2. Optional multi-step ReAct Tool-Calling path when LLM is enabled (or llm_fn injected)
+        repair_llm_cfg = None
+        if llm_fn is not None:
+            can_tool_loop = True
+        elif use_llm:
+            try:
+                repair_llm_cfg = get_resolved_role_config(self.service.llm_config_path, "repair")
+                can_tool_loop = True
+            except ValueError:
+                can_tool_loop = False
+        else:
+            can_tool_loop = False
+
+        if can_tool_loop:
+            loop_res = run_agent_tool_loop(
+                project_root=self.root,
+                session_dir=self.wb._sdir(sid),
+                role="repair",
+                ticket=t_repair,
+                prompt_text=repair_prompt,
+                user_task_message=(
+                    f"请离线诊断源 `{source_id}` 批次 `{batch_id}`（退出码 {quality.get('exit_code')}，签名 {sig}）。\n"
+                    f"批次目录：`{bdir}`\n基准流程包：`{pkg_dir}`\n输出报告路径：`{out_dir / 'repair_report.json'}`\n"
+                    f"最多允许 {max_rounds} 轮离线 replay 改-验；A 类修复后仅输出候选包路径，绝不激活。"
+                ),
+                llm_cfg=repair_llm_cfg,
+                llm_fn=llm_fn,
+                max_steps=int((repair_llm_cfg or {}).get("max_steps", 12)),
+            )
+            fin = loop_res["finish"]
+            rep_file = out_dir / "repair_report.json"
+            report = read_json(rep_file) if rep_file.exists() else {
+                "source_id": source_id,
+                "batch_id": batch_id,
+                "anomaly_signature": sig,
+                "category": fin.get("category") or "B",
+                "disposition": fin.get("disposition") or "escalated",
+                "summary": fin.get("basis") or fin.get("decision") or "",
+                "changed_files": [],
+                "before_metrics": {"exit_code": quality.get("exit_code")},
+                "after_metrics": None,
+                "candidate_package_dir": loop_res.get("candidate_package_dir"),
+                "suggested_next_step": fin.get("next_action") or "",
+            }
+            report.setdefault("reviewed_at", utc_now_iso())
+            report.setdefault("anomaly_signature", sig)
+            log_path = self._append_repair_log(source_id, report)
+            self.wb.record_decision(
+                sid,
+                role="repair",
+                ticket_id=t_repair["ticket_id"],
+                decision=str(fin.get("decision") or "质检修复已完成。"),
+                basis=str(fin.get("basis") or report.get("summary") or ""),
+                artifact_refs=[str(rep_file), str(log_path)],
+            )
+            self.wb.close_session(
+                sid,
+                status="completed" if fin.get("status") == "ok" else "blocked",
+                summary=report,
+            )
+            return {"session_id": sid, "report": report, "tool_loop": loop_res}
+
+        # 3. Deterministic A/B/C/D Triage & <=2-round Offline Replay Repair Engine
+        exit_code = int(quality.get("exit_code", 0))
+        failed_tasks = quality.get("failed_tasks") or []
+        source_missing = quality.get("source_missing") or []
+        clean_missing = quality.get("clean_missing") or []
+        field_anomalies = anomalies.get("field_anomalies") or []
+        before_metrics = {
+            "exit_code": exit_code,
+            "unique_records": quality.get("unique_records"),
+            "source_missing": source_missing,
+            "clean_missing": clean_missing,
+            "failed_tasks": failed_tasks,
+            "gap": quality.get("gap"),
+        }
+
+        if exit_code == 0:
+            report = {
+                "reviewed_at": utc_now_iso(),
+                "source_id": source_id,
+                "batch_id": batch_id,
+                "anomaly_signature": sig,
+                "category": "D",
+                "disposition": "transient_noise",
+                "summary": "批次退出码为 0，无阻断异常，无需修改代码。",
+                "changed_files": [],
+                "before_metrics": before_metrics,
+                "after_metrics": before_metrics,
+                "candidate_package_dir": None,
+                "suggested_next_step": "保持当前已放行版本。",
+            }
+        elif exit_code == 3 or failed_tasks or (quality.get("gap") or 0) > 0:
+            # Category B: Collection / pagination / coverage gap -> escalate to probe/build
+            report = {
+                "reviewed_at": utc_now_iso(),
+                "source_id": source_id,
+                "batch_id": batch_id,
+                "anomaly_signature": sig,
+                "category": "B",
+                "disposition": "escalated",
+                "summary": f"检测到采集/分页/覆盖缺口（exit_code={exit_code}, failed_tasks={failed_tasks}, gap={quality.get('gap')}），需回流探测或采集开发。",
+                "changed_files": [],
+                "before_metrics": before_metrics,
+                "after_metrics": None,
+                "evidence": {
+                    "execution_error": quality.get("execution_error"),
+                    "failed_task_samples": anomalies.get("failed_task_samples", []),
+                    "reasons": quality.get("reasons", []),
+                },
+                "candidate_package_dir": None,
+                "suggested_next_step": "回流 probe 或 build 核查失败任务、分页终点与源站结构变化。",
+            }
+        else:
+            # Check if raw payloads contain non-empty semantic candidate keys for any anomalous field -> Category A
+            mapping_cfg = read_json(pkg_dir / "rules" / "mapping.json")
+            candidate_patches: dict[str, dict[str, Any]] = {}
+            for fa in field_anomalies:
+                fname = str(fa.get("field") or "")
+                cur_rule = dict((mapping_cfg.get("fields") or {}).get(fname) or {})
+                src_kind = str(cur_rule.get("source") or "detail")
+                for sample in fa.get("anomalous_samples") or []:
+                    old_path = str((sample.get("anomaly_detail") or {}).get("configured_path") or cur_rule.get("path") or "")
+                    payload = sample.get("raw_detail_payload") if src_kind == "detail" else sample.get("raw_list_payload")
+                    if not payload:
+                        payload = sample.get("raw_detail_payload") or sample.get("raw_list_payload")
+                    cand_key = self._find_semantic_raw_candidate(payload, fname, old_path)
+                    if cand_key:
+                        candidate_patches[fname] = {**cur_rule, "path": cand_key}
+                        break
+
+            if candidate_patches or clean_missing:
+                fixed = False
+                cand_pkg_dir: Path | None = None
+                after_metrics: dict[str, Any] | None = None
+                changed_files: list[str] = []
+                rounds_tried = 0
+                if candidate_patches:
+                    site_cfg = read_json(pkg_dir / "config" / "site.json")
+                    dispatch_cfg = read_json(pkg_dir / "config" / "dispatch.json")
+                    keywords_cfg = read_json(pkg_dir / "rules" / "keywords.json")
+                    manifest = read_json(pkg_dir / "manifest.json")
+                    exp_path = (pkg_dir / target["sample_ref"]) if target.get("sample_ref") and (pkg_dir / target["sample_ref"]).exists() else None
+                    fix_dir = (pkg_dir / "fixtures") if (pkg_dir / "fixtures").exists() else None
+
+                    while rounds_tried < max_rounds and not fixed:
+                        rounds_tried += 1
+                        new_mapping = {
+                            "rule_version": f"{mapping_cfg.get('rule_version', 'map')}_repair_r{rounds_tried}",
+                            "fields": {**(mapping_cfg.get("fields") or {}), **candidate_patches},
+                        }
+                        try_pkg = out_dir / f"candidate_repair_r{rounds_tried}"
+                        if try_pkg.exists():
+                            shutil.rmtree(try_pkg)
+                        build_package(
+                            try_pkg,
+                            target=target,
+                            site_cfg=site_cfg,
+                            dispatch_cfg=dispatch_cfg,
+                            mapping_cfg=new_mapping,
+                            keywords_cfg=keywords_cfg,
+                            flow_version=f"{active_ver}_repair_r{rounds_tried}",
+                            template_versions=manifest.get("template_versions"),
+                            required_capabilities=manifest.get("required_capabilities"),
+                            fixtures_dir=fix_dir,
+                            expected_jsonl_path=exp_path,
+                        )
+                        with tempfile.TemporaryDirectory(prefix="repair_replay_") as tmp:
+                            rep = replay(try_pkg, bdir, Path(tmp))
+                            q_after = read_json(Path(rep["batch_dir"]) / "quality.json")
+                        after_metrics = {
+                            "exit_code": q_after["exit_code"],
+                            "unique_records": q_after["unique_records"],
+                            "source_missing": q_after["source_missing"],
+                            "clean_missing": q_after["clean_missing"],
+                            "site_requests": rep["site_requests"],
+                            "model_calls": rep["model_calls"],
+                        }
+                        if q_after["exit_code"] == 0 and (q_after.get("expected_check") or {}).get("passed", True):
+                            fixed = True
+                            cand_pkg_dir = try_pkg
+                            changed_files = [str(try_pkg / "rules" / "mapping.json")]
+                        else:
+                            # Rollback unimproved/regressed candidate directory immediately
+                            shutil.rmtree(try_pkg, ignore_errors=True)
+                            break
+
+                report = {
+                    "reviewed_at": utc_now_iso(),
+                    "source_id": source_id,
+                    "batch_id": batch_id,
+                    "anomaly_signature": sig,
+                    "category": "A",
+                    "disposition": "fixed" if fixed else "escalated",
+                    "rounds_tried": rounds_tried,
+                    "mapping_patch": candidate_patches,
+                    "summary": (
+                        f"A 类清洗映射缺陷已通过离线重放修复（尝试 {rounds_tried} 轮，0 网络请求，候选包未自动激活）。"
+                        if fixed
+                        else f"识别为 A 类清洗缺陷（clean_missing={clean_missing}），但自动重放未能恢复（已回滚临时改动），升级人工处理。"
+                    ),
+                    "changed_files": changed_files,
+                    "before_metrics": before_metrics,
+                    "after_metrics": after_metrics,
+                    "candidate_package_dir": str(cand_pkg_dir) if cand_pkg_dir else None,
+                    "suggested_next_step": "对候选修订包执行双端零 LLM 复验后由人工决定是否启用。" if fixed else "人工检查 mapping.json 与原始载荷结构。",
+                }
+            elif source_missing:
+                # Category C: Source genuinely empty -> NEVER fabricate values; propose max_missing threshold
+                suggested_thresholds: dict[str, float] = {}
+                for fa in field_anomalies:
+                    fname = str(fa.get("field") or "")
+                    rate = (fa.get("stats") or {}).get("missing_rate")
+                    if rate is not None:
+                        suggested_thresholds[fname] = round(min(1.0, float(rate) + 0.02), 4)
+                report = {
+                    "reviewed_at": utc_now_iso(),
+                    "source_id": source_id,
+                    "batch_id": batch_id,
+                    "anomaly_signature": sig,
+                    "category": "C",
+                    "disposition": "escalated",
+                    "summary": f"多条原始载荷证实源站字段为空（source_missing={source_missing}），严禁清洗补造原值；已生成阈值调整建议待人工确认。",
+                    "changed_files": [],
+                    "before_metrics": before_metrics,
+                    "after_metrics": None,
+                    "suggested_max_missing": suggested_thresholds,
+                    "candidate_package_dir": None,
+                    "suggested_next_step": "由人工确认是否接受源站空值或调整对应字段 max_missing 阈值。",
+                }
+            else:
+                report = {
+                    "reviewed_at": utc_now_iso(),
+                    "source_id": source_id,
+                    "batch_id": batch_id,
+                    "anomaly_signature": sig,
+                    "category": "B",
+                    "disposition": "escalated",
+                    "summary": f"未归入 A/C 类且批次阻断（reasons={quality.get('reasons')}），建议进一步核查原始证据。",
+                    "changed_files": [],
+                    "before_metrics": before_metrics,
+                    "after_metrics": None,
+                    "candidate_package_dir": None,
+                    "suggested_next_step": "交主控回流探测或人工排查。",
+                }
+
+        write_json(out_dir / "repair_report.json", report)
+        log_path = self._append_repair_log(source_id, report)
+
+        rep_dec = f"归因={report['category']} 类，处置={report['disposition']}。"
+        self.wb.record_decision(
+            sid,
+            role="repair",
+            ticket_id=t_repair["ticket_id"],
+            decision=rep_dec,
+            basis=report["summary"],
+            artifact_refs=[str(out_dir / "repair_report.json"), str(log_path)],
+        )
+        if report["disposition"] == "fixed" and report.get("candidate_package_dir"):
+            cand_id = f"cand_{sid}_{t_repair['ticket_id'][-6:]}"
+            report["approval_required"] = True
+            report["candidate_id"] = cand_id
+            next_ver = self._next_flow_version(source_id)
+            self.wb.record_session_event(
+                sid,
+                "approval_candidate",
+                {
+                    "candidate_id": cand_id,
+                    "ticket_id": t_repair["ticket_id"],
+                    "kind": "repair",
+                    "source_id": source_id,
+                    "batch_id": batch_id,
+                    "next_version": next_ver,
+                    "candidate_package_dir": report["candidate_package_dir"],
+                    "mapping_patch": report.get("mapping_patch") or {},
+                    "before_metrics": report.get("before_metrics") or {},
+                    "after_metrics": report.get("after_metrics") or {},
+                    "summary": report["summary"],
+                },
+            )
+            self.wb.record_decision(
+                sid,
+                role="controller",
+                decision="已保留候选修订包，未自动激活线上版本；等待人工点击双端复验与发布审批。",
+                basis=report["suggested_next_step"],
+                artifact_refs=[str(out_dir / "repair_report.json")],
+            )
+            self.wb.update_session_status(
+                sid,
+                status="awaiting_approval",
+                active_role="",
+                progress_message=f"A 类修复候选包已就绪（目标版本 {next_ver}），等待人工审批上线",
+            )
+            return {"session_id": sid, "status": "awaiting_approval", "report": report}
+
+        if report["category"] == "B" and report["disposition"] == "escalated":
+            next_ver = self._next_flow_version(source_id)
+            self.wb.record_session_event(
+                sid,
+                "reprobe_suggestion",
+                {
+                    "source_id": source_id,
+                    "url": src.get("url") or target.get("url") or "",
+                    "batch_id": batch_id,
+                    "next_version": next_ver,
+                    "reason": report["summary"],
+                },
+            )
+
+        ctrl_dec = f"已记录 {report['category']} 类处置结论（{report['disposition']}），维持线上旧版本不变。"
+        self.wb.record_decision(
+            sid,
+            role="controller",
+            decision=ctrl_dec,
+            basis=report["suggested_next_step"],
+            artifact_refs=[str(out_dir / "repair_report.json")],
+        )
+        self.wb.close_session(
+            sid,
+            status="completed" if report["disposition"] in ("fixed", "skipped", "transient_noise", "accepted_source_limit") else "blocked",
+            summary=report,
+        )
+        return {"session_id": sid, "report": report}
+
+    # ---------------- Template Curation & Regression Gate (Optional `template_curator` Role) ----------------
+    def run_template_curation(
+        self,
+        *,
+        target_role: str,
+        kind: str,
+        name: str,
+        version: str,
+        candidate_dir: str | Path,
+        depends_on: list[str] | None = None,
+        use_llm: bool = False,
+        llm_fn: Any | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch template_curator to test, regress, and admit a reusable template as an immutable new version."""
+        cand = Path(candidate_dir).resolve()
+        if session_id:
+            sid = session_id
+        else:
+            sess = self.wb.create_session(
+                title=f"模板沉淀 · {target_role}/{kind}/{name}/{version}",
+                target={"source_id": f"template_{name}", "domain": "platform", "target_version": 1},
+                kind="curate",
+            )
+            sid = sess["session_id"]
+
+        t_cur = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="template_curator",
+            purpose=f"验证并将候选模板沉淀为 {target_role}/{kind}/{name}/{version}（必须通过单测与旧版回归）",
+            authorized_inputs=[str(cand)],
+        )
+        out_dir = Path(t_cur["out_dir"])
+        _, cur_prompt = self.wb.get_ticket_prompt("template_curator", t_cur["ticket_id"])
+
+        cur_llm_cfg = None
+        if llm_fn is not None:
+            can_tool_loop = True
+        elif use_llm:
+            try:
+                cur_llm_cfg = get_resolved_role_config(self.service.llm_config_path, "template_curator")
+                can_tool_loop = True
+            except ValueError:
+                can_tool_loop = False
+        else:
+            can_tool_loop = False
+
+        if can_tool_loop:
+            loop_res = run_agent_tool_loop(
+                project_root=self.root,
+                session_dir=self.wb._sdir(sid),
+                role="template_curator",
+                ticket=t_cur,
+                prompt_text=cur_prompt,
+                user_task_message=(
+                    f"请校验并沉淀模板 `{target_role}/{kind}/{name}/{version}`，候选目录：`{cand}`，"
+                    f"依赖：{json.dumps(depends_on or [], ensure_ascii=False)}。"
+                    f"完成后将报告写入 `{out_dir / 'curation_report.json'}` 并调用 `finish_task`。"
+                ),
+                llm_cfg=cur_llm_cfg,
+                llm_fn=llm_fn,
+                max_steps=int((cur_llm_cfg or {}).get("max_steps", 10)),
+            )
+            rep_file = out_dir / "curation_report.json"
+            report = read_json(rep_file) if rep_file.exists() else {"admitted": False, "finish": loop_res["finish"]}
+            self.wb.record_decision(
+                sid,
+                role="template_curator",
+                ticket_id=t_cur["ticket_id"],
+                decision=str(loop_res["finish"].get("decision") or ""),
+                basis=str(loop_res["finish"].get("basis") or ""),
+                artifact_refs=[str(rep_file)],
+            )
+            self.wb.close_session(sid, status="completed" if report.get("admitted") else "blocked", summary=report)
+            return {"session_id": sid, "report": report, "tool_loop": loop_res}
+
+        lib = TemplateLibrary(self.root)
+        res = lib.admit_template(
+            target_role,
+            kind=kind,
+            name=name,
+            version=version,
+            candidate_dir=cand,
+            depends_on=depends_on,
+        )
+        report = {
+            "target_role": target_role,
+            "kind": kind,
+            "name": name,
+            "version": version,
+            **res,
+        }
+        write_json(out_dir / "curation_report.json", report)
+        dec = (
+            f"模板 {res.get('template_ref')} 通过全部测试与回归，已入库。"
+            if res.get("admitted")
+            else f"模板 {target_role}/{kind}/{name}/{version} 未通过门禁，已阻断入库。"
+        )
+        bas = str(res.get("reason") or "own_test 与 regression 全部通过。")
+        self.wb.record_decision(
+            sid,
+            role="template_curator",
+            ticket_id=t_cur["ticket_id"],
+            decision=dec,
+            basis=bas,
+            artifact_refs=[str(out_dir / "curation_report.json")],
+        )
+        self.wb.close_session(sid, status="completed" if res.get("admitted") else "blocked", summary=report)
+        return {"session_id": sid, "report": report}
+
+    # ---------------- Version Helper, Overlap Check, Approval Loop, Field Update & Session Curation ----------------
+    def _next_flow_version(self, source_id: str) -> str:
+        st = self.service.store.read()
+        src = (st.get("sources") or {}).get(source_id) or {}
+        versions = list((src.get("versions") or {}).keys())
+        max_n = 0
+        for v in versions:
+            m = re.match(r"^v(\d+)$", str(v).strip())
+            if m:
+                max_n = max(max_n, int(m.group(1)))
+        return f"v{max_n + 1}" if max_n > 0 else "v2"
+
+    def _detect_channel_tag(self, text: str) -> str | None:
+        t = (text or "").lower()
+        if any(k in t for k in ("campus", "freshgrad", "xiaozhao", "校招", "校园", "应届")):
+            return "campus"
+        if any(k in t for k in ("intern", "shixi", "实习")):
+            return "intern"
+        if any(k in t for k in ("social", "experienced", "shezhao", "社招", "社会")):
+            return "social"
+        return None
+
+    def _check_cross_source_overlap(
+        self,
+        *,
+        source_id: str,
+        domain: str,
+        entry_url: str,
+        verify_report: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Detect ID overlap across peer sources in the same domain/host (prevents mindray_campus == mindray_social)."""
+        out: dict[str, Any] = {
+            "checked": False,
+            "blocked": False,
+            "warnings": [],
+            "semantic_sample_count": 0,
+            "title_non_empty": 0,
+        }
+        batch_dir_raw = verify_report.get("batch_dir") or ((verify_report.get("entries") or {}).get("platform") or {}).get("batch_dir")
+        if not batch_dir_raw:
+            return out
+        clean_path = Path(str(batch_dir_raw)) / "clean.jsonl"
+        if not clean_path.exists():
+            return out
+        cand_rows = read_jsonl(clean_path)
+        if not cand_rows:
+            return out
+        out["checked"] = True
+        sample_rows = cand_rows[:5]
+        out["semantic_sample_count"] = len(sample_rows)
+        out["title_non_empty"] = sum(1 for r in sample_rows if str(r.get("title") or r.get("name") or "").strip())
+
+        def _row_id(r: dict[str, Any]) -> str:
+            return str(r.get("job_id") or r.get("news_id") or r.get("record_id") or r.get("id") or "").strip()
+
+        cand_ids = {_row_id(r) for r in cand_rows if _row_id(r)}
+        if len(cand_ids) < 5:
+            return out
+
+        cand_host = (urlparse(entry_url).hostname or "").lower()
+        cand_ch = self._detect_channel_tag(f"{source_id} {entry_url}")
+        st = self.service.store.read()
+        sources = st.get("sources") or {}
+        batches = st.get("batches") or {}
+
+        for peer_id, peer in sources.items():
+            if peer_id == source_id:
+                continue
+            if peer.get("domain") != domain:
+                continue
+            peer_url = str(peer.get("url") or "")
+            peer_host = (urlparse(peer_url).hostname or "").lower()
+            if cand_host and peer_host and cand_host != peer_host:
+                continue
+            peer_batches = [
+                b for b in batches.values() if b.get("source_id") == peer_id and b.get("exit_code") == 0
+            ]
+            if not peer_batches:
+                continue
+            peer_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
+            p_clean = Path(str(peer_batches[0].get("batch_dir") or "")) / "clean.jsonl"
+            if not p_clean.exists():
+                continue
+            peer_ids = {_row_id(r) for r in read_jsonl(p_clean) if _row_id(r)}
+            if not peer_ids:
+                continue
+            shared = len(cand_ids & peer_ids)
+            ratio = shared / float(len(cand_ids))
+            if ratio >= 0.80:
+                peer_ch = self._detect_channel_tag(f"{peer_id} {peer_url}")
+                cross_channel = bool(cand_ch and peer_ch and cand_ch != peer_ch)
+                is_blocking = cross_channel and ratio >= 0.90 and len(cand_ids) >= 10
+                out["warnings"].append(
+                    {
+                        "source_id": source_id,
+                        "peer_source_id": peer_id,
+                        "candidate_count": len(cand_ids),
+                        "peer_count": len(peer_ids),
+                        "shared_count": shared,
+                        "overlap_ratio": round(ratio, 4),
+                        "candidate_channel": cand_ch,
+                        "peer_channel": peer_ch,
+                        "cross_channel": cross_channel,
+                        "blocked": is_blocking,
+                        "message": (
+                            f"与同域源 {peer_id}（{peer_ch or '未知'}）ID 重合率达 {round(ratio * 100, 1)}%（{shared}/{len(cand_ids)}），"
+                            + ("属于不同招聘频道，疑似未区分过滤条件，已阻断自动上线。" if is_blocking else "建议人工核实频道过滤条件。")
+                        ),
+                    }
+                )
+                if is_blocking:
+                    out["blocked"] = True
+        return out
+
+    def approve_candidate_package(
+        self,
+        session_id: str,
+        *,
+        action: str = "verify_and_activate",
+        base_url_override: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Execute human-approved dual-entry verification and optional activation of a candidate package."""
+        detail = self.wb.get_session_detail(session_id)
+        pending = detail.get("pending_approval")
+        if not pending:
+            raise ValueError("当前会话没有待审批的候选流程包。")
+        cand_id = str(pending.get("candidate_id") or "")
+        source_id = str(pending.get("source_id") or "")
+        cand_dir = Path(str(pending.get("candidate_package_dir") or ""))
+        next_ver = str(pending.get("next_version") or self._next_flow_version(source_id))
+
+        if action == "reject":
+            res_payload = {
+                "candidate_id": cand_id,
+                "action": "reject",
+                "status": "rejected",
+                "note": note or "人工放弃该候选修订包",
+            }
+            self.wb.record_session_event(session_id, "approval_result", res_payload)
+            self.wb.record_decision(
+                session_id,
+                role="controller",
+                decision="人工已放弃候选修订包，保持线上活跃版本不变。",
+                basis=res_payload["note"],
+            )
+            self.wb.close_session(session_id, status="completed", summary=res_payload)
+            return {"session_id": session_id, "status": "rejected", "result": res_payload}
+
+        if not cand_dir.exists():
+            raise FileNotFoundError(f"候选流程包目录不存在：{cand_dir}")
+
+        # Rebuild cleanly into a versioned release dir so manifest.flow_version matches next_ver
+        target = read_json(cand_dir / "target.json")
+        site_cfg = read_json(cand_dir / "config" / "site.json")
+        dispatch_cfg = read_json(cand_dir / "config" / "dispatch.json")
+        mapping_cfg = read_json(cand_dir / "rules" / "mapping.json")
+        keywords_cfg = read_json(cand_dir / "rules" / "keywords.json")
+        manifest = read_json(cand_dir / "manifest.json")
+        exp_path = (cand_dir / target["sample_ref"]) if target.get("sample_ref") and (cand_dir / target["sample_ref"]).exists() else None
+        fix_dir = (cand_dir / "fixtures") if (cand_dir / "fixtures").exists() else None
+
+        rel_pkg_dir = self.service.data_dir / "candidates" / f"{source_id}_{next_ver}_{session_id}"
+        if rel_pkg_dir.exists():
+            shutil.rmtree(rel_pkg_dir)
+        build_package(
+            rel_pkg_dir,
+            target=target,
+            site_cfg=site_cfg,
+            dispatch_cfg=dispatch_cfg,
+            mapping_cfg=mapping_cfg,
+            keywords_cfg=keywords_cfg,
+            flow_version=next_ver,
+            template_versions=manifest.get("template_versions"),
+            required_capabilities=manifest.get("required_capabilities"),
+            fixtures_dir=fix_dir,
+            expected_jsonl_path=exp_path,
+        )
+
+        self.wb.update_session_status(
+            session_id,
+            status="running",
+            active_role="execute",
+            progress_message=f"正在对候选版本 {source_id} {next_ver} 执行双端（平台 + CLI）零 LLM 复验...",
+        )
+        t_exec = self.wb.dispatch_ticket(
+            session_id,
+            actor_role="controller",
+            target_role="execute",
+            purpose=f"审批阶段双端复验候选包 {source_id} {next_ver}",
+            authorized_inputs=[str(rel_pkg_dir / "manifest.json")],
+        )
+        verify_cfg: dict[str, Any] = {
+            "capabilities": manifest.get("required_capabilities") or ["http"],
+            "details_parallelism": dispatch_cfg.get("details_parallelism", 1),
+            "check_expected": bool(exp_path),
+        }
+        is_mock = bool(base_url_override) and ("example.org" in str(target.get("url") or "").lower() or source_id in ("demo_jobs", "demo_news"))
+        if base_url_override:
+            verify_cfg["base_url_override"] = base_url_override
+            if is_mock:
+                verify_cfg["reset_mock_server"] = True
+
+        verify_report = self.service.dual_entry_verify(
+            rel_pkg_dir,
+            verify_cfg,
+            repeat=2 if is_mock else 1,
+            allow_live_inventory_drift=0.0 if is_mock else 0.02,
+        )
+        self.wb.record_decision(
+            session_id,
+            role="execute",
+            ticket_id=t_exec["ticket_id"],
+            decision="候选修订包已完成双端复验。" if verify_report["passed"] else "候选修订包双端复验未通过。",
+            basis=f"passed={verify_report['passed']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}, model_calls=0。",
+            artifact_refs=[str(rel_pkg_dir / "manifest.json")],
+        )
+
+        t_insp = self.wb.dispatch_ticket(
+            session_id,
+            actor_role="controller",
+            target_role="inspect",
+            purpose=f"核验审批候选包 {source_id} {next_ver} 的双端复验报告",
+            authorized_inputs=[str(rel_pkg_dir / "manifest.json")],
+        )
+        self.wb.record_decision(
+            session_id,
+            role="inspect",
+            ticket_id=t_insp["ticket_id"],
+            decision="双端复验通过，允许发布。" if verify_report["passed"] else "双端复验未通过，阻断发布。",
+            basis=f"consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。",
+        )
+
+        if not verify_report["passed"]:
+            res_payload = {
+                "candidate_id": cand_id,
+                "action": action,
+                "status": "verify_failed",
+                "verify_report": verify_report,
+            }
+            self.wb.record_session_event(session_id, "approval_result", res_payload)
+            self.wb.record_decision(
+                session_id,
+                role="controller",
+                decision="候选修订包双端复验未通过，维持线上旧版本不变。",
+                basis=f"verify_report={verify_report}",
+            )
+            self.wb.close_session(session_id, status="blocked", summary=res_payload)
+            return {"session_id": session_id, "status": "verify_failed", "result": res_payload}
+
+        if action == "dual_verify":
+            res_payload = {
+                "candidate_id": cand_id,
+                "action": "dual_verify",
+                "status": "verified",
+                "candidate_package_dir": str(rel_pkg_dir),
+                "next_version": next_ver,
+                "verify_report": verify_report,
+            }
+            self.wb.record_session_event(session_id, "approval_result", res_payload)
+            self.wb.record_decision(
+                session_id,
+                role="controller",
+                decision=f"已完成 {source_id} {next_ver} 仅双端复验（未切换线上版本）。",
+                basis=f"unique_records={verify_report['unique_records']}, exit_code=0。",
+            )
+            self.wb.close_session(session_id, status="completed", summary=res_payload)
+            return {"session_id": session_id, "status": "verified", "result": res_payload}
+
+        registered = self.service.register_package_version(
+            rel_pkg_dir,
+            activate=True,
+            dual_verify_report=verify_report,
+            note=note or f"Approved from session {session_id}",
+        )
+        res_payload = {
+            "candidate_id": cand_id,
+            "action": "verify_and_activate",
+            "status": "approved",
+            "new_version": next_ver,
+            "registered": registered,
+            "verify_report": verify_report,
+        }
+        self.wb.record_session_event(session_id, "approval_result", res_payload)
+        self.wb.record_decision(
+            session_id,
+            role="controller",
+            decision=f"人工审批通过，已发布并启用 {source_id} {next_ver}。",
+            basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0。",
+            artifact_refs=[str(rel_pkg_dir / "manifest.json")],
+        )
+        self.wb.close_session(session_id, status="completed", summary=res_payload)
+        return {"session_id": session_id, "status": "approved", "new_version": next_ver, "registered": registered, "verify_report": verify_report}
+
+    def _discover_raw_field_match(
+        self,
+        raw_records: list[dict[str, Any]],
+        *,
+        field_name: str,
+        raw_path: str | None = None,
+        request_text: str = "",
+    ) -> dict[str, Any]:
+        """Scan raw list/detail payloads for an existing non-empty key matching the requested field."""
+        alias_map = {
+            "salary": ["salary", "salaryRange", "pay", "compensation", "薪资"],
+            "department": ["department", "dept", "org", "team", "category", "Category", "部门"],
+            "publish_time": ["publish_time", "publishTime", "published_at", "postDate", "createTime", "updateTime", "LastUpdateTime", "发布时间"],
+            "work_type": ["work_type", "workType", "jobType", "recruitType", "type", "类型"],
+            "experience": ["experience", "workExperience", "years", "经验"],
+            "education": ["education", "degree", "学历"],
+            "description": ["description", "jobDescription", "responsibility", "Responsibility", "duty", "职责"],
+        }
+        available_keys: dict[str, set[str]] = {"list": set(), "detail": set()}
+        for r in raw_records:
+            k = str(r.get("kind") or "list")
+            if k in available_keys and isinstance(r.get("payload"), dict):
+                available_keys[k].update(str(pk) for pk in r["payload"].keys())
+
+        candidates: list[str] = []
+        if raw_path:
+            candidates.append(raw_path.strip())
+        if field_name:
+            candidates.append(field_name.strip())
+            candidates.extend(alias_map.get(field_name.strip().lower(), []))
+        req_low = (request_text or "").lower()
+        for canon, aliases in alias_map.items():
+            if canon in req_low or any(a.lower() in req_low for a in aliases):
+                candidates.extend(aliases)
+
+        seen: set[str] = set()
+        ordered_cands = [c for c in candidates if c and not (c in seen or seen.add(c))]
+
+        for cand in ordered_cands:
+            for kind in ("detail", "list"):
+                if cand in available_keys[kind]:
+                    non_empty = 0
+                    total = 0
+                    for r in raw_records:
+                        if str(r.get("kind") or "list") == kind and isinstance(r.get("payload"), dict):
+                            total += 1
+                            v = r["payload"].get(cand)
+                            if v is not None and (not isinstance(v, (str, list, dict)) or len(v) > 0):
+                                non_empty += 1
+                    if non_empty > 0:
+                        return {
+                            "found": True,
+                            "source": kind,
+                            "path": cand,
+                            "non_empty": non_empty,
+                            "total": total,
+                            "available_keys": {k: sorted(v) for k, v in available_keys.items()},
+                        }
+        return {
+            "found": False,
+            "available_keys": {k: sorted(v) for k, v in available_keys.items()},
+        }
+
+    def run_field_update(
+        self,
+        *,
+        source_id: str,
+        field_request: str,
+        field_name: str | None = None,
+        raw_path: str | None = None,
+        session_id: str | None = None,
+        use_llm: bool = False,
+        llm_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Dedicated lightweight offline workflow for adding/modifying a clean field (`task_kind='fields'`)."""
+        st = self.service.store.read()
+        src = (st.get("sources") or {}).get(source_id)
+        if not src:
+            raise KeyError(f"Source not found: {source_id}")
+        active_ver = str(src.get("active_version") or "v1")
+        pkg_dir = Path(src["versions"][active_ver]["package_dir"])
+        target = read_json(pkg_dir / "target.json")
+
+        src_batches = [b for b in (st.get("batches") or {}).values() if b.get("source_id") == source_id]
+        src_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
+        base_batch = next((b for b in src_batches if b.get("exit_code") == 0), None) or (src_batches[0] if src_batches else None)
+
+        if session_id:
+            sid = session_id
+            self.wb.update_session_target(
+                sid,
+                title=f"新增字段 · {source_id}",
+                target={"source_id": source_id, "domain": src.get("domain", ""), "url": src.get("url", "")},
+                kind="fields",
+            )
+        else:
+            sess = self.wb.create_session(
+                title=f"新增字段 · {source_id}",
+                target={"source_id": source_id, "domain": src.get("domain", ""), "url": src.get("url", "")},
+                kind="fields",
+                linked_batch_id=base_batch["run_id"] if base_batch else None,
+                status="running",
+            )
+            sid = sess["session_id"]
+
+        if not base_batch:
+            self.wb.record_decision(
+                sid,
+                role="controller",
+                decision=f"源 {source_id} 尚无可用于离线重放的历史批次，请先运行一次采集。",
+                basis="新增字段依赖原始 records.jsonl 核验字段是否已采集。",
+            )
+            self.wb.close_session(sid, status="blocked", summary={"source_id": source_id, "reason": "no_batch"})
+            return {"session_id": sid, "status": "blocked", "reason": "no_batch"}
+
+        bdir = Path(base_batch["batch_dir"])
+        raw_records = read_jsonl(bdir / "records.jsonl")
+        inferred_name = (field_name or "").strip() or (raw_path or "").strip() or "extra_field"
+        match = self._discover_raw_field_match(
+            raw_records,
+            field_name=inferred_name,
+            raw_path=raw_path,
+            request_text=field_request,
+        )
+
+        t_clean = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="clean",
+            purpose=f"核查原始批次 {base_batch['run_id']} 是否包含目标字段 `{inferred_name}`（需求：{field_request}）",
+            authorized_inputs=[str(bdir), str(pkg_dir)],
+        )
+        out_dir = Path(t_clean["out_dir"])
+
+        if not match["found"]:
+            avail = match["available_keys"]
+            self.wb.record_decision(
+                sid,
+                role="clean",
+                ticket_id=t_clean["ticket_id"],
+                decision=f"原始载荷中未发现字段 `{inferred_name}`，严禁补造原值，建议回流探测补充接口。",
+                basis=f"list 可用键={avail.get('list', [])}；detail 可用键={avail.get('detail', [])}。",
+            )
+            next_ver = self._next_flow_version(source_id)
+            self.wb.record_session_event(
+                sid,
+                "reprobe_suggestion",
+                {
+                    "source_id": source_id,
+                    "url": src.get("url") or target.get("url") or "",
+                    "batch_id": base_batch["run_id"],
+                    "next_version": next_ver,
+                    "reason": f"原始载荷缺少目标字段 `{inferred_name}`，需派发 probe 核查列表/详情接口是否提供。",
+                },
+            )
+            self.wb.record_decision(
+                sid,
+                role="controller",
+                decision=f"新增字段 `{inferred_name}` 暂阻断：原始响应未采集到该字段。",
+                basis="已留存可用键清单并发出增量重探建议。",
+            )
+            self.wb.close_session(sid, status="blocked", summary={"source_id": source_id, "field_name": inferred_name, "available_keys": avail})
+            return {"session_id": sid, "status": "blocked", "field_found": False, "available_keys": avail}
+
+        # Field EXISTS in raw payloads -> build candidate package with updated mapping & replay offline (0 HTTP!)
+        mapping_cfg = read_json(pkg_dir / "rules" / "mapping.json")
+        site_cfg = read_json(pkg_dir / "config" / "site.json")
+        dispatch_cfg = read_json(pkg_dir / "config" / "dispatch.json")
+        keywords_cfg = read_json(pkg_dir / "rules" / "keywords.json")
+        manifest = read_json(pkg_dir / "manifest.json")
+        exp_path = (pkg_dir / target["sample_ref"]) if target.get("sample_ref") and (pkg_dir / target["sample_ref"]).exists() else None
+        fix_dir = (pkg_dir / "fixtures") if (pkg_dir / "fixtures").exists() else None
+
+        next_ver = self._next_flow_version(source_id)
+        patch = {inferred_name: {"source": match["source"], "path": match["path"]}}
+        new_mapping = {
+            "rule_version": f"{mapping_cfg.get('rule_version', 'map')}_field_{inferred_name}",
+            "fields": {**(mapping_cfg.get("fields") or {}), **patch},
+        }
+        write_json(out_dir / "mapping.json", new_mapping)
+
+        cand_pkg = out_dir / f"candidate_fields_{next_ver}"
+        if cand_pkg.exists():
+            shutil.rmtree(cand_pkg)
+        build_package(
+            cand_pkg,
+            target=target,
+            site_cfg=site_cfg,
+            dispatch_cfg=dispatch_cfg,
+            mapping_cfg=new_mapping,
+            keywords_cfg=keywords_cfg,
+            flow_version=next_ver,
+            template_versions=manifest.get("template_versions"),
+            required_capabilities=manifest.get("required_capabilities"),
+            fixtures_dir=fix_dir,
+            expected_jsonl_path=exp_path,
+        )
+        with tempfile.TemporaryDirectory(prefix="fields_replay_") as tmp:
+            rep = replay(cand_pkg, bdir, Path(tmp))
+            q_after = read_json(Path(rep["batch_dir"]) / "quality.json")
+            c_after = read_jsonl(Path(rep["batch_dir"]) / "clean.jsonl")
+        non_empty_after = sum(
+            1 for r in c_after if r.get(inferred_name) is not None and (not isinstance(r.get(inferred_name), (str, list, dict)) or len(r.get(inferred_name)) > 0)
+        )
+        self.wb.record_decision(
+            sid,
+            role="clean",
+            ticket_id=t_clean["ticket_id"],
+            decision=f"已在原始 {match['source']} 载荷命中 `{match['path']}` 并完成离线重放（0 站点请求）。",
+            basis=f"新增映射 {inferred_name} <- {match['source']}.{match['path']}；重放 {len(c_after)} 条，非空 {non_empty_after} 条，exit_code={q_after['exit_code']}。",
+            artifact_refs=[str(out_dir / "mapping.json")],
+        )
+
+        t_insp = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="inspect",
+            purpose=f"核验新增字段 `{inferred_name}` 离线重放结果与非空覆盖率",
+            authorized_inputs=[str(cand_pkg / "manifest.json")],
+        )
+        self.wb.record_decision(
+            sid,
+            role="inspect",
+            ticket_id=t_insp["ticket_id"],
+            decision="离线重放验证通过，候选包等待人工审批发布。" if q_after["exit_code"] == 0 else "离线重放发现异常，建议检查映射规则。",
+            basis=f"new_field={inferred_name}, non_empty={non_empty_after}/{len(c_after)}, exit_code={q_after['exit_code']}, site_requests={rep['site_requests']}。",
+        )
+
+        cand_id = f"cand_{sid}_{t_clean['ticket_id'][-6:]}"
+        self.wb.record_session_event(
+            sid,
+            "approval_candidate",
+            {
+                "candidate_id": cand_id,
+                "ticket_id": t_clean["ticket_id"],
+                "kind": "fields",
+                "source_id": source_id,
+                "batch_id": base_batch["run_id"],
+                "next_version": next_ver,
+                "candidate_package_dir": str(cand_pkg),
+                "mapping_patch": patch,
+                "before_metrics": {"exit_code": base_batch.get("exit_code"), "unique_records": (base_batch.get("quality_summary") or {}).get("unique_records")},
+                "after_metrics": {
+                    "exit_code": q_after["exit_code"],
+                    "unique_records": q_after["unique_records"],
+                    "site_requests": rep["site_requests"],
+                    "new_field": inferred_name,
+                    "new_field_non_empty": non_empty_after,
+                    "new_field_total": len(c_after),
+                },
+                "summary": f"新增字段 `{inferred_name}`（<- {match['source']}.{match['path']}），离线重放非空 {non_empty_after}/{len(c_after)}，0 站点请求。",
+            },
+        )
+        self.wb.record_decision(
+            sid,
+            role="controller",
+            decision=f"候选包 {source_id} {next_ver}（含新增字段 `{inferred_name}`）已就绪，等待人工审批发布。",
+            basis="未自动激活线上版本；点击「双端复验并发布新版本」后正式启用。",
+        )
+        self.wb.update_session_status(
+            sid,
+            status="awaiting_approval",
+            active_role="",
+            progress_message=f"新增字段 `{inferred_name}` 候选包已就绪（{next_ver}），等待人工审批",
+        )
+        return {
+            "session_id": sid,
+            "status": "awaiting_approval",
+            "field_found": True,
+            "field_name": inferred_name,
+            "mapping_patch": patch,
+            "candidate_id": cand_id,
+            "candidate_package_dir": str(cand_pkg),
+            "after_metrics": {"exit_code": q_after["exit_code"], "non_empty": non_empty_after, "total": len(c_after), "site_requests": rep["site_requests"]},
+        }
+
+    def curate_template_from_session(
+        self,
+        session_id: str,
+        *,
+        target_role: str | None = None,
+        kind: str = "composite",
+        name: str | None = None,
+        version: str = "v1",
+        use_llm: bool = False,
+    ) -> dict[str, Any]:
+        """Scaffold a reusable template package from a session's verified plan.json and admit via template_curator."""
+        detail = self.wb.get_session_detail(session_id)
+        sugg = (detail.get("template_curation_suggestions") or [None])[-1] or {}
+        plan_path_raw = sugg.get("plan_path")
+        if not plan_path_raw:
+            for sub in (detail.get("subsessions") or {}).values():
+                for ref in sub.get("artifacts") or []:
+                    if str(ref).endswith("plan.json") and Path(str(ref)).exists():
+                        plan_path_raw = ref
+                        break
+        if not plan_path_raw or not Path(str(plan_path_raw)).exists():
+            raise FileNotFoundError("会话中未找到可供沉淀模板的 plan.json。")
+
+        plan = read_json(Path(str(plan_path_raw)))
+        site_cfg = plan.get("site_config") or {}
+        mapping_hint = plan.get("mapping_hint") or {}
+        eff_role = str(target_role or sugg.get("target_role") or "probe")
+        eff_name = str(name or sugg.get("name") or re.sub(r"[^a-z0-9_]+", "_", str(detail["session"].get("source_id") or "custom_site").lower())).strip("_") or "custom_site"
+        eff_kind = str(kind or sugg.get("kind") or "composite")
+        eff_ver = str(version or sugg.get("version") or "v1")
+
+        with tempfile.TemporaryDirectory(prefix="tpl_scaffold_") as tmp:
+            cand = Path(tmp) / eff_name
+            (cand / "tests").mkdir(parents=True, exist_ok=True)
+            (cand / "README.md").write_text(
+                f"# {eff_name} ({eff_ver})\n\n由协作会话 `{session_id}` 自动沉淀的可复用站点配置模板。\n",
+                encoding="utf-8",
+            )
+            (cand / "main.py").write_text(
+                "SITE_CONFIG_TEMPLATE = "
+                + repr(site_cfg)
+                + "\nMAPPING_HINT_TEMPLATE = "
+                + repr(mapping_hint)
+                + "\n\ndef build_config(overrides=None):\n"
+                "    cfg = dict(SITE_CONFIG_TEMPLATE)\n"
+                "    if overrides:\n"
+                "        cfg.update(overrides)\n"
+                "    return cfg\n",
+                encoding="utf-8",
+            )
+            (cand / "tests" / "test_main.py").write_text(
+                "import unittest\nfrom main import build_config, MAPPING_HINT_TEMPLATE\n"
+                "class TestTemplate(unittest.TestCase):\n"
+                "    def test_build_config(self):\n"
+                "        cfg = build_config()\n"
+                "        self.assertIsInstance(cfg, dict)\n"
+                "        self.assertIsInstance(MAPPING_HINT_TEMPLATE, dict)\n",
+                encoding="utf-8",
+            )
+            return self.run_template_curation(
+                target_role=eff_role,
+                kind=eff_kind,
+                name=eff_name,
+                version=eff_ver,
+                candidate_dir=cand,
+                use_llm=use_llm,
+                session_id=session_id,
+            )
+
+    # ---------------- User-Defined Custom / Personalized Agent Runner ----------------
+    def run_custom_agent(
+        self,
+        *,
+        role_id: str,
+        task_prompt: str,
+        source_id: str | None = None,
+        batch_id: str | None = None,
+        session_id: str | None = None,
+        use_llm: bool = True,
+        llm_fn: Any | None = None,
+        close_session: bool = True,
+    ) -> dict[str, Any]:
+        """Dispatch a user-defined custom agent inside its strict Sandbox & tool_profile.
+
+        Never touches `agent_invocations` (preserves A09).
+        """
+        registry = self.service.custom_agents
+        agent = registry.get_agent(role_id)
+        if not agent:
+            raise FileNotFoundError(f"未找到自定义 Agent：{role_id}")
+        if not agent.get("enabled", True):
+            raise ValueError(f"自定义 Agent '{role_id}' 当前已停用。")
+
+        st = self.service.store.read()
+        src = (st.get("sources") or {}).get(source_id) if source_id else None
+        target_batch = None
+        if batch_id and batch_id in (st.get("batches") or {}):
+            target_batch = st["batches"][batch_id]
+        elif source_id:
+            s_batches = [b for b in (st.get("batches") or {}).values() if b.get("source_id") == source_id]
+            s_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
+            target_batch = next((b for b in s_batches if b.get("exit_code") == 0), None) or (s_batches[0] if s_batches else None)
+
+        auth_inputs: list[str] = []
+        if target_batch and target_batch.get("batch_dir"):
+            auth_inputs.append(str(target_batch["batch_dir"]))
+        if src:
+            aver = str(src.get("active_version") or "v1")
+            pdir = ((src.get("versions") or {}).get(aver) or {}).get("package_dir")
+            if pdir:
+                auth_inputs.append(str(pdir))
+
+        if session_id:
+            sid = session_id
+        else:
+            sess = self.wb.create_session(
+                title=f"{agent['name']}" + (f" · {source_id}" if source_id else ""),
+                target={"source_id": source_id or "", "domain": (src or {}).get("domain", ""), "url": (src or {}).get("url", "")},
+                kind="custom",
+                linked_batch_id=target_batch["run_id"] if target_batch else None,
+                status="running",
+            )
+            sid = sess["session_id"]
+
+        tkt = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role=role_id,
+            purpose=task_prompt.strip() or f"执行自定义 Agent：{agent['name']}",
+            authorized_inputs=auth_inputs,
+        )
+        out_dir = Path(tkt["out_dir"])
+        _, pinned_prompt = self.wb.get_ticket_prompt(role_id, tkt["ticket_id"])
+        exec_mode = str(agent.get("execution_mode") or "llm")
+        tool_profile = str(agent.get("tool_profile") or "readonly_data")
+        inherit_from = str(agent.get("inherit_llm_from") or "controller")
+
+        # Determine whether to run ReAct tool loop (LLM) or local deterministic summary
+        role_llm_cfg = None
+        can_tool_loop = False
+        if llm_fn is not None:
+            can_tool_loop = True
+        elif exec_mode == "llm" and use_llm:
+            try:
+                role_llm_cfg = get_resolved_role_config(
+                    self.service.llm_config_path,
+                    role_id,
+                    fallback_role=inherit_from,
+                )
+                can_tool_loop = True
+            except ValueError:
+                can_tool_loop = False
+
+        if can_tool_loop:
+            self.wb.update_session_status(
+                sid,
+                status="running",
+                active_role=role_id,
+                progress_message=f"正在运行自定义 Agent【{agent['name']}】...",
+            )
+            ctx_lines = [task_prompt.strip()]
+            if source_id:
+                ctx_lines.append(f"关联数据源：`{source_id}`")
+            if target_batch:
+                ctx_lines.append(f"授权批次目录：`{target_batch.get('batch_dir')}`（run_id=`{target_batch.get('run_id')}`，exit_code={target_batch.get('exit_code')}）")
+            ctx_lines.append(f"如有结构化报告，请写入 `{out_dir / 'result.json'}`，完成后调用 `finish_task`。")
+
+            loop_res = run_agent_tool_loop(
+                project_root=self.root,
+                session_dir=self.wb._sdir(sid),
+                role=role_id,
+                ticket=tkt,
+                prompt_text=pinned_prompt,
+                user_task_message="\n".join(ctx_lines),
+                llm_cfg=role_llm_cfg,
+                llm_fn=llm_fn,
+                tool_profile=tool_profile,
+                max_steps=int((role_llm_cfg or {}).get("max_steps", 12)),
+            )
+            fin = loop_res["finish"]
+            res_file = out_dir / "result.json"
+            result_data = read_json(res_file) if res_file.exists() else {"summary": fin.get("decision"), "basis": fin.get("basis")}
+            if not res_file.exists():
+                write_json(res_file, result_data)
+            self.wb.record_decision(
+                sid,
+                role=role_id,
+                ticket_id=tkt["ticket_id"],
+                decision=str(fin.get("decision") or f"{agent['name']} 已完成"),
+                basis=str(fin.get("basis") or ""),
+                artifact_refs=[str(res_file)],
+            )
+            if close_session:
+                self.wb.close_session(
+                    sid,
+                    status="completed" if fin.get("status") == "ok" else "blocked",
+                    summary={"role_id": role_id, "result": result_data},
+                )
+            return {
+                "session_id": sid,
+                "ticket_id": tkt["ticket_id"],
+                "role_id": role_id,
+                "mode": "llm_react",
+                "status": "completed" if fin.get("status") == "ok" else "blocked",
+                "result": result_data,
+                "tool_loop": loop_res,
+            }
+
+        # Deterministic local fallback (zero LLM, zero HTTP)
+        summary_data: dict[str, Any] = {
+            "role_id": role_id,
+            "name": agent["name"],
+            "mode": "local_deterministic",
+            "source_id": source_id,
+            "batch_id": target_batch["run_id"] if target_batch else None,
+            "note": "按本地确定性模式执行（未调用 LLM 或无可用模型渠道）。",
+        }
+        if target_batch and target_batch.get("batch_dir"):
+            bdir = Path(target_batch["batch_dir"])
+            q = read_json(bdir / "quality.json") if (bdir / "quality.json").exists() else {}
+            rows = read_jsonl(bdir / "clean.jsonl") if (bdir / "clean.jsonl").exists() else []
+            field_counts: dict[str, int] = {}
+            for r in rows:
+                for k, v in r.items():
+                    if v is not None and (not isinstance(v, (str, list, dict)) or len(v) > 0):
+                        field_counts[k] = field_counts.get(k, 0) + 1
+            summary_data["quality"] = {
+                "exit_code": q.get("exit_code"),
+                "unique_records": q.get("unique_records"),
+                "source_missing": q.get("source_missing"),
+                "clean_missing": q.get("clean_missing"),
+            }
+            summary_data["record_count"] = len(rows)
+            summary_data["field_non_empty_counts"] = field_counts
+        res_file = out_dir / "result.json"
+        write_json(res_file, summary_data)
+        dec_txt = (
+            f"{agent['name']} 本地巡检完成（批次 {summary_data['batch_id']}，共 {summary_data.get('record_count', 0)} 条）。"
+            if summary_data.get("batch_id")
+            else f"{agent['name']} 已执行并记录任务（未绑定历史批次）。"
+        )
+        bas_txt = f"tool_profile={tool_profile}，field_non_empty_counts={summary_data.get('field_non_empty_counts', {})}"
+        self.wb.record_decision(
+            sid,
+            role=role_id,
+            ticket_id=tkt["ticket_id"],
+            decision=dec_txt,
+            basis=bas_txt,
+            artifact_refs=[str(res_file)],
+        )
+        if close_session:
+            self.wb.close_session(sid, status="completed", summary=summary_data)
+        return {
+            "session_id": sid,
+            "ticket_id": tkt["ticket_id"],
+            "role_id": role_id,
+            "mode": "local_deterministic",
+            "status": "completed",
+            "result": summary_data,
+        }
+
+    # ---------------- Declarative Agent Orchestration Execution Engine ----------------
+    def run_orchestration(
+        self,
+        orch_id: str,
+        *,
+        url: str | None = None,
+        source_id: str | None = None,
+        batch_id: str | None = None,
+        goal_text: str = "",
+        field_name: str | None = None,
+        raw_path: str | None = None,
+        inputs: dict[str, Any] | None = None,
+        use_llm: bool = True,
+        activate: bool = True,
+        session_id: str | None = None,
+        base_url_override: str | None = None,
+        proxy_node_id: str | None = None,
+        llm_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Execute a builtin or user-designed Agent orchestration inside Sandbox boundaries."""
+        orch = self.service.orchestrations.get_orchestration(orch_id)
+        if not orch:
+            raise FileNotFoundError(f"未找到编排：{orch_id}")
+        if not orch.get("enabled", True):
+            raise ValueError(f"编排 '{orch_id}' 当前已停用。")
+
+        tpl_inputs = dict(inputs or {})
+        url = url or (str(tpl_inputs.get("url") or "").strip() or None)
+        source_id = source_id or (str(tpl_inputs.get("source_id") or "").strip() or None)
+        batch_id = batch_id or (str(tpl_inputs.get("batch_id") or "").strip() or None)
+        goal_text = goal_text or str(tpl_inputs.get("goal_text") or tpl_inputs.get("content") or "").strip()
+        field_name = field_name or (str(tpl_inputs.get("field_name") or "").strip() or None)
+        raw_path = raw_path or (str(tpl_inputs.get("raw_path") or "").strip() or None)
+        proxy_node_id = proxy_node_id or (str(tpl_inputs.get("proxy_node_id") or "").strip() or None)
+
+        def _render_tpl(text: str) -> str:
+            if not text or not tpl_inputs:
+                return text
+            def _sub(m: re.Match[str]) -> str:
+                k = m.group(1)
+                if k in tpl_inputs and tpl_inputs[k] not in (None, ""):
+                    return str(tpl_inputs[k])
+                return m.group(0)
+            return re.sub(r"\{([a-z][a-z0-9_]*)\}", _sub, text)
+
+        steps = [s for s in (orch.get("steps") or []) if s.get("enabled", True)]
+        if not steps:
+            raise ValueError(f"编排 '{orch_id}' 没有已启用的环节。")
+
+        base_tpl = str(orch.get("base_template") or "custom")
+        js_enabled = any(s.get("role") == "js_reverse" and s.get("enabled", True) for s in (orch.get("steps") or []))
+
+        # Builtin core pipelines route through their proven specialized runners (+ any appended custom agents)
+        if orch_id in ("orch_intake_full", "orch_probe_only") and url:
+            res = self.run_intake_pipeline(
+                url=url,
+                goal_text=goal_text or f"通过编排 {orch['name']} 执行",
+                base_url_override=base_url_override,
+                use_llm=use_llm,
+                activate=activate,
+                probe_only=(orch_id == "orch_probe_only"),
+                enable_js_reverse=js_enabled,
+                proxy_node_id=proxy_node_id,
+                session_id=session_id,
+                source_id_override=source_id or None,
+            )
+            # Run any custom agent steps appended by user to the builtin override
+            extra_custom = [
+                s for s in steps if self.service.custom_agents.is_custom_role(str(s.get("role") or ""))
+            ]
+            if extra_custom and res.get("status") == "completed" and res.get("session_id"):
+                sid_x = str(res["session_id"])
+                for es in extra_custom:
+                    try:
+                        self.run_custom_agent(
+                            role_id=str(es["role"]),
+                            task_prompt=es.get("purpose") or f"执行附加编排环节：{es.get('label')}",
+                            source_id=(res.get("target") or {}).get("source_id") or source_id,
+                            session_id=sid_x,
+                            use_llm=use_llm,
+                            llm_fn=llm_fn,
+                            close_session=False,
+                        )
+                    except Exception as exc:
+                        self.wb.record_decision(
+                            sid_x,
+                            role="controller",
+                            decision=f"附加编排环节 `{es.get('role')}` 执行异常。",
+                            basis=f"{type(exc).__name__}: {exc}",
+                        )
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_repair_abcd" and source_id:
+            st_snap = self.service.store.read()
+            s_batches = [b for b in (st_snap.get("batches") or {}).values() if b.get("source_id") == source_id]
+            s_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
+            tb = (
+                st_snap.get("batches", {}).get(batch_id)
+                if batch_id
+                else (next((b for b in s_batches if b.get("exit_code") != 0), None) or (s_batches[0] if s_batches else None))
+            )
+            if not tb:
+                raise ValueError(f"数据源 {source_id} 尚无可修复批次。")
+            res = self.run_repair_triage(
+                source_id=source_id,
+                batch_id=tb["run_id"],
+                issue=goal_text or f"通过编排 {orch['name']} 发起修复",
+                session_id=session_id,
+                use_llm=use_llm,
+                llm_fn=llm_fn,
+            )
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_fields_offline" and source_id:
+            res = self.run_field_update(
+                source_id=source_id,
+                field_request=goal_text or f"新增字段 {field_name or ''}",
+                field_name=field_name,
+                raw_path=raw_path,
+                session_id=session_id,
+                use_llm=use_llm,
+                llm_fn=llm_fn,
+            )
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_pagination_decide" and source_id:
+            res = self.run_pagination_decide(source_id=source_id, session_id=session_id)
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_custom_agent":
+            rid = str(tpl_inputs.get("role_id") or "").strip()
+            if not rid:
+                raise ValueError("个性化 Agent 编排需要选择 role_id。")
+            res = self.run_custom_agent(
+                role_id=rid,
+                task_prompt=goal_text or f"执行自定义 Agent：{rid}",
+                source_id=source_id,
+                batch_id=batch_id,
+                session_id=session_id,
+                use_llm=use_llm,
+                llm_fn=llm_fn,
+            )
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        if orch_id == "orch_template_curate":
+            src_sid = str(tpl_inputs.get("source_session_id") or "").strip()
+            if not src_sid:
+                raise ValueError("模板沉淀编排需要选择来源协作会话（source_session_id）。")
+            res = self.curate_template_from_session(
+                src_sid,
+                name=str(tpl_inputs.get("name") or "").strip() or None,
+                version=str(tpl_inputs.get("version") or "v1").strip() or "v1",
+                use_llm=use_llm,
+            )
+            return {**res, "orch_id": orch_id, "orch_name": orch["name"]}
+
+        # Generic user-designed orchestration engine
+        st = self.service.store.read()
+        src = (st.get("sources") or {}).get(source_id) if source_id else None
+        target_batch = None
+        if batch_id and batch_id in (st.get("batches") or {}):
+            target_batch = st["batches"][batch_id]
+        elif source_id:
+            s_batches = [b for b in (st.get("batches") or {}).values() if b.get("source_id") == source_id]
+            s_batches.sort(key=lambda b: b.get("started_at", ""), reverse=True)
+            target_batch = next((b for b in s_batches if b.get("exit_code") == 0), None) or (s_batches[0] if s_batches else None)
+
+        if session_id:
+            sid = session_id
+            self.wb.update_session_target(
+                sid,
+                title=f"编排 · {orch['name']}" + (f" · {source_id}" if source_id else ""),
+                target={"source_id": source_id or "", "domain": (src or {}).get("domain", ""), "url": url or (src or {}).get("url", "")},
+                kind="orchestration",
+            )
+        else:
+            sess = self.wb.create_session(
+                title=f"编排 · {orch['name']}" + (f" · {source_id}" if source_id else ""),
+                target={"source_id": source_id or "", "domain": (src or {}).get("domain", ""), "url": url or (src or {}).get("url", "")},
+                kind="orchestration",
+                linked_batch_id=target_batch["run_id"] if target_batch else None,
+                status="running",
+            )
+            sid = sess["session_id"]
+
+        self.wb.record_session_event(
+            sid,
+            "orchestration_run",
+            {"orch_id": orch_id, "name": orch["name"], "base_template": base_tpl, "step_count": len(steps)},
+        )
+
+        prev_ok = True
+        step_results: list[dict[str, Any]] = []
+        paused_for_approval = False
+        final_status = "completed"
+
+        for stp in steps:
+            role = str(stp.get("role") or "")
+            label = str(stp.get("label") or role)
+            purpose = _render_tpl(str(stp.get("purpose") or f"执行编排环节：{label}"))
+            cond = str(stp.get("condition") or "always")
+            on_fail = str(stp.get("on_failure") or "block")
+
+            if cond == "on_prev_ok" and not prev_ok:
+                step_results.append({"step_id": stp["step_id"], "role": role, "status": "skipped", "reason": "上一步未通过"})
+                continue
+            if cond == "on_prev_blocked" and prev_ok:
+                step_results.append({"step_id": stp["step_id"], "role": role, "status": "skipped", "reason": "上一步已通过"})
+                continue
+
+            self.wb.update_session_status(sid, status="running", active_role=role if role != "approval_gate" else "controller", progress_message=f"正在执行编排环节：{label}")
+
+            if role == "approval_gate":
+                self.wb.record_decision(
+                    sid,
+                    role="controller",
+                    decision=f"到达人工审批门禁「{label}」，已暂停等待确认。",
+                    basis=purpose,
+                )
+                step_results.append({"step_id": stp["step_id"], "role": role, "status": "awaiting_approval"})
+                paused_for_approval = True
+                final_status = "awaiting_approval"
+                break
+
+            step_ok = True
+            detail_msg = ""
+            try:
+                if role == "schedule":
+                    if not source_id:
+                        raise ValueError("schedule 环节需要指定 source_id。")
+                    pd = self.service.preview_pagination_decision(source_id)["preview"]
+                    t_s = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="schedule", purpose=purpose)
+                    out_f = Path(t_s["out_dir"]) / "pagination_decision.json"
+                    write_json(out_f, pd)
+                    self.wb.record_decision(sid, role="schedule", ticket_id=t_s["ticket_id"], decision=pd.get("summary") or "分页决策完成", basis=f"source_id={source_id}", artifact_refs=[str(out_f)])
+                    self.wb.record_pagination_receipt(sid, t_s["ticket_id"], pd)
+                    detail_msg = pd.get("summary") or "ok"
+                elif role == "probe":
+                    if not url and src:
+                        url = src.get("url")
+                    if not url:
+                        raise ValueError("probe 环节需要指定 url。")
+                    t_p = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="probe", purpose=purpose)
+                    if _is_mock_or_fixture_url(url, base_url_override) and base_url_override:
+                        pr = self.run_probe_ticket(sid, t_p, base_url=base_url_override, use_llm=use_llm)
+                    else:
+                        pr = self.run_real_site_probe(sid, t_p, entry_url=url, use_llm=use_llm)
+                    step_ok = bool((pr.get("plan") or {}).get("ok") or (pr.get("plan") or {}).get("ready_for_build"))
+                    detail_msg = f"ready_for_build={(pr.get('plan') or {}).get('ready_for_build')}"
+                elif role == "inspect":
+                    auth = [str(target_batch["batch_dir"])] if target_batch and target_batch.get("batch_dir") else []
+                    t_i = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="inspect", purpose=purpose, authorized_inputs=auth)
+                    q = read_json(Path(target_batch["batch_dir"]) / "quality.json") if target_batch and (Path(target_batch["batch_dir"]) / "quality.json").exists() else {}
+                    ec = q.get("exit_code")
+                    step_ok = (ec is None) or (ec == 0)
+                    self.wb.record_decision(
+                        sid,
+                        role="inspect",
+                        ticket_id=t_i["ticket_id"],
+                        decision="批次体检通过。" if step_ok else f"批次体检阻断（exit_code={ec}）。",
+                        basis=f"run_id={(target_batch or {}).get('run_id', '无')}, unique_records={q.get('unique_records', '—')}",
+                    )
+                    detail_msg = f"exit_code={ec}"
+                elif role == "execute":
+                    t_e = self.wb.dispatch_ticket(sid, actor_role="controller", target_role="execute", purpose=purpose)
+                    self.wb.record_decision(
+                        sid,
+                        role="execute",
+                        ticket_id=t_e["ticket_id"],
+                        decision="采集实施检查完成（未触发额外 LLM 调用）。",
+                        basis=f"source_id={source_id or '—'}, latest_batch={(target_batch or {}).get('run_id', '无')}",
+                    )
+                    detail_msg = "checked"
+                elif self.service.custom_agents.is_custom_role(role):
+                    cr = self.run_custom_agent(
+                        role_id=role,
+                        task_prompt=f"{purpose}\n{goal_text}".strip(),
+                        source_id=source_id,
+                        batch_id=batch_id,
+                        session_id=sid,
+                        use_llm=use_llm,
+                        llm_fn=llm_fn,
+                        close_session=False,
+                    )
+                    step_ok = cr.get("status") == "completed"
+                    detail_msg = str((cr.get("result") or {}).get("summary") or cr.get("mode"))
+                else:
+                    t_g = self.wb.dispatch_ticket(sid, actor_role="controller", target_role=role, purpose=purpose)
+                    self.wb.record_decision(
+                        sid,
+                        role=role,
+                        ticket_id=t_g["ticket_id"],
+                        decision=f"已完成编排环节「{label}」。",
+                        basis=f"role={role}, source_id={source_id or '—'}",
+                    )
+                    detail_msg = "ok"
+            except Exception as exc:
+                step_ok = False
+                detail_msg = f"{type(exc).__name__}: {exc}"
+                self.wb.record_decision(
+                    sid,
+                    role="controller",
+                    decision=f"编排环节「{label}」执行失败。",
+                    basis=detail_msg,
+                )
+
+            step_results.append({"step_id": stp["step_id"], "role": role, "status": "ok" if step_ok else "failed", "detail": detail_msg})
+            prev_ok = step_ok
+            if not step_ok:
+                if on_fail == "block":
+                    final_status = "blocked"
+                    break
+                if on_fail == "await_approval":
+                    final_status = "awaiting_approval"
+                    paused_for_approval = True
+                    break
+
+        if paused_for_approval:
+            self.wb.update_session_status(sid, status="awaiting_approval", active_role="", progress_message=f"编排「{orch['name']}」已暂停等待人工审批")
+        else:
+            ok_cnt = sum(1 for r in step_results if r["status"] == "ok")
+            self.wb.record_decision(
+                sid,
+                role="controller",
+                decision=f"编排「{orch['name']}」执行结束（状态：{final_status}，通过 {ok_cnt}/{len(step_results)} 步）。",
+                basis=json.dumps(step_results, ensure_ascii=False)[:600],
+            )
+            self.wb.close_session(sid, status=final_status, summary={"orch_id": orch_id, "steps": step_results})
+
+        return {
+            "session_id": sid,
+            "orch_id": orch_id,
+            "orch_name": orch["name"],
+            "status": final_status,
+            "step_results": step_results,
+        }

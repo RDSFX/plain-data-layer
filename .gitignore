@@ -7,8 +7,12 @@ venv/
 
 # Secrets & local environment
 docs/env.json
-docs/example/data-flow/
+docs/example/
+docs/reference/
 config/agents/llm.yaml
+config/agents/custom_agents.json
+config/agents/orchestrations.json
+config/database.yaml
 .env
 
 # Runtime outputs & temporary work

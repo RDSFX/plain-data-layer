@@ -31,6 +31,7 @@ agents:
     timeout_sec: 120
     max_steps: 24
 
+  # 默认本地确定性规则引擎执行，仅在显式开启 LLM 审查时使用
   schedule:
     name: "串并决策 Agent"
     base_url: "https://api.openai.com/v1"
@@ -40,6 +41,7 @@ agents:
     timeout_sec: 120
     max_steps: 16
 
+  # 默认由统一运行器 run() / dual_entry_verify() 确定性执行
   execute:
     name: "采集实施 Agent"
     base_url: "https://api.openai.com/v1"
@@ -75,5 +77,26 @@ agents:
     api_key_env: "AGENT_JS_REVERSE_API_KEY"
     model: ""
     reasoning_effort: "high"
+    timeout_sec: 180
+    max_steps: 24
+
+  # 可选专职角色：人工发起修正或接入验真失败时执行 A/B/C/D 四分类归因与 <=2 轮改验回滚
+  repair:
+    name: "质检修复 Agent（可选）"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_REPAIR_API_KEY"
+    model: ""
+    reasoning_effort: "medium"
+    timeout_sec: 180
+    max_steps: 24
+
+  # 可选专职角色：将跨站点可复用能力抽象为模板，经新旧样本回归门禁后以新版本入库
+  template_curator:
+    name: "模板沉淀 Agent（可选）"
+    base_url: "https://api.openai.com/v1"
+    api_key: ""
+    api_key_env: "AGENT_TEMPLATE_CURATOR_API_KEY"
+    model: ""
     timeout_sec: 180
     max_steps: 24

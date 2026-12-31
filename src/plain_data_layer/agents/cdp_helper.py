@@ -78,6 +78,8 @@ def probe_via_existing_cdp(
     is_mokahr: bool = False,
     wait_sec: float = 12.0,
     source_label: str = "cloud_headed_chrome",
+    domain: str = "recruitment",
+    field_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return probe_site_via_cdp(
         cdp_url,
@@ -85,6 +87,8 @@ def probe_via_existing_cdp(
         is_mokahr=is_mokahr,
         wait_sec=wait_sec,
         source_label=source_label,
+        domain=domain,
+        field_hints=field_hints,
     )
 
 
@@ -94,6 +98,8 @@ def probe_with_cloud_headed_chrome(
     is_mokahr: bool = False,
     wait_sec: float = 12.0,
     proxy_url: str | None = None,
+    domain: str = "recruitment",
+    field_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch real headed Google Chrome on DISPLAY=:99 (incognito + fresh temp profile), probe via CDP, then clean up."""
     try:
@@ -104,6 +110,8 @@ def probe_with_cloud_headed_chrome(
                 is_mokahr=is_mokahr,
                 wait_sec=wait_sec,
                 source_label="cloud_headed_chrome",
+                domain=domain,
+                field_hints=field_hints,
             )
     except Exception as exc:
         return {

@@ -1,0 +1,14 @@
+{
+  "role": "repair",
+  "active_version": "v1",
+  "versions": [
+    {
+      "version": "v1",
+      "file": "v1.md",
+      "sha256": "3950b73c620252068101d5ae46b7ad0f24c3e2df0b9f2fcf08f5509eecb2e235",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T00:39:02.795Z",
+      "note": "Initial v0.5 design handoff prompt"
+    }
+  ]
+}

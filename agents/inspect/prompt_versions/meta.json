@@ -1,6 +1,6 @@
 {
   "role": "inspect",
-  "active_version": "v1",
+  "active_version": "v2",
   "versions": [
     {
       "version": "v1",
@@ -9,6 +9,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-30T09:30:18.941Z",
       "note": "Initial v0.5 design handoff prompt"
+    },
+    {
+      "version": "v2",
+      "file": "v2.md",
+      "sha256": "4d3e1e57c14eb063755ab4e868d02920303201172a8ed4194a4032ac174fa4fe",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T00:39:02.792Z",
+      "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
     }
   ]
 }

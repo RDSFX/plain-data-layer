@@ -1,8 +1,0 @@
-version: 1
-source_id: meituan_jobs
-route:
-  mode: proxy
-  node: hk_02 - tw_01
-  page_nodes:
-  - hk_01 - sg_01
-  - hk_01 - jp_01

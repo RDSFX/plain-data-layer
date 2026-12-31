@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .utils import read_dotted_path, read_json, read_jsonl, write_jsonl
+from .utils import extract_item_id, read_dotted_path, read_json, read_jsonl, write_jsonl
 
 
 def _strip_html_text(text: str) -> str:
@@ -258,7 +258,12 @@ def run_clean(
             raw_val = None
 
             if chosen_payload is not None:
-                found, raw_val = read_dotted_path(chosen_payload, path)
+                if isinstance(rule.get("paths"), list) or (isinstance(path, str) and "+" in path):
+                    comp_val = extract_item_id(chosen_payload, rule.get("paths") or path)
+                    if comp_val is not None:
+                        found, raw_val = True, comp_val
+                else:
+                    found, raw_val = read_dotted_path(chosen_payload, path)
             elif preferred_source == "detail" and detail_task_failed:
                 record_out[field_name] = None
                 anom = {

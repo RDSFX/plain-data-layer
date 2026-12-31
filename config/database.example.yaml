@@ -1,0 +1,10 @@
+# PostgreSQL 数据库连接配置（支持通过环境变量 PDL_PG_DSN 或 DATABASE_URL 覆盖）
+postgres:
+  enabled: true
+  host: "127.0.0.1"
+  port: 5432
+  dbname: "plain_data_layer"
+  user: "pdl"
+  password: "pdl_local_dev"
+  connect_timeout: 3
+  sslmode: "prefer"

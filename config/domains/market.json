@@ -1,0 +1,28 @@
+{
+  "domain": "market",
+  "name": "金融行情",
+  "description": "股票、盘口异动、行情快照、基金与期货等金融市场数据流。",
+  "default_grain": "每条行情或异动事件一行",
+  "default_key": ["source_id", "item_id"],
+  "default_scope": {"mode": "window", "pages": 5},
+  "l0_envelope": {
+    "id": "<source_id>:<item_id>",
+    "url": "detail_url",
+    "title": "title",
+    "published_at": "tm"
+  },
+  "fields": {
+    "item_id": {"type": "string", "required": true, "aliases": ["id", "code", "c", "symbol"]},
+    "title": {"type": "string", "required": false, "aliases": ["name", "n", "stockName", "secName", "标题"]}
+  },
+  "default_coverage": {"basis": "pages", "required": 5},
+  "default_health_rules": {"min_count": 10, "max_drop_ratio": 0.5, "max_missing_ratio": 0.15, "fail_on_zero_items": true},
+  "collection_policy": {
+    "profile": "realtime_window",
+    "concurrency": 1,
+    "stop_on_seen_page": false,
+    "circuit_break_on_rate_limit": true
+  },
+  "default_keywords": [],
+  "aggregate_dimensions": ["source_id", "title"]
+}

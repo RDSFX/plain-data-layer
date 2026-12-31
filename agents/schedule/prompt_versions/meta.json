@@ -1,6 +1,6 @@
 {
   "role": "schedule",
-  "active_version": "v1",
+  "active_version": "v2",
   "versions": [
     {
       "version": "v1",
@@ -9,6 +9,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-30T09:30:18.936Z",
       "note": "Initial v0.5 design handoff prompt"
+    },
+    {
+      "version": "v2",
+      "file": "v2.md",
+      "sha256": "4c5d3392ffd29530fc283c6748aaced7ae6bc1658f603cc18be998d112045a68",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T00:39:02.790Z",
+      "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
     }
   ]
 }

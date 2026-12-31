@@ -1,4 +1,4 @@
-"""Persistent file-backed platform state store for sources, versions, batches, nodes, schedules."""
+"""Persistent platform state store supporting PostgreSQL with graceful JSON fallback."""
 
 from __future__ import annotations
 
@@ -7,14 +7,23 @@ from pathlib import Path
 from typing import Any
 
 from ..runner.utils import read_json, utc_now_iso, write_json
+from .pg_store import PostgresStore
 
 
 class PlatformStore:
-    """Thread-safe JSON state store under data/state.json."""
+    """Thread-safe platform state store backed by PostgreSQL (when enabled/connected) and data/state.json."""
 
-    def __init__(self, project_root: str | Path, data_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        project_root: str | Path,
+        data_dir: str | Path | None = None,
+        *,
+        pg_dsn: str | None = None,
+        enable_pg: bool | None = None,
+    ) -> None:
         self.root = Path(project_root).resolve()
-        self.data_dir = Path(data_dir).resolve() if data_dir else (self.root / "data")
+        default_data_dir = (self.root / "data").resolve()
+        self.data_dir = Path(data_dir).resolve() if data_dir else default_data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.state_file = self.data_dir / "state.json"
         self.runs_dir = self.data_dir / "runs"
@@ -25,6 +34,16 @@ class PlatformStore:
         self.exports_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._init_if_needed()
+
+        # Isolation rule: only auto-enable PG for the default project data_dir unless explicitly requested
+        if enable_pg is None:
+            pg_enabled = (pg_dsn is not None) or (self.data_dir == default_data_dir)
+        else:
+            pg_enabled = bool(enable_pg)
+
+        self.pg = PostgresStore(self.root, dsn=pg_dsn, enabled=pg_enabled)
+        if pg_enabled and self.pg.probe():
+            self._bootstrap_pg()
 
     def _init_if_needed(self) -> None:
         if self.state_file.exists():
@@ -42,14 +61,97 @@ class PlatformStore:
         }
         write_json(self.state_file, init)
 
+    def _bootstrap_pg(self) -> None:
+        try:
+            disk_state = read_json(self.state_file)
+            if self.pg.is_empty():
+                if any(
+                    disk_state.get(k)
+                    for k in ("sources", "batches", "nodes", "schedules", "agent_invocations")
+                ):
+                    self.pg.sync_from_disk(disk_state, self.runs_dir, self.data_dir / "sessions")
+            else:
+                pg_state = self.pg.load_state_snapshot()
+                write_json(self.state_file, pg_state)
+        except Exception:
+            pass
+
+    def _read_disk(self) -> dict[str, Any]:
+        return read_json(self.state_file)
+
     def read(self) -> dict[str, Any]:
         with self._lock:
-            return read_json(self.state_file)
+            if self.pg.connected:
+                try:
+                    return self.pg.load_state_snapshot()
+                except Exception:
+                    # Fall back to local mirror on transient DB drop
+                    self.pg.probe(force=True)
+            return self._read_disk()
 
     def mutate(self, fn) -> Any:
         with self._lock:
-            state = read_json(self.state_file)
+            state = None
+            if self.pg.connected:
+                try:
+                    state = self.pg.load_state_snapshot()
+                except Exception:
+                    self.pg.probe(force=True)
+            if state is None:
+                state = self._read_disk()
             result = fn(state)
             state["updated_at"] = utc_now_iso()
+            if self.pg.connected:
+                try:
+                    self.pg.save_state_snapshot(state)
+                except Exception:
+                    self.pg.probe(force=True)
             write_json(self.state_file, state)
             return result
+
+    def ingest_clean_records(
+        self,
+        run_id: str,
+        source_id: str,
+        domain: str,
+        rows: list[dict[str, Any]],
+    ) -> int:
+        if not self.pg.connected or not rows:
+            return 0
+        try:
+            return self.pg.ingest_batch_clean_records(run_id, source_id, domain, rows)
+        except Exception:
+            return 0
+
+    def sync_session(
+        self,
+        session_meta: dict[str, Any],
+        target: dict[str, Any] | None = None,
+        events: list[dict[str, Any]] | None = None,
+        *,
+        ticket_count: int = 0,
+        decision_count: int = 0,
+    ) -> None:
+        if not self.pg.connected:
+            return
+        try:
+            self.pg.sync_session(
+                session_meta,
+                target,
+                events,
+                ticket_count=ticket_count,
+                decision_count=decision_count,
+            )
+        except Exception:
+            pass
+
+    def delete_session_record(self, session_id: str) -> None:
+        if not self.pg.connected:
+            return
+        try:
+            self.pg.delete_session(session_id)
+        except Exception:
+            pass
+
+    def db_status(self) -> dict[str, Any]:
+        return self.pg.status()

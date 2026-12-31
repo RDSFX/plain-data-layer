@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>plain-data-layer · B 阶段协作采集控制台</title>
+  <title>plain-data-layer · 协作采集控制台</title>
   <script>
     (function () {
       let mode = "light";
@@ -14,36 +14,56 @@
       document.documentElement.dataset.theme = mode;
     })();
   </script>
+  <link rel="stylesheet" href="/assets/tokens.css" />
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
-  <!-- Inline SVG sprite matching data-flow iconography -->
+  <!-- Inline SVG sprite adapted from docs/example/data-flow/web/shared/system/icons.svg -->
   <svg style="display:none;" aria-hidden="true">
-    <symbol id="df-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
-    <symbol id="df-layers" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 13l9 5 9-5M3 18l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 5 12 2.5-6H21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8.5 12.2 2.3 2.3 4.8-4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-warn" viewBox="0 0 24 24"><path d="M12 3.5 21 19.5H3L12 3.5ZM12 10v4.2M12 17h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-up" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-play" viewBox="0 0 24 24"><path d="M7 5.5v13l11-6.5-11-6.5Z" fill="currentColor"/></symbol>
-    <symbol id="df-more" viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.7" fill="currentColor"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="18" cy="12" r="1.7" fill="currentColor"/></symbol>
-    <symbol id="df-cal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8 3v4M16 3v4M3.5 10h17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
-    <symbol id="df-collect" viewBox="0 0 24 24"><path d="M12 4v10m0 0-3.5-3.5M12 14l3.5-3.5M5 18h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-    <symbol id="df-clean" viewBox="0 0 24 24"><path d="M4 6h16l-6 7v5l-4 2v-7L4 6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
-    <symbol id="df-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
-    <symbol id="df-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9" cy="7" r="2.2" fill="var(--df-canvas)" stroke="currentColor" stroke-width="1.7"/><circle cx="15" cy="17" r="2.2" fill="var(--df-canvas)" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="df-pipe" viewBox="0 0 24 24"><path d="M3 4h18v5H3zM3 15h8v5H3zM15 15h6v5h-6zM7 9v6m11-6v6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-node" viewBox="0 0 24 24"><path d="M9 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0M2 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M16 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0M10 8l-4 7m8-7 4 7M8 18h8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-bot" viewBox="0 0 24 24"><path d="M4 6h16v12H9l-5 3V6zM9 11v2m6-2v2M12 6V3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-service" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM3 12h5l2-5 4 10 2-5h5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-shield" viewBox="0 0 24 24"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-settings" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-sun" viewBox="0 0 24 24"><path d="M8 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-moon" viewBox="0 0 24 24"><path d="M20.9 13A9 9 0 0 1 11 3a9 9 0 1 0 9.9 10Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-db" viewBox="0 0 24 24"><path d="M3 5.5a9 3.5 0 1 0 18 0a9 3.5 0 1 0-18 0M3 5.5v13a9 3.5 0 1 0 18 0v-13M3 12a9 3.5 0 1 0 18 0" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-layers" viewBox="0 0 24 24"><path d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-ok" viewBox="0 0 24 24"><path d="M2.5 12a9.5 9.5 0 1 0 19 0a9.5 9.5 0 1 0-19 0M8 12l2.5 2.5 5-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-warn" viewBox="0 0 24 24"><path d="M10.4 4a1.9 1.9 0 0 1 3.2 0l8.2 14.1A2 2 0 0 1 20 21H4a2 2 0 0 1-1.8-2.9zM12 9v4m0 4h.01" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-up" viewBox="0 0 24 24"><path d="M6 18L18 6M6 6h12v12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-left" viewBox="0 0 24 24"><path d="M14.5 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-refresh" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8.3 8.3 0 0 0-15-3M4 14a8.3 8.3 0 0 0 15 3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-play" viewBox="0 0 24 24"><path d="M6 4l13 8-13 8Z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-more" viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" fill="none" stroke="currentColor" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-cal" viewBox="0 0 24 24"><path d="M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M7 14h2m4 0h2M7 17h2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-collect" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-clean" viewBox="0 0 24 24"><path d="M3 4h18l-7 9v5l-4 2v-7z" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18L18 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-search" viewBox="0 0 24 24"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0-14 0M15 15l6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-upload" viewBox="0 0 24 24"><path d="M12 16V3M7 8l5-5 5 5M4 15v6h16v-6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-pair" viewBox="0 0 24 24"><path d="M9 15l6-6M11 6l2-2a5 5 0 0 1 7 7l-2 2M13 18l-2 2a5 5 0 0 1-7-7l2-2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-server" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM6 7h2M6 17h2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-clock" viewBox="0 0 24 24"><path d="M2.5 12a9.5 9.5 0 1 0 19 0a9.5 9.5 0 1 0-19 0M12 6v6l4 2" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-info" viewBox="0 0 24 24"><path d="M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 11v6m0-10v.3" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-link" viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M10 5H4v15h15v-6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="df-chart" viewBox="0 0 24 24"><path d="M3 3v18h18M7 16v-4m5 4V6m5 10V9" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </svg>
+
   <div class="app-shell">
-    <!-- Left Rail (184px, data-flow Design v1.0) -->
-    <aside class="rail">
+    <!-- Left Rail (184px) -->
+    <aside class="df-rail">
       <div class="brand">
         <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="2" y="3" width="8" height="7" rx="2" fill="currentColor" opacity=".9"/>
-          <rect x="14" y="3" width="8" height="7" rx="2" fill="currentColor" opacity=".45"/>
-          <rect x="2" y="14" width="20" height="7" rx="2" fill="currentColor" opacity=".2"/>
+          <rect x="2" y="3" width="8" height="7" rx="2" fill="currentColor" opacity=".92"/>
+          <rect x="14" y="3" width="8" height="7" rx="2" fill="currentColor" opacity=".48"/>
+          <rect x="2" y="14" width="20" height="7" rx="2" fill="currentColor" opacity=".22"/>
           <path d="M10 6.5h4M18 10v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
         </svg>
         <div>
@@ -52,67 +72,100 @@
         </div>
       </div>
 
-      <nav class="nav" aria-label="主导航">
+      <nav aria-label="主导航">
         <button class="nav-item active" data-view="pipelines">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <svg class="ico"><use href="#df-pipe"/></svg>
           <span>流水线</span>
+          <span class="df-count" id="navCountSources"></span>
         </button>
         <button class="nav-item" data-view="inspector">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg class="ico"><use href="#df-shield"/></svg>
           <span>体检与溯源</span>
-        </button>
-        <button class="nav-item" data-view="workbench">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M12 3l2.5 5.5L20 11l-5.5 2.5L12 19l-2.5-5.5L4 11l5.5-2.5L12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
-          <span>Agent 协作台</span>
-        </button>
-        <button class="nav-item" data-view="config">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M12 15a3 3 0 100-6 3 3 0 000 6zm7.4-2.1a1.6 1.6 0 00.3 1.8l.1.1a2 2 0 01-2.8 2.8l-.1-.1a1.6 1.6 0 00-1.8-.3 1.6 1.6 0 00-1 1.5V19a2 2 0 01-4 0v-.1a1.6 1.6 0 00-1-1.5 1.6 1.6 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.6 1.6 0 00.3-1.8 1.6 1.6 0 00-1.5-1H5a2 2 0 010-4h.1a1.6 1.6 0 001.5-1 1.6 1.6 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.6 1.6 0 001.8.3H11a1.6 1.6 0 001-1.5V5a2 2 0 014 0v.1a1.6 1.6 0 001 1.5 1.6 1.6 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.6 1.6 0 00-.3 1.8V11c0 .7.4 1.3 1 1.5h.1a2 2 0 010 4h-.1a1.6 1.6 0 00-1.5 1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
-          <span>配置与模板</span>
+          <span class="df-count" id="navCountBatches"></span>
         </button>
         <button class="nav-item" data-view="nodes">
-          <svg class="ico" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8.2 7.2l2.7 8.5M15.8 7.2l-2.7 8.5M8.5 6h7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <svg class="ico"><use href="#df-node"/></svg>
           <span>节点管理</span>
+          <span class="df-count" id="navCountNodes"></span>
+        </button>
+        <button class="nav-item" data-view="config">
+          <svg class="ico"><use href="#df-settings"/></svg>
+          <span>配置与模板</span>
+        </button>
+        <button class="nav-item" data-view="orchestrations">
+          <svg class="ico"><use href="#df-pair"/></svg>
+          <span>Agent 编排</span>
+          <span class="df-count" id="navCountOrchs"></span>
+        </button>
+        <button class="nav-item" data-view="workbench">
+          <svg class="ico"><use href="#df-bot"/></svg>
+          <span>Agent 协作台</span>
+        </button>
+        <button class="nav-item" data-view="services">
+          <svg class="ico"><use href="#df-service"/></svg>
+          <span>服务与数据库</span>
         </button>
       </nav>
 
-      <div class="rail-foot">
-        <button id="themeToggle" class="btn btn-rail" title="切换浅色或深色主题">
-          <svg class="ico" viewBox="0 0 24 24"><path d="M12 3a6 6 0 009 9 9 9 0 11-9-9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+      <div class="df-rail-foot">
+        <button type="button" class="rail-pg-btn" onclick="switchView('services')" title="点击管理 PostgreSQL 连接与同步">
+          <span id="railPgDot" class="pg-dot warn"></span>
+          <span id="railPgText">PG 检测中</span>
+        </button>
+        <button id="themeToggle" class="btn-rail" title="切换浅色或深色主题">
+          <svg class="ico"><use id="themeIconUse" href="#df-moon"/></svg>
           <span id="themeLabel">深色模式</span>
         </button>
-        <div id="serverTime" class="rail-meta">同步中...</div>
+        <div class="rail-meta-row">
+          <span>data-flow UI</span>
+          <span id="serverTime">--:--:--</span>
+        </div>
       </div>
     </aside>
 
-    <!-- Main Content Column (100dvh, zero global scrollbar) -->
+    <!-- Main Column (locked 100dvh, zero global scroll) -->
     <main class="main">
       <header class="page-tools">
         <div class="title-group">
           <h1 id="viewTitle">流水线</h1>
-          <span id="globalStatusPill" class="pill pill-ok"><span class="dot"></span>运行器就绪</span>
+          <span id="globalStatusPill" class="df-status green">空闲</span>
           <span id="topSingboxBadge" class="pill">sing-box</span>
           <span id="llmBadge" class="pill">模型检查中</span>
         </div>
         <div class="controls-bar">
+          <!-- Pipelines bar -->
           <div id="pipePolicyBar" class="pipe-policy">
             <select id="pipeMode" aria-label="跨源执行方式" onchange="setPipeMode(this.value)">
               <option value="serial">跨源串行</option>
               <option value="concurrent">跨源并发</option>
             </select>
             <button type="button" class="btn sm" popovertarget="pipeSettings">
-              <svg class="ico mini" aria-hidden="true"><use href="#df-settings"/></svg> 执行设置
+              <svg class="ico mini"><use href="#df-settings"/></svg> 执行设置
             </button>
             <button type="button" id="stopAllBtn" class="btn sm danger" onclick="cancelAllPipelineRuns()" disabled>停止全部</button>
           </div>
-          <span id="viewDesc" class="muted-sm hide-narrow hidden">双端统一流程包 · 告警不自动唤起 Agent</span>
+          <!-- Nodes bar -->
+          <div id="nodeControlsBar" class="row-gap hidden">
+            <button type="button" class="btn sm" onclick="openImportNodeDrawer()"><svg class="ico mini"><use href="#df-upload"/></svg>导入节点</button>
+            <button type="button" class="btn sm primary" onclick="openChainNodeDrawer()"><svg class="ico mini"><use href="#df-pair"/></svg>新建链式组合</button>
+            <button type="button" class="btn sm" onclick="reloadSingbox()">重载 sing-box</button>
+          </div>
+          <!-- Services bar -->
+          <div id="serviceControlsBar" class="row-gap hidden">
+            <button type="button" class="btn sm" onclick="syncLocalToPg()"><svg class="ico mini"><use href="#df-db"/></svg>同步本地到 PG</button>
+            <button type="button" class="btn sm primary" onclick="openNewScheduleDrawer()"><svg class="ico mini"><use href="#df-add"/></svg>新建定时任务</button>
+          </div>
+          <!-- Orchestrations bar -->
+          <div id="orchControlsBar" class="row-gap hidden">
+            <button type="button" class="btn sm primary" onclick="openNewOrchDrawer()"><svg class="ico mini"><use href="#df-add"/></svg>新建编排</button>
+          </div>
           <button id="refreshBtn" class="btn sm" aria-label="刷新状态">
-            <svg class="ico" viewBox="0 0 24 24"><path d="M4 4v5h5M20 20v-5h-5M5.6 9A7 7 0 0119 7.5M18.4 15A7 7 0 015 16.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            刷新
+            <svg class="ico mini"><use href="#df-refresh"/></svg>刷新
           </button>
         </div>
       </header>
 
-      <!-- VIEW 1: PIPELINES (data-flow #pipelines layout) -->
+      <!-- VIEW 1: PIPELINES -->
       <section id="view-pipelines" class="view active">
         <div id="pipelineMetrics" class="df-metrics" aria-live="polite"></div>
 
@@ -122,25 +175,24 @@
             <button type="button" id="modeSerialBtn" class="active" onclick="setPipeMode('serial')">跨源串行</button>
             <button type="button" id="modeConcBtn" onclick="setPipeMode('concurrent')">跨源并发</button>
           </div>
-          <div id="concGroup" class="df-field disabled">
+          <div id="concGroup" class="df-field">
             <label for="maxWorkersInput">最大并发数据源数</label>
             <input id="maxWorkersInput" type="number" min="1" max="8" value="3" disabled />
           </div>
-          <small class="muted-xs">每个数据源按当前活跃版本依次执行采集、清洗与体检，告警不自动唤起 Agent。</small>
+          <small class="muted-xs">每个数据源按活跃版本依次执行采集、清洗与体检，告警不自动唤起 Agent。</small>
           <button type="button" class="btn sm" popovertarget="pipeSettings">完成</button>
         </div>
 
         <div id="pipeWorkspace">
           <aside id="pipeChooser" aria-labelledby="pipeChooserTitle">
-            <div class="df-line pipe-chooser-head">
-              <h3 id="pipeChooserTitle"><svg class="ico" aria-hidden="true"><use href="#df-layers"/></svg>大类列表</h3>
+            <div class="pipe-chooser-head">
+              <h3 id="pipeChooserTitle"><svg class="ico mini"><use href="#df-layers"/></svg>大类列表</h3>
               <label><input id="pipeShowAll" type="checkbox" aria-label="显示全部大类" />全选</label>
             </div>
             <div id="pipeChoices"></div>
-            <span id="pipeSortStatus" role="status"></span>
             <div class="pipe-fold-actions">
               <button type="button" id="pipeToggleAll" aria-controls="domainList" aria-expanded="true">
-                <svg class="ico mini" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 4 6 6 6-6M6 14l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <svg class="ico mini" viewBox="0 0 24 24"><path d="m6 4 6 6 6-6M6 14l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 <span>全部折叠</span>
               </button>
             </div>
@@ -151,137 +203,446 @@
 
       <!-- VIEW 2: INSPECTOR & PROVENANCE -->
       <section id="view-inspector" class="view">
-        <div class="split-3">
+        <div id="inspectorMetrics" class="df-metrics"></div>
+        <div class="inspector-grid">
+          <!-- Col 1: Server-paginated batches -->
           <div class="df-card pane">
             <div class="pane-head">
               <h2>运行批次</h2>
-              <span id="batchCountBadge" class="pill">0</span>
+              <span id="batchBackendPill" class="pill">—</span>
             </div>
-            <div id="batchList" class="pane-scroll stack-xs"></div>
+            <div class="filter-bar">
+              <select id="insFilterSource" onchange="insBatchPage=1; loadBatchesPage()" style="flex:1;min-width:90px;">
+                <option value="">全部数据源</option>
+              </select>
+              <select id="insFilterExit" onchange="insBatchPage=1; loadBatchesPage()" style="width:94px;">
+                <option value="">全部状态</option>
+                <option value="0">通过 (0)</option>
+                <option value="2">阻断 (2)</option>
+                <option value="3">失败 (3)</option>
+              </select>
+            </div>
+            <div id="batchList" class="pane-scroll" style="padding:0;"></div>
+            <div id="batchPager"></div>
           </div>
 
+          <!-- Col 2: Batch detail with paginated records / stats / diagnostics -->
           <div class="df-card pane">
-            <div class="pane-head">
-              <h2>体检结论与异常记录</h2>
-              <button id="initiateRevisionBtn" class="btn warn xs" disabled>发起修正</button>
-            </div>
-            <div id="batchDetailBox" class="pane-scroll stack-sm muted-sm">请从左侧选择一个批次查看覆盖率、缺失率、变更明细与异常记录。</div>
-          </div>
-
-          <div class="df-card pane">
-            <div class="pane-head">
-              <h2>单条记录原始溯源链</h2>
-              <span class="muted-xs">raw_refs → 原始响应 → 尝试表</span>
-            </div>
-            <div class="pane-scroll">
-              <pre id="provenanceBox" class="code-box code-full">点击中间面板的记录 ID 即可追溯至原始行位置、响应原文与全部尝试（含超时重试）。</pre>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 3: AGENT WORKBENCH (data-flow dual-pane style: Topbar + Main Session / Sub-Session Monitor) -->
-      <section id="view-workbench" class="view">
-        <div class="df-card agent-topbar-card">
-          <div class="agent-sess-controls">
-            <span class="agent-sess-label">当前会话</span>
-            <select id="agentSessionSelect" aria-label="会话记录"></select>
-            <button id="newAgentSessBtn" class="btn primary xs" title="新建空白主会话">+ 新建会话</button>
-            <button id="deleteAgentSessBtn" class="btn xs" title="删除当前非运行会话">删除</button>
-            <button id="stopAgentBtn" class="btn warn xs hidden" title="停止当前会话">停止</button>
-            <span id="agentSessStatusPill" class="pill">空闲</span>
-            <span id="sseStatusBadge" class="pill pill-ok hidden"><span class="dot pulse"></span>实时流</span>
-            <span id="agentTargetPill" class="pill hidden"></span>
-            <span id="agentSessionIdPill" class="pill mono-pill hidden"></span>
-            <span id="agentElapsed" class="muted-xs" style="margin-left:auto;"></span>
-          </div>
-          <div id="agentStageStrip" class="stage-strip"></div>
-        </div>
-
-        <div id="agentBlock" class="df-alert warn hidden" role="status"></div>
-
-        <div id="agentGrid" class="agent-grid">
-          <!-- Left: Main Session (User <-> Controller + Task Form) -->
-          <div class="df-card pane agent-pane">
             <div class="pane-head">
               <div class="row-gap">
-                <h2>主会话</h2>
-                <span class="pill pill-accent" id="orchModelPill">controller</span>
+                <h2>体检详情</h2>
+                <span id="insSelectedRunPill" class="pill hidden"></span>
               </div>
-              <div id="timelineProgress" class="muted-xs"></div>
+              <div class="row-gap">
+                <button id="replayBatchBtn" class="btn xs" disabled>离线重放</button>
+                <button id="initiateRevisionBtn" class="btn warn xs" disabled>人工修正</button>
+              </div>
             </div>
-            <div id="mainChatFeed" class="pane-scroll chat-feed"></div>
-
-            <form id="taskForm" class="task-form" autocomplete="off">
-              <div class="task-head">
-                <div id="taskTabs" class="df-tabs task-tabs" role="group" aria-label="任务模板">
-                  <button type="button" class="subtab active" data-kind="onboard">接入新数据源</button>
-                  <button type="button" class="subtab" data-kind="probe">单独探测</button>
-                  <button type="button" class="subtab" data-kind="warn">复核告警</button>
-                  <button type="button" class="subtab" data-kind="follow">补充 / 追问</button>
-                </div>
-                <label class="inline-check muted-xs" style="margin-left:auto;">
-                  <input id="inUseLlm" type="checkbox" checked />
-                  <span>启用 7 角色 LLM</span>
+            <div id="insBatchSummary" class="filter-bar muted-sm">请选择左侧批次查看覆盖率、缺失分类与记录明细。</div>
+            <div class="filter-bar" style="padding-block:0;">
+              <div class="df-tabs" style="width:100%;">
+                <button type="button" class="active" data-instab="records" onclick="switchInsTab('records')">清洗记录</button>
+                <button type="button" data-instab="fields" onclick="switchInsTab('fields')">字段与变更</button>
+                <button type="button" data-instab="pagination" onclick="switchInsTab('pagination')">分页决策</button>
+                <button type="button" data-instab="diag" onclick="switchInsTab('diag')">诊断与修复</button>
+              </div>
+            </div>
+            <div id="ins-tab-records" class="subtab-panel active">
+              <div class="filter-bar">
+                <input id="insRecSearch" type="search" placeholder="搜索记录 ID / 标题 / 字段值" oninput="debounceInsRecords()" style="flex:1;" />
+                <label class="inline-check muted-xs">
+                  <input id="insRecAnomOnly" type="checkbox" onchange="insRecPage=1; loadBatchRecordsPage()" />仅看异常
                 </label>
               </div>
-              <div id="taskFields" class="task-fields"></div>
-              <pre id="targetPreview" class="code-box hidden" style="margin:6px 0;"></pre>
-              <div class="task-foot">
-                <span id="taskHint" class="muted-xs" style="margin-right:auto;"></span>
-                <button type="button" id="previewTargetBtn" class="btn xs" onclick="previewTarget()">预览 target</button>
-                <button type="button" id="taskResetBtn" class="btn xs">清空</button>
-                <button type="submit" id="intakeSubmitBtn" class="btn primary sm">提交到主会话</button>
+              <div class="df-table-wrap">
+                <table class="df-table ins-records-table">
+                  <thead><tr><th style="width:28%;">记录 ID</th><th style="width:30%;">标题</th><th style="width:16%;">城市/标签</th><th class="num" style="width:13%;">状态</th><th class="act" style="width:13%;">溯源</th></tr></thead>
+                  <tbody id="insRecordsBody"></tbody>
+                </table>
               </div>
-            </form>
+              <div id="insRecordsPager"></div>
+            </div>
+            <div id="ins-tab-fields" class="subtab-panel">
+              <div id="insFieldsBox" class="pane-scroll stack-sm muted-sm">暂无批次详情。</div>
+            </div>
+            <div id="ins-tab-pagination" class="subtab-panel">
+              <div id="insPaginationBox" class="pane-scroll stack-sm muted-sm">暂无分页决策记录。</div>
+            </div>
+            <div id="ins-tab-diag" class="subtab-panel">
+              <div id="insDiagBox" class="pane-scroll stack-sm muted-sm">暂无诊断与修复记录。</div>
+            </div>
           </div>
 
-          <!-- Right: Sub-Sessions Monitor (Ticket Tabs + Specialist Execution & Decision/Basis) -->
-          <div class="df-card pane agent-pane">
+          <!-- Col 3: Provenance Inspector -->
+          <div class="df-card pane">
             <div class="pane-head">
-              <div class="row-gap">
-                <h2>子会话</h2>
-                <span id="subActiveBadge" class="pill">等待派发</span>
-              </div>
-              <button type="button" class="btn xs" onclick="openHandoffFilesModal()">交接文件</button>
+              <h2>原始溯源链</h2>
+              <span id="provRecordPill" class="pill hidden"></span>
             </div>
-            <div id="subSessionTabs" class="sub-tabs" role="group" aria-label="工单子会话"></div>
-            <div id="subChatFeed" class="pane-scroll chat-feed"></div>
+            <div class="filter-bar" style="padding-block:0;">
+              <div class="df-tabs" style="width:100%;">
+                <button type="button" class="active" data-provtab="record" onclick="switchProvTab('record')">记录与引用</button>
+                <button type="button" data-provtab="attempts" onclick="switchProvTab('attempts')">尝试链路</button>
+                <button type="button" data-provtab="raw" onclick="switchProvTab('raw')">原始响应</button>
+              </div>
+            </div>
+            <div id="prov-tab-record" class="subtab-panel active">
+              <div id="provRecordBox" class="pane-scroll muted-sm">点击中间面板的「溯源」按钮查看 raw_refs 与记录详情。</div>
+            </div>
+            <div id="prov-tab-attempts" class="subtab-panel">
+              <div id="provAttemptsBox" class="pane-scroll muted-sm">暂无尝试链路。</div>
+            </div>
+            <div id="prov-tab-raw" class="subtab-panel">
+              <div id="provRawBox" class="pane-scroll muted-sm">暂无原始响应快照。</div>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- Handoff Files Modal -->
-      <dialog id="handoffFilesDialog" class="df-dialog">
-        <div class="pane-head">
-          <h2 id="handoffFilesTitle">交接文件</h2>
-          <button class="btn xs" onclick="document.getElementById('handoffFilesDialog').close()">关闭</button>
-        </div>
-        <div id="handoffFilesBody" class="pane-scroll stack-sm"></div>
-      </dialog>
+      <!-- VIEW 3: AGENT WORKBENCH -->
+      <section id="view-workbench" class="view">
+        <div class="wb-shell">
+          <aside id="wbCurtain" class="df-card pane wb-curtain" aria-label="会话与操作栏">
+            <div class="wb-curtain-actions">
+              <button type="button" id="openComposerBtn" class="btn primary sm wb-dispatch-btn" onclick="openWorkbenchComposerModal()">
+                <svg class="ico mini"><use href="#df-bot"/></svg>
+                <span id="openComposerBtnLabel">任务派发</span>
+              </button>
+              <div class="wb-curtain-btn-row">
+                <button type="button" id="wbNewSessBtn" class="btn sm" onclick="createNewAgentSession()">
+                  <svg class="ico mini"><use href="#df-add"/></svg>新建会话
+                </button>
+                <button type="button" id="wbRefreshBtn" class="btn sm" onclick="refreshAll(true)">
+                  <svg class="ico mini"><use href="#df-refresh"/></svg>刷新
+                </button>
+              </div>
+            </div>
 
-      <!-- VIEW 4: CONFIG & TEMPLATES -->
+            <div class="wb-curtain-current">
+              <div class="row-gap" style="justify-content:space-between;flex-wrap:nowrap;">
+                <span class="muted-xs" style="font-weight:600;">当前会话</span>
+                <div class="row-gap" style="gap:4px;">
+                  <span id="agentSessStatusPill" class="pill">空闲</span>
+                  <span id="sseStatusBadge" class="pill pill-ok hidden"><span class="dot pulse"></span>实时流</span>
+                </div>
+              </div>
+              <div class="wb-curtain-pills">
+                <span id="agentOrchPill" class="pill pill-accent hidden"></span>
+                <span id="agentTargetPill" class="pill hidden"></span>
+                <span id="agentSessionIdPill" class="pill hidden"></span>
+              </div>
+              <div class="wb-curtain-ops">
+                <button type="button" id="stopAgentBtn" class="btn warn xs" disabled>中止会话</button>
+                <div class="del-hover-wrap" id="delSessWrap">
+                  <button type="button" id="deleteAgentSessBtn" class="btn xs">删除会话</button>
+                  <div class="del-hover-pop" role="menu" aria-label="删除会话确认">
+                    <span class="muted-xs">删除当前会话？</span>
+                    <button type="button" class="btn xs danger" onclick="deleteCurrentAgentSessionNow()">确认删除</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="wb-curtain-list-head">
+              <span>会话记录</span>
+              <span id="wbSessCountPill" class="pill">0</span>
+            </div>
+            <div id="wbSessionList" class="pane-scroll" style="padding:0;"></div>
+            <div id="wbSessionPager"></div>
+          </aside>
+
+          <div class="wb-stage-col">
+            <div id="agentStageStrip" class="df-card stage-strip stage-strip-card"></div>
+            <div id="agentBlock" class="df-alert warn hidden" role="status"></div>
+
+            <div id="agentGrid" class="agent-grid">
+              <div class="df-card pane">
+                <div class="pane-head">
+                  <div class="row-gap">
+                    <h2>主会话</h2>
+                    <span class="pill pill-accent" id="orchModelPill">controller</span>
+                  </div>
+                  <div id="timelineProgress" class="muted-xs truncate"></div>
+                </div>
+                <div id="mainChatFeed" class="pane-scroll chat-feed"></div>
+              </div>
+
+              <div class="df-card pane">
+                <div class="pane-head">
+                  <div class="row-gap">
+                    <h2>子会话</h2>
+                    <span id="subActiveBadge" class="pill">等待派发</span>
+                  </div>
+                  <button type="button" class="btn xs" onclick="openHandoffFilesModal()">交接文件</button>
+                </div>
+                <div id="subSessionTabs" class="sub-tabs"></div>
+                <div id="subChatFeed" class="pane-scroll chat-feed"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: AGENT ORCHESTRATIONS (Visual Flow Designer) -->
+      <section id="view-orchestrations" class="view">
+        <div id="orchMetrics" class="df-metrics"></div>
+        <div class="orch-grid">
+          <!-- Col 1: Orchestration Library -->
+          <div class="df-card pane">
+            <div class="pane-head">
+              <h2>编排清单</h2>
+              <span class="pill" id="orchTotalPill">0</span>
+            </div>
+            <div class="filter-bar">
+              <input id="orchSearchInput" type="search" placeholder="搜索编排名称或 ID" oninput="orchPage=1; renderOrchList()" style="flex:1;min-width:90px;" />
+              <select id="orchCatFilter" onchange="orchPage=1; renderOrchList()" style="width:94px;">
+                <option value="all">全部</option>
+                <option value="builtin">系统沉淀</option>
+                <option value="custom_only">自定义</option>
+              </select>
+            </div>
+            <div id="orchList" class="pane-scroll" style="padding:0;"></div>
+            <div id="orchPager"></div>
+          </div>
+
+          <!-- Col 2: Visual Directed Flow Canvas -->
+          <div class="df-card pane">
+            <div class="pane-head">
+              <div class="row-gap" style="min-width:0;">
+                <h2 id="orchCanvasTitle" class="truncate">请选择编排</h2>
+                <span id="orchCanvasBadge" class="pill hidden"></span>
+              </div>
+              <div class="row-gap">
+                <button type="button" id="orchSaveBtn" class="btn xs primary" onclick="saveCurrentOrch()" disabled>保存编排</button>
+                <button type="button" id="orchCloneBtn" class="btn xs" onclick="cloneCurrentOrch()" disabled>克隆</button>
+                <button type="button" id="orchResetBtn" class="btn xs hidden" onclick="resetCurrentOrch()">恢复默认</button>
+                <button type="button" id="orchDeleteBtn" class="btn xs danger hidden" onclick="deleteCurrentOrch()">删除</button>
+              </div>
+            </div>
+            <div id="orchMetaBar" class="filter-bar" style="gap:8px;">
+              <input id="orchMetaName" type="text" placeholder="编排名称" style="width:170px;" oninput="if(orchDraft){orchDraft.name=this.value;markOrchDirty();}" />
+              <input id="orchMetaDesc" type="text" placeholder="编排说明" style="flex:1;min-width:120px;" oninput="if(orchDraft){orchDraft.description=this.value;markOrchDirty();}" />
+              <label class="inline-check muted-xs"><input id="orchMetaEnabled" type="checkbox" onchange="if(orchDraft){orchDraft.enabled=this.checked;markOrchDirty();}" />启用</label>
+            </div>
+            <div id="orchFlowCanvas" class="pane-scroll orch-flow"></div>
+            <div class="filter-bar" style="border-top:1px solid var(--df-line);border-bottom:0;gap:6px;flex-wrap:wrap;">
+              <span class="muted-xs" style="font-weight:600;">+ 添加环节：</span>
+              <select id="orchAddRoleSelect" style="min-width:150px;"></select>
+              <button type="button" class="btn xs" onclick="addOrchStepFromSelect()">追加到末尾</button>
+              <span id="orchDirtyPill" class="pill pill-warn hidden" style="margin-left:auto;">未保存修改</span>
+            </div>
+          </div>
+
+          <!-- Col 3: Step Inspector / Prompt Template / Run Panel -->
+          <div class="df-card pane">
+            <div class="filter-bar" style="padding-block:0;">
+              <div class="df-tabs" style="width:100%;">
+                <button type="button" class="active" data-orchtab="step" onclick="switchOrchTab('step')">环节属性</button>
+                <button type="button" data-orchtab="prompt" onclick="switchOrchTab('prompt')">提问模板</button>
+                <button type="button" data-orchtab="run" onclick="switchOrchTab('run')">运行编排</button>
+              </div>
+            </div>
+            <div id="orch-tab-step" class="subtab-panel active">
+              <div id="orchStepInspector" class="pane-scroll stack-sm muted-sm">点击中间流程图中的任意环节，编辑角色、执行条件、失败策略与指令。</div>
+            </div>
+            <div id="orch-tab-prompt" class="subtab-panel">
+              <div id="orchPromptEditor" class="pane-scroll stack-sm muted-sm">请选择编排后配置提问模板。</div>
+            </div>
+            <div id="orch-tab-run" class="subtab-panel">
+              <div id="orchRunPanel" class="pane-scroll stack-sm"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: NODES -->
+      <section id="view-nodes" class="view">
+        <div id="nodeMetrics" class="df-metrics"></div>
+        <div class="df-card pane">
+          <div class="filter-bar">
+            <input id="nodeSearchInput" type="search" placeholder="搜索节点 ID、名称或地址" oninput="nodePage=1; renderNodes()" style="width:240px;" />
+            <select id="nodeModeFilter" onchange="nodePage=1; renderNodes()">
+              <option value="">全部模式</option>
+              <option value="direct">直连 (direct)</option>
+              <option value="proxy">HTTP 代理 (proxy)</option>
+              <option value="singbox">sing-box (VLESS)</option>
+              <option value="chain">链式代理 (chain)</option>
+              <option value="cdp">云端 Chrome CDP</option>
+              <option value="local_cdp">本地无痕 Chrome</option>
+            </select>
+            <span id="singboxStatusBadge" class="pill" style="margin-left:auto;">sing-box 检查中</span>
+          </div>
+          <div id="singboxError" class="df-alert hidden" style="margin:8px 14px 0;"></div>
+          <div class="df-table-wrap">
+            <table class="df-table">
+              <thead><tr><th>节点</th><th>模式 / 角色</th><th>地址 / 链路</th><th>能力标签</th><th class="num">并发</th><th>状态</th><th class="act">操作</th></tr></thead>
+              <tbody id="nodesTableBody"></tbody>
+            </table>
+          </div>
+          <div id="nodesPager"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: SERVICES & POSTGRESQL -->
+      <section id="view-services" class="view">
+        <div id="svcMetrics" class="df-metrics six"></div>
+        <div class="df-tabbar">
+          <div class="df-tabs">
+            <button type="button" class="active" data-svctab="pg" onclick="switchSvcTab('pg')">PostgreSQL 与基础服务</button>
+            <button type="button" data-svctab="schedules" onclick="switchSvcTab('schedules')">定时任务 <span class="df-count" id="svcSchCount">0</span></button>
+            <button type="button" data-svctab="history" onclick="switchSvcTab('history')">执行历史</button>
+          </div>
+          <span id="svcDbBackendBadge" class="pill">—</span>
+        </div>
+
+        <!-- Tab 1: PG & Core services -->
+        <div id="svc-tab-pg" class="subtab-panel active">
+          <div id="svcStatusStrip" class="svc-rows"></div>
+          <div class="db-split">
+            <div class="df-card pane">
+              <div class="pane-head">
+                <h2>PostgreSQL 连接配置</h2>
+                <span id="dbCfgPath" class="muted-xs">config/database.yaml</span>
+              </div>
+              <div class="pane-scroll stack-sm">
+                <div id="dbAlertBox" class="df-alert hidden"></div>
+                <form id="dbConfigForm" class="form-grid-2">
+                  <label class="df-field">主机 (Host)<input id="pgHost" type="text" value="127.0.0.1" /></label>
+                  <label class="df-field">端口 (Port)<input id="pgPort" type="number" value="5432" /></label>
+                  <label class="df-field">数据库名 (Database)<input id="pgDbname" type="text" value="plain_data_layer" /></label>
+                  <label class="df-field">用户名 (User)<input id="pgUser" type="text" value="pdl" /></label>
+                  <label class="df-field wide">密码 (Password，留空保持不变)<input id="pgPassword" type="password" placeholder="已设置密码（留空不覆盖）" /></label>
+                  <label class="df-field">SSL 模式
+                    <select id="pgSslmode">
+                      <option value="prefer">prefer</option>
+                      <option value="disable">disable</option>
+                      <option value="require">require</option>
+                    </select>
+                  </label>
+                  <label class="df-field" style="justify-content:flex-end;">
+                    <span class="inline-check"><input id="pgEnabled" type="checkbox" checked />启用 PostgreSQL 后端</span>
+                  </label>
+                  <div class="wide row-gap" style="margin-top:4px;">
+                    <button type="button" class="btn sm" onclick="testPgConnection()">测试连接</button>
+                    <button type="submit" class="btn sm primary">保存并重连</button>
+                    <button type="button" class="btn sm" onclick="syncLocalToPg()">同步本地数据至 PG</button>
+                  </div>
+                </form>
+                <div class="stack-xs" style="margin-top:6px;">
+                  <div class="muted-xs" style="font-weight:600;">使用 Docker Compose 一键启动本地 PostgreSQL：</div>
+                  <div class="cmd-copy-row">
+                    <pre class="code-box">docker compose up -d postgres</pre>
+                    <button type="button" class="btn xs" onclick="df.copy('docker compose up -d postgres', this)">复制</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="df-card pane">
+              <div class="pane-head">
+                <h2>数据库表概览与行数</h2>
+                <button type="button" class="btn xs" onclick="refreshDbStatus()">刷新状态</button>
+              </div>
+              <div class="df-table-wrap">
+                <table class="df-table">
+                  <thead><tr><th>表名</th><th>用途说明</th><th class="num">行数</th></tr></thead>
+                  <tbody id="pgTablesBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Paginated Schedules -->
+        <div id="svc-tab-schedules" class="subtab-panel">
+          <div class="df-card pane">
+            <div class="pane-head">
+              <h2>流水线定时任务（Cron · UTC+8）</h2>
+              <button type="button" class="btn sm primary" onclick="openNewScheduleDrawer()"><svg class="ico mini"><use href="#df-add"/></svg>新建定时任务</button>
+            </div>
+            <div class="df-table-wrap">
+              <table class="df-table">
+                <thead><tr><th>名称 / ID</th><th>数据源</th><th>Cron</th><th>下次执行</th><th>最近结果</th><th>状态</th><th class="act">操作</th></tr></thead>
+                <tbody id="schedulesTableBody"></tbody>
+              </table>
+            </div>
+            <div id="schedulesPager"></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Server-paginated Execution History -->
+        <div id="svc-tab-history" class="subtab-panel">
+          <div class="df-card pane">
+            <div class="filter-bar">
+              <select id="histSourceFilter" onchange="histPage=1; loadHistoryPage()"><option value="">全部数据源</option></select>
+              <select id="histModeFilter" onchange="histPage=1; loadHistoryPage()">
+                <option value="">全部模式</option>
+                <option value="run">formal run</option>
+                <option value="trial">trial</option>
+                <option value="replay">replay</option>
+              </select>
+              <select id="histExitFilter" onchange="histPage=1; loadHistoryPage()">
+                <option value="">全部退出码</option>
+                <option value="0">通过 (0)</option>
+                <option value="2">质量阻断 (2)</option>
+                <option value="3">执行失败 (3)</option>
+              </select>
+              <input id="histSearchInput" type="search" placeholder="搜索 run_id / label" oninput="debounceHist()" style="flex:1;min-width:140px;" />
+            </div>
+            <div class="df-table-wrap">
+              <table class="df-table">
+                <thead><tr><th>批次 run_id</th><th>数据源</th><th>版本</th><th>模式</th><th class="num">记录数</th><th class="num">耗时</th><th>退出码</th><th>开始时间</th><th class="act">操作</th></tr></thead>
+                <tbody id="historyTableBody"></tbody>
+              </table>
+            </div>
+            <div id="historyPager"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 6: CONFIG & TEMPLATES -->
       <section id="view-config" class="view">
-        <div class="df-tabs">
-          <button class="subtab active" data-subtab="cfg-llm">模型渠道（7 核心 + JS 逆向）</button>
-          <button class="subtab" data-subtab="cfg-prompts">提示词治理（仅设计者）</button>
-          <button class="subtab" data-subtab="cfg-templates">专职模板库（basic / composite）</button>
-          <span id="llmFilePath" class="muted-xs" style="margin-left:auto;align-self:center;">config/agents/llm.yaml</span>
+        <div class="df-tabbar">
+          <div class="df-tabs">
+            <button type="button" class="active" data-subtab="cfg-llm">模型渠道配置</button>
+            <button type="button" data-subtab="cfg-custom">个性化 Agent</button>
+            <button type="button" data-subtab="cfg-prompts">提示词治理（仅设计者）</button>
+            <button type="button" data-subtab="cfg-templates">专职模板库</button>
+          </div>
+          <span id="llmFilePath" class="muted-xs">config/agents/llm.yaml</span>
         </div>
 
         <div id="subtab-cfg-llm" class="subtab-panel active">
-          <div class="df-card pane full-pane">
+          <div class="df-card pane">
             <div class="pane-head">
-              <h2>OpenAI 兼容渠道配置</h2>
-              <button id="saveLlmBtn" class="btn primary xs">保存并校验</button>
+              <h2>OpenAI 兼容渠道配置（分页展示）</h2>
+              <button id="saveLlmBtn" class="btn primary sm">保存并校验</button>
             </div>
-            <div id="llmErrors" class="df-alert error hidden" style="margin:10px 16px 0;"></div>
+            <div id="llmErrors" class="df-alert hidden" style="margin:8px 14px 0;"></div>
             <div id="llmGrid" class="pane-scroll llm-grid"></div>
+            <div id="llmPager"></div>
+          </div>
+        </div>
+
+        <div id="subtab-cfg-custom" class="subtab-panel">
+          <div class="df-card pane">
+            <div class="filter-bar">
+              <input id="customAgentSearch" type="search" placeholder="搜索自定义 Agent ID 或名称" oninput="customAgentPage=1; renderCustomAgents()" style="width:240px;" />
+              <span class="muted-xs" style="margin-left:auto;">严格受 Sandbox 沙箱约束 · 可继承主控模型或单独覆盖</span>
+              <button type="button" class="btn primary sm" onclick="openCustomAgentDrawer()">+ 新建个性化 Agent</button>
+            </div>
+            <div class="df-table-wrap">
+              <table class="df-table">
+                <thead><tr><th>名称 / role_id</th><th>简称</th><th>工具权限档位</th><th>触发时机</th><th>执行模式 / 模型</th><th>状态</th><th class="act">操作</th></tr></thead>
+                <tbody id="customAgentsTableBody"></tbody>
+              </table>
+            </div>
+            <div id="customAgentsPager"></div>
           </div>
         </div>
 
         <div id="subtab-cfg-prompts" class="subtab-panel">
-          <div class="df-card pane full-pane">
+          <div class="df-card pane">
             <div class="pane-head">
               <div class="row-gap">
                 <h2>系统提示词版本</h2>
@@ -290,7 +651,7 @@
               </div>
               <div class="row-gap">
                 <input id="promptNote" type="text" placeholder="版本变更说明" style="width:180px;" />
-                <button class="btn primary xs" onclick="savePrompt()">以设计者身份启用新版</button>
+                <button class="btn primary sm" onclick="savePrompt()">以设计者身份启用新版</button>
               </div>
             </div>
             <div class="pane-scroll" style="display:flex;flex-direction:column;">
@@ -300,113 +661,81 @@
         </div>
 
         <div id="subtab-cfg-templates" class="subtab-panel">
-          <div class="df-card pane full-pane">
-            <div class="pane-head">
-              <div class="row-gap">
-                <h2>专职角色模板库</h2>
-                <select id="templateRoleSelect"></select>
-              </div>
-              <span class="muted-xs">独立单测门禁 · 入库不覆盖旧版本</span>
-            </div>
-            <div id="templateList" class="pane-scroll stack-xs"></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 5: NODES & SING-BOX -->
-      <section id="view-nodes" class="view">
-        <div class="split-nodes">
-          <div class="pane-col-left">
-            <div class="df-card pane">
-              <div class="pane-head">
-                <h2>URL 导入 sing-box 节点</h2>
-                <span id="singboxStatusBadge" class="pill">检查中</span>
-              </div>
-              <div class="pane-scroll">
-                <form id="importNodeForm" class="form-stack">
-                  <label>VLESS URL（单条或多行，凭据隔离存储）
-                    <textarea id="importNodeUris" rows="3" placeholder="vless://<uuid>@<host>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=...&fp=chrome&pbk=...&sid=...&type=tcp&headerType=none#Label" required></textarea>
-                  </label>
-                  <div class="row-gap">
-                    <select id="importNodeRole" style="flex:1;">
-                      <option value="relay">前置 / 直出节点 (relay)</option>
-                      <option value="exit">落地节点 (exit)</option>
-                    </select>
-                    <button type="submit" class="btn primary xs">导入</button>
-                    <button type="button" class="btn xs" onclick="reloadSingbox()">重载</button>
-                  </div>
-                </form>
-                <div id="singboxError" class="df-alert error hidden" style="margin-top:8px;"></div>
-              </div>
-            </div>
-
-            <div class="df-card pane">
-              <div class="pane-head"><h2>新建链式代理（detour）</h2></div>
-              <div class="pane-scroll">
-                <form id="chainNodeForm" class="form-stack">
-                  <label>前置节点 (relay)<select id="chainRelaySelect"></select></label>
-                  <label>落地节点 (exit)<select id="chainExitSelect"></select></label>
-                  <label>组合名称（可选）<input id="chainNodeName" type="text" placeholder="例如：HK_Relay → TW_Exit" /></label>
-                  <button type="submit" class="btn primary xs">创建链式组合</button>
-                </form>
-              </div>
-            </div>
-          </div>
-
           <div class="df-card pane">
-            <div class="pane-head">
-              <h2>执行节点池与浏览器/代理能力</h2>
-              <span class="muted-xs">已含云端真实有头 Google Chrome CDP 与本地无痕接入</span>
+            <div class="filter-bar">
+              <select id="templateRoleSelect"></select>
+              <select id="templateKindFilter" onchange="tplPage=1; renderTemplates()">
+                <option value="">全部类型</option>
+                <option value="basic">basic 基础模板</option>
+                <option value="composite">composite 组合模板</option>
+              </select>
+              <input id="templateSearchInput" type="search" placeholder="搜索模板名称或摘要" oninput="tplPage=1; renderTemplates()" style="flex:1;max-width:260px;" />
+              <span class="muted-xs" style="margin-left:auto;">独立单测门禁 · 入库不覆盖旧版本</span>
             </div>
-            <div id="nodesList" class="pane-scroll stack-xs"></div>
+            <div class="df-table-wrap">
+              <table class="df-table">
+                <thead><tr><th>模板名称</th><th>类型</th><th>最新版本</th><th>说明摘要</th><th>门禁状态</th></tr></thead>
+                <tbody id="templatesTableBody"></tbody>
+              </table>
+            </div>
+            <div id="templatesPager"></div>
           </div>
         </div>
       </section>
     </main>
   </div>
 
-  <!-- Right-side Detail Drawer (data-flow style) -->
-  <dialog id="pipeDrawer" class="df-drawer" aria-label="数据源详情">
-    <div class="drawer-head">
-      <h3 id="pipeDrawerTitle">数据源详情</h3>
-      <button type="button" class="btn xs" aria-label="关闭" onclick="document.getElementById('pipeDrawer').close()">
-        <svg class="ico mini" aria-hidden="true"><use href="#df-close"/></svg>
+  <!-- Workbench Composer Modal -->
+  <dialog id="wbComposerModal" class="wb-composer-modal">
+    <div class="wb-modal-head">
+      <div class="row-gap" style="min-width:0;">
+        <h3 id="wbComposerTitle">任务派发</h3>
+        <span id="wbOrchLockBadge" class="pill">开始前可选</span>
+      </div>
+      <button type="button" class="df-close" aria-label="关闭任务派发" onclick="closeWorkbenchComposerModal()">
+        <svg class="ico mini"><use href="#df-close"/></svg>
       </button>
     </div>
-    <div id="pipeDrawerBody" class="drawer-body"></div>
-  </dialog>
-
-  <!-- Aggregate Dashboard Modal -->
-  <dialog id="aggDialog" class="df-dialog" aria-label="大类聚合看板">
-    <div class="pane-head">
-      <h2 id="aggDialogTitle">大类聚合看板（仅消费已放行批次）</h2>
-      <div class="row-gap">
-        <button type="button" class="btn xs" onclick="loadAggregate('recruitment')">招聘职位</button>
-        <button type="button" class="btn xs" onclick="loadAggregate('news')">新闻快讯</button>
-        <button type="button" class="btn xs" onclick="document.getElementById('aggDialog').close()">关闭</button>
+    <form id="taskForm" class="wb-composer-form" autocomplete="off">
+      <div class="composer-orch-section">
+        <div class="composer-orch-head">
+          <span class="muted-xs" style="font-weight:600;">编排</span>
+          <div class="row-gap" style="gap:8px;">
+            <label class="inline-check muted-xs">
+              <input id="inUseLlm" type="checkbox" checked /><span>启用 LLM</span>
+            </label>
+            <button type="button" class="df-link-btn" onclick="closeWorkbenchComposerModal(); switchView('orchestrations')" title="前往编排设计器编辑提问模板">管理编排</button>
+          </div>
+        </div>
+        <select id="wbOrchSelect" aria-label="选择会话编排" onchange="onWorkbenchOrchChange(this.value)"></select>
+        <div id="wbOrchStepChips" class="wb-step-chips"></div>
       </div>
-    </div>
-    <div class="pane-scroll stack-sm">
-      <div id="aggregateCards" class="agg-grid"></div>
-      <pre id="aggregateBox" class="code-box">加载中...</pre>
-    </div>
-  </dialog>
-
-  <!-- Schedules Modal -->
-  <dialog id="schDialog" class="df-dialog" aria-label="定时任务">
-    <div class="pane-head">
-      <h2 id="schDialogTitle">定时任务（5 字段 Cron · UTC+8）</h2>
-      <button type="button" class="btn xs" onclick="document.getElementById('schDialog').close()">关闭</button>
-    </div>
-    <form id="scheduleForm" class="inline-bar">
-      <input id="schSource" type="text" value="demo_jobs" placeholder="source_id" style="width:140px;" required />
-      <input id="schCron" type="text" value="0 9 * * *" placeholder="0 9 * * *" style="width:110px;" required />
-      <input id="schName" type="text" placeholder="名称（可选）" style="flex:1;min-width:100px;" />
-      <button type="submit" class="btn primary xs">新建</button>
+      <div class="pane-scroll composer-body">
+        <div id="taskFields" class="task-fields"></div>
+        <pre id="targetPreview" class="code-box hidden"></pre>
+      </div>
+      <div class="composer-foot">
+        <div id="taskHint" class="muted-xs composer-hint"></div>
+        <div class="composer-actions">
+          <button type="button" id="previewTargetBtn" class="btn xs" onclick="previewTarget()">预览 target</button>
+          <button type="button" id="taskResetBtn" class="btn xs">清空</button>
+          <button type="button" class="btn xs" style="margin-left:auto;" onclick="closeWorkbenchComposerModal()">取消</button>
+          <button type="submit" id="intakeSubmitBtn" class="btn primary sm">提交到主会话</button>
+        </div>
+      </div>
     </form>
-    <div id="schedulesList" class="pane-scroll stack-xs"></div>
   </dialog>
 
+  <!-- Toast notification (popover="manual") -->
+  <div id="toast" class="toast" popover="manual">
+    <span class="df-symbol"></span>
+    <span role="status" aria-live="polite"></span>
+    <button type="button" class="df-close" aria-label="关闭提示" onclick="try{this.parentElement.hidePopover()}catch{this.parentElement.classList.remove('fallback-open')}">
+      <svg class="ico mini"><use href="#df-close"/></svg>
+    </button>
+  </div>
+
+  <script src="/assets/ui.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

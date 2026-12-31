@@ -18,6 +18,8 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
     parser.add_argument("--with-mock", action="store_true", help="Also start built-in fixture mock server & register sample sources")
+    parser.add_argument("--pg-dsn", default=None, help="Override PostgreSQL DSN (e.g. postgresql://user:pass@host:5432/db)")
+    parser.add_argument("--no-pg", action="store_true", help="Disable PostgreSQL backend and use local JSON fallback only")
     args = parser.parse_args()
 
     mock_srv = None
@@ -27,7 +29,19 @@ def main() -> None:
         mock_url = mock_srv.start()
         print(f"Fixture mock server listening on {mock_url}")
 
-    srv, service = create_server(ROOT, host=args.host, port=args.port, default_mock_base_url=mock_url)
+    srv, service = create_server(
+        ROOT,
+        host=args.host,
+        port=args.port,
+        default_mock_base_url=mock_url,
+        pg_dsn=args.pg_dsn,
+        enable_pg=False if args.no_pg else None,
+    )
+    db_st = service.get_db_status()
+    if db_st.get("connected"):
+        print(f"PostgreSQL connected ({db_st.get('dsn_source')}, v{db_st.get('server_version')}, {db_st.get('latency_ms')}ms)")
+    else:
+        print(f"PostgreSQL unavailable ({db_st.get('last_error') or db_st.get('dsn_source')}); using JSON fallback")
 
     # Only seed demo fixture packages when explicitly running with --with-mock
     if args.with_mock and not service.store.read().get("sources"):

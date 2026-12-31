@@ -1,0 +1,21 @@
+{
+  "domain": "general",
+  "name": "通用数据",
+  "description": "自定义或非特定行业的公开列表与结构化数据接口。",
+  "default_grain": "每条列表记录一行",
+  "default_key": ["source_id", "item_id"],
+  "default_scope": {"mode": "snapshot", "filter": "全部"},
+  "l0_envelope": {
+    "id": "<source_id>:<item_id>",
+    "url": "detail_url",
+    "title": "title"
+  },
+  "fields": {
+    "item_id": {"type": "string", "required": true, "aliases": ["id", "code", "key", "uid"]},
+    "title": {"type": "string", "required": false, "aliases": ["name", "title", "label", "标题"]}
+  },
+  "default_coverage": {"basis": "declared_total", "min_ratio": 0.95},
+  "default_health_rules": {"min_count": 1, "max_drop_ratio": 0.3, "max_missing_ratio": 0.15, "fail_on_zero_items": true},
+  "default_keywords": [],
+  "aggregate_dimensions": ["source_id", "title"]
+}

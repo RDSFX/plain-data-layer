@@ -1,6 +1,6 @@
 {
   "role": "js_reverse",
-  "active_version": "v2",
+  "active_version": "v3",
   "versions": [
     {
       "version": "v1",
@@ -17,6 +17,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-30T12:07:05.496Z",
       "note": "沉淀通用调用栈逆向与密文排查调试方法论"
+    },
+    {
+      "version": "v3",
+      "file": "v3.md",
+      "sha256": "4f723fc9aec726961d33f5493e5654dee2944a64b1514151f799e6b5266380b2",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T00:39:02.789Z",
+      "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
     }
   ]
 }

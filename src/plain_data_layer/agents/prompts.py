@@ -20,7 +20,10 @@ class PromptManager:
 
     def _role_dir(self, role: str) -> Path:
         if role not in AGENT_ROLES:
-            raise ValueError(f"Unknown agent role: {role}")
+            from .custom_agents import CustomAgentRegistry
+
+            if not CustomAgentRegistry(self.root).is_custom_role(role):
+                raise ValueError(f"Unknown agent role: {role}")
         return self.agents_dir / role
 
     def bootstrap_from_handoff(self, handoff_agents_dir: str | Path) -> None:

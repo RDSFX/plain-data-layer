@@ -1,6 +1,6 @@
 {
   "role": "probe",
-  "active_version": "v2",
+  "active_version": "v3",
   "versions": [
     {
       "version": "v1",
@@ -17,6 +17,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-30T12:51:28.398Z",
       "note": "Add SPA probe playbook & interactive/CSRF/proxy capabilities"
+    },
+    {
+      "version": "v3",
+      "file": "v3.md",
+      "sha256": "8680c776ea06406da371a810d0541093b8cbac6c6dfc7a444d2dd2bee3e78674",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T00:39:02.788Z",
+      "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
     }
   ]
 }

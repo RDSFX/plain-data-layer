@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -13,13 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from ..agents.config import load_llm_config, save_llm_config, validate_llm_config
+from ..agents.custom_agents import CustomAgentRegistry
+from ..agents.domain_fields import DomainFieldRegistry
+from ..agents.orchestrations import OrchestrationRegistry
 from ..agents.prompts import PromptManager
 from ..agents.templates import TemplateLibrary
 from ..agents.workbench import Workbench
 from ..runner.engine import replay, run
 from ..runner.packager import export_package_zip, verify_package_manifest
+from ..runner.pagination_scheduler import preview_source_pagination
 from ..runner.utils import read_json, read_jsonl, sha256_file, utc_now_iso
 from .cron import BEIJING, CronScheduler, next_cron
+from .pg_store import save_db_config
 from .singbox import SingBoxManager, make_node_id, next_free_port, parse_proxy_uris
 from .store import PlatformStore
 
@@ -40,12 +46,22 @@ def _strip_volatile_clean_fields(rows: list[dict[str, Any]]) -> list[dict[str, A
 class PlatformService:
     """Core platform operations adhering strictly to B-stage boundaries (A01-A20)."""
 
-    def __init__(self, project_root: str | Path, data_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        project_root: str | Path,
+        data_dir: str | Path | None = None,
+        *,
+        pg_dsn: str | None = None,
+        enable_pg: bool | None = None,
+    ) -> None:
         self.root = Path(project_root).resolve()
         self.data_dir = Path(data_dir).resolve() if data_dir else (self.root / "data")
-        self.store = PlatformStore(self.root, self.data_dir)
+        self.store = PlatformStore(self.root, self.data_dir, pg_dsn=pg_dsn, enable_pg=enable_pg)
         self.workbench = Workbench(self.root, self.data_dir)
         self.prompts = PromptManager(self.root)
+        self.custom_agents = CustomAgentRegistry(self.root)
+        self.domain_fields = DomainFieldRegistry(self.root, self.data_dir)
+        self.orchestrations = OrchestrationRegistry(self.root)
         self.templates = TemplateLibrary(self.root)
         self.singbox = SingBoxManager(self.data_dir)
         self.llm_config_path = self.root / "config" / "agents" / "llm.yaml"
@@ -118,7 +134,17 @@ class PlatformService:
                 )
             return src
 
-        return self.store.mutate(_mut)
+        reg_src = self.store.mutate(_mut)
+        if activate or ver_entry["status"] == "accepted":
+            try:
+                self.domain_fields.aggregate_domain(
+                    str(reg_src.get("domain") or "recruitment"),
+                    self.store.read().get("sources", {}),
+                    persist=True,
+                )
+            except Exception:
+                pass
+        return reg_src
 
     def switch_version(self, source_id: str, target_version: str, *, note: str = "") -> dict[str, Any]:
         """Switch active version (or rollback to older version). Does NOT mutate in-flight batches (A10)."""
@@ -207,6 +233,17 @@ class PlatformService:
                 baseline_dir = bmeta["batch_dir"]
 
         cfg = dict(run_cfg or {})
+        src_meta = st_snap.get("sources", {}).get(source_id, {})
+        if isinstance(src_meta.get("pagination_scheduling"), dict):
+            src_ps = src_meta["pagination_scheduling"]
+            if "pagination_scheduling" not in cfg:
+                cfg["pagination_scheduling"] = {
+                    k: v
+                    for k, v in src_ps.items()
+                    if k in ("min_parallel_pages", "request_delay_sec") and v is not None
+                }
+            if "page_nodes" not in cfg and isinstance(src_ps.get("page_nodes"), list) and src_ps["page_nodes"]:
+                cfg["page_nodes"] = list(src_ps["page_nodes"])
         enabled_nodes = [n for n in st_snap.get("nodes", []) if n.get("enabled")]
         if "proxy_url" not in cfg:
             site_json = Path(handle["package_dir"]) / "config" / "site.json"
@@ -248,6 +285,7 @@ class PlatformService:
             batch_rec = {
                 **result,
                 "pinned_version": handle["pinned_version"],
+                "pagination_decision": result.get("pagination_decision"),
                 "quality_summary": {
                     "exit_code": quality["exit_code"],
                     "gate_decision": quality["gate_decision"],
@@ -259,6 +297,7 @@ class PlatformService:
                     "source_missing": quality["source_missing"],
                     "clean_missing": quality["clean_missing"],
                     "changes": quality["changes"],
+                    "pagination_decision": result.get("pagination_decision"),
                 },
             }
             st["batches"][result["run_id"]] = batch_rec
@@ -268,7 +307,14 @@ class PlatformService:
             # B-stage boundary: NEVER automatically invoke Agent on alert!
             return batch_rec
 
-        return self.store.mutate(_commit)
+        committed = self.store.mutate(_commit)
+        try:
+            clean_rows = read_jsonl(Path(result["batch_dir"]) / "clean.jsonl")
+            domain = str(st_snap.get("sources", {}).get(source_id, {}).get("domain") or "")
+            self.store.ingest_clean_records(result["run_id"], source_id, domain, clean_rows)
+        except Exception:
+            pass
+        return committed
 
     def run_source(
         self,
@@ -336,7 +382,14 @@ class PlatformService:
             st_m["batches"][result["run_id"]] = rec
             return rec
 
-        return self.store.mutate(_commit)
+        committed = self.store.mutate(_commit)
+        try:
+            clean_rows = read_jsonl(Path(result["batch_dir"]) / "clean.jsonl")
+            domain = str(st.get("sources", {}).get(source_id, {}).get("domain") or "")
+            self.store.ingest_clean_records(result["run_id"], source_id, domain, clean_rows)
+        except Exception:
+            pass
+        return committed
 
     # ---------------- Dual-Entry Verification (A01, A02, B5) ----------------
     def dual_entry_verify(
@@ -458,9 +511,14 @@ class PlatformService:
         if not meta:
             raise KeyError(f"Batch not found: {run_id}")
         bdir = Path(meta["batch_dir"])
+        run_data = read_json(bdir / "run.json")
+        source_id = run_data.get("source_id", "")
+        repair_log_path = self.data_dir / "repair_logs" / f"{source_id}.json"
         return {
-            "run": read_json(bdir / "run.json"),
+            "run": run_data,
             "quality": read_json(bdir / "quality.json"),
+            "anomalies": read_json(bdir / "anomalies.json") if (bdir / "anomalies.json").exists() else None,
+            "repair_log": read_json(repair_log_path) if repair_log_path.exists() else None,
             "tasks": read_jsonl(bdir / "tasks.jsonl"),
             "attempts": read_jsonl(bdir / "attempts.jsonl"),
             "clean": read_jsonl(bdir / "clean.jsonl"),
@@ -499,11 +557,20 @@ class PlatformService:
             "raw_files": raw_snippets,
         }
 
-    def get_domain_aggregation(self, domain: str) -> dict[str, Any]:
+    def get_domain_aggregation(
+        self,
+        domain: str,
+        *,
+        page: int | None = None,
+        page_size: int = 10,
+        source_id: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]:
         """Aggregate ONLY released (active_batch_id with exit_code == 0) data for a domain."""
         st = self.store.read()
         records: list[dict[str, Any]] = []
         used_batches: list[dict[str, Any]] = []
+        run_ids: list[str] = []
         for sid, src in st["sources"].items():
             if src.get("domain") != domain:
                 continue
@@ -516,6 +583,7 @@ class PlatformService:
             bdir = Path(b["batch_dir"])
             rows = read_jsonl(bdir / "clean.jsonl")
             records.extend(rows)
+            run_ids.append(abid)
             used_batches.append(
                 {
                     "source_id": sid,
@@ -539,7 +607,7 @@ class PlatformService:
             for kw in r.get("keywords") or []:
                 by_keyword[str(kw)] = by_keyword.get(str(kw), 0) + 1
 
-        return {
+        out: dict[str, Any] = {
             "domain": domain,
             "used_batches": used_batches,
             "total_records": len(records),
@@ -550,6 +618,270 @@ class PlatformService:
             },
             "records": records,
         }
+        if page is not None:
+            pg_num = max(1, int(page))
+            ps = max(1, min(100, int(page_size)))
+            if self.store.pg.connected:
+                try:
+                    paged = self.store.pg.query_domain_records(
+                        domain, run_ids, source_id=source_id, q=q, page=pg_num, page_size=ps
+                    )
+                    out.update(paged)
+                    return out
+                except Exception:
+                    pass
+            filtered = records
+            if source_id:
+                filtered = [r for r in filtered if str(r.get("source_id") or "") == source_id]
+            if q:
+                ql = q.strip().lower()
+                filtered = [r for r in filtered if ql in json.dumps(r, ensure_ascii=False).lower()]
+            filtered.sort(key=lambda x: (str(x.get("source_id", "")), str(x.get("record_id", ""))))
+            total = len(filtered)
+            start = (pg_num - 1) * ps
+            out.update(
+                {
+                    "items": filtered[start : start + ps],
+                    "total": total,
+                    "page": pg_num,
+                    "page_size": ps,
+                    "total_pages": max(1, math.ceil(total / ps)) if total else 1,
+                }
+            )
+        return out
+
+    # ---------------- Paginated Queries (PGSQL SQL or In-Memory Fallback) ----------------
+    def list_batches_paginated(
+        self,
+        *,
+        source_id: str | None = None,
+        exit_code: int | None = None,
+        mode: str | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> dict[str, Any]:
+        pg_num = max(1, int(page))
+        ps = max(1, min(100, int(page_size)))
+        if self.store.pg.connected:
+            try:
+                res = self.store.pg.query_batches(
+                    source_id=source_id,
+                    exit_code=exit_code,
+                    mode=mode,
+                    q=q,
+                    page=pg_num,
+                    page_size=ps,
+                )
+                res["backend"] = "postgresql"
+                return res
+            except Exception:
+                pass
+
+        st = self.store.read()
+        all_batches = list(st.get("batches", {}).values())
+        stats = {
+            "total_batches": len(all_batches),
+            "ok_batches": sum(1 for b in all_batches if b.get("exit_code") == 0),
+            "warn_batches": sum(1 for b in all_batches if b.get("exit_code") == 2),
+            "fail_batches": sum(1 for b in all_batches if b.get("exit_code") == 3),
+            "total_records": sum(int((b.get("quality_summary") or {}).get("unique_records") or 0) for b in all_batches),
+        }
+        filtered = all_batches
+        if source_id:
+            filtered = [b for b in filtered if b.get("source_id") == source_id]
+        if exit_code is not None:
+            filtered = [b for b in filtered if b.get("exit_code") == int(exit_code)]
+        if mode:
+            filtered = [b for b in filtered if b.get("mode") == mode]
+        if q:
+            ql = q.strip().lower()
+            filtered = [
+                b
+                for b in filtered
+                if ql in str(b.get("run_id", "")).lower()
+                or ql in str(b.get("source_id", "")).lower()
+                or ql in str(b.get("batch_label", "")).lower()
+            ]
+        filtered.sort(key=lambda x: str(x.get("started_at", "")), reverse=True)
+        total = len(filtered)
+        start = (pg_num - 1) * ps
+        return {
+            "items": filtered[start : start + ps],
+            "total": total,
+            "page": pg_num,
+            "page_size": ps,
+            "total_pages": max(1, math.ceil(total / ps)) if total else 1,
+            "stats": stats,
+            "backend": "json_fallback",
+        }
+
+    def list_batch_records_paginated(
+        self,
+        run_id: str,
+        *,
+        anomalies_only: bool = False,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> dict[str, Any]:
+        pg_num = max(1, int(page))
+        ps = max(1, min(100, int(page_size)))
+        if self.store.pg.connected:
+            try:
+                res = self.store.pg.query_batch_records(
+                    run_id,
+                    anomalies_only=anomalies_only,
+                    q=q,
+                    page=pg_num,
+                    page_size=ps,
+                )
+                if res["total"] > 0 or not anomalies_only and not q:
+                    res["backend"] = "postgresql"
+                    return res
+            except Exception:
+                pass
+
+        st = self.store.read()
+        meta = st.get("batches", {}).get(run_id)
+        if not meta:
+            raise KeyError(f"Batch not found: {run_id}")
+        rows = read_jsonl(Path(meta["batch_dir"]) / "clean.jsonl")
+        anom_cnt = sum(1 for r in rows if (r.get("anomalies") or []))
+        filtered = rows
+        if anomalies_only:
+            filtered = [r for r in filtered if (r.get("anomalies") or [])]
+        if q:
+            ql = q.strip().lower()
+            filtered = [r for r in filtered if ql in json.dumps(r, ensure_ascii=False).lower()]
+        filtered.sort(key=lambda r: (0 if (r.get("anomalies") or []) else 1, str(r.get("record_id", ""))))
+        total = len(filtered)
+        start = (pg_num - 1) * ps
+        return {
+            "items": filtered[start : start + ps],
+            "total": total,
+            "page": pg_num,
+            "page_size": ps,
+            "total_pages": max(1, math.ceil(total / ps)) if total else 1,
+            "anomaly_count": anom_cnt,
+            "backend": "json_fallback",
+        }
+
+    # ---------------- Pagination Decision Preview & Config ----------------
+    def preview_pagination_decision(self, source_id: str) -> dict[str, Any]:
+        st = self.store.read()
+        src = st.get("sources", {}).get(source_id)
+        if not src:
+            raise KeyError(f"Source not found: {source_id}")
+        active_ver = src.get("active_version")
+        vinfo = (src.get("versions") or {}).get(active_ver) or {}
+        pkg_dir = Path(vinfo["package_dir"]) if vinfo.get("package_dir") else None
+        if not pkg_dir or not pkg_dir.exists():
+            raise FileNotFoundError(f"Active package missing for source: {source_id}")
+
+        site_cfg = read_json(pkg_dir / "config" / "site.json")
+        dispatch_cfg = read_json(pkg_dir / "config" / "dispatch.json")
+        target = read_json(pkg_dir / "target.json")
+        ps = dict(src.get("pagination_scheduling") or {})
+
+        http_nodes = [
+            n["node_id"]
+            for n in st.get("nodes", [])
+            if n.get("enabled") and ("http" in (n.get("capabilities") or ["http"]))
+        ]
+        bound = ps.get("page_nodes")
+        if isinstance(bound, list) and bound:
+            eff_nodes = [nid for nid in bound if nid in http_nodes] or http_nodes or ["local-direct"]
+        else:
+            eff_nodes = http_nodes or ["local-direct"]
+
+        preview = preview_source_pagination(
+            source_id=source_id,
+            site_cfg=site_cfg,
+            dispatch_cfg=dispatch_cfg,
+            target=target,
+            runs_dir=self.store.runs_dir / source_id,
+            nodes=eff_nodes,
+            scheduling=ps,
+        )
+        return {
+            "source_id": source_id,
+            "pagination_scheduling": ps,
+            "available_nodes": http_nodes,
+            "effective_nodes": eff_nodes,
+            "preview": preview,
+        }
+
+    def update_source_pagination_config(self, source_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        def _mut(st: dict[str, Any]) -> dict[str, Any]:
+            src = st.get("sources", {}).get(source_id)
+            if not src:
+                raise KeyError(f"Source not found: {source_id}")
+            cur = dict(src.get("pagination_scheduling") or {})
+            if "min_parallel_pages" in patch:
+                raw_min = patch["min_parallel_pages"]
+                if raw_min in (None, ""):
+                    cur.pop("min_parallel_pages", None)
+                else:
+                    val = int(raw_min)
+                    if val < 1:
+                        raise ValueError("min_parallel_pages 必须为正整数。")
+                    cur["min_parallel_pages"] = val
+            if "request_delay_sec" in patch:
+                raw_delay = patch["request_delay_sec"]
+                if raw_delay in (None, ""):
+                    cur.pop("request_delay_sec", None)
+                else:
+                    dval = float(raw_delay)
+                    if dval < 0 or dval > 60:
+                        raise ValueError("request_delay_sec 必须在 0 到 60 秒之间。")
+                    cur["request_delay_sec"] = round(dval, 2)
+            if "page_nodes" in patch:
+                raw_nodes = patch["page_nodes"]
+                if raw_nodes is None or raw_nodes == []:
+                    cur.pop("page_nodes", None)
+                elif isinstance(raw_nodes, list):
+                    valid_ids = {n["node_id"] for n in st.get("nodes", []) if n.get("enabled")}
+                    cleaned = []
+                    for nid in raw_nodes:
+                        s = str(nid).strip()
+                        if s and s in valid_ids and s not in cleaned:
+                            cleaned.append(s)
+                    if len(cleaned) > 8:
+                        raise ValueError("单源最多绑定 8 个分页出口节点。")
+                    if cleaned:
+                        cur["page_nodes"] = cleaned
+                    else:
+                        cur.pop("page_nodes", None)
+                else:
+                    raise ValueError("page_nodes 必须为节点 ID 数组。")
+            src["pagination_scheduling"] = cur
+            return cur
+
+        self.store.mutate(_mut)
+        return self.preview_pagination_decision(source_id)
+
+    # ---------------- PostgreSQL Management ----------------
+    def get_db_status(self) -> dict[str, Any]:
+        return self.store.db_status()
+
+    def test_db_connection(self, cfg_override: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.store.pg.test_connection(cfg_override)
+
+    def update_db_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        saved = save_db_config(self.store.pg.config_path, updates)
+        self.store.pg._enabled_flag = bool(saved.get("enabled", True))
+        connected = self.store.pg.probe(force=True)
+        if connected:
+            self.store._bootstrap_pg()
+        return self.store.db_status()
+
+    def sync_local_to_pg(self) -> dict[str, Any]:
+        if not self.store.pg.probe(force=True):
+            raise RuntimeError(self.store.pg.status().get("last_error") or "PostgreSQL 无法连接")
+        disk_state = read_json(self.store.state_file)
+        summary = self.store.pg.sync_from_disk(disk_state, self.store.runs_dir, self.data_dir / "sessions")
+        return {"synced": summary, "database": self.store.db_status()}
 
     # ---------------- Manual Revision (A09) ----------------
     def initiate_manual_revision(
@@ -758,6 +1090,28 @@ class PlatformService:
         self.store.mutate(lambda st: st["schedules"].append(sched))
         return sched
 
+    def toggle_schedule(self, schedule_id: str, enabled: bool) -> dict[str, Any]:
+        def _mut(st: dict[str, Any]) -> dict[str, Any]:
+            for s in st.get("schedules", []):
+                if s["schedule_id"] == schedule_id:
+                    s["enabled"] = bool(enabled)
+                    if s["enabled"]:
+                        s["next_run_at"] = next_cron(s["cron"], datetime.now(BEIJING)).isoformat()
+                    return s
+            raise KeyError(f"Schedule not found: {schedule_id}")
+
+        return self.store.mutate(_mut)
+
+    def delete_schedule(self, schedule_id: str) -> dict[str, Any]:
+        def _mut(st: dict[str, Any]) -> dict[str, Any]:
+            scheds = st.get("schedules", [])
+            if not any(s["schedule_id"] == schedule_id for s in scheds):
+                raise KeyError(f"Schedule not found: {schedule_id}")
+            st["schedules"] = [s for s in scheds if s["schedule_id"] != schedule_id]
+            return {"deleted": schedule_id}
+
+        return self.store.mutate(_mut)
+
     def _trigger_schedule(self, sched: dict[str, Any]) -> None:
         res = self.run_source(sched["source_id"], mode="run")
         nxt = next_cron(sched["cron"], datetime.now(BEIJING))
@@ -773,25 +1127,53 @@ class PlatformService:
         self.store.mutate(_upd)
 
     def get_llm_status(self) -> dict[str, Any]:
-        cfg = load_llm_config(self.llm_config_path)
-        val = validate_llm_config(cfg)
+        extras = self.custom_agents.list_agents()
+        cfg = load_llm_config(self.llm_config_path, extra_roles=extras)
+        val = validate_llm_config(cfg, custom_agents=extras)
         val["config_file"] = str(self.llm_config_path.relative_to(self.root).as_posix())
         return val
 
     def update_llm_config(self, updates: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        val = save_llm_config(self.llm_config_path, updates)
+        extras = self.custom_agents.list_agents()
+        val = save_llm_config(self.llm_config_path, updates, extra_roles=extras)
         val["config_file"] = str(self.llm_config_path.relative_to(self.root).as_posix())
         return val
 
+    def get_domain_schema_profile(self, domain: str, *, refresh: bool = False) -> dict[str, Any]:
+        return self.domain_fields.get_domain_profile(
+            domain,
+            self.store.read().get("sources", {}),
+            refresh=refresh,
+        )
+
+    def list_domain_schema_profiles(self, *, refresh: bool = False) -> list[dict[str, Any]]:
+        return self.domain_fields.list_domain_profiles(
+            self.store.read().get("sources", {}),
+            refresh=refresh,
+        )
+
     def get_pipeline_overview(self) -> dict[str, Any]:
         st = self.store.read()
+        domain_names: dict[str, str] = {
+            "recruitment": "招聘职位",
+            "news": "新闻快讯",
+        }
+        domains_dir = self.root / "config" / "domains"
+        if domains_dir.exists():
+            for df_path in sorted(domains_dir.glob("*.json")):
+                try:
+                    dd = read_json(df_path)
+                    if isinstance(dd, dict) and dd.get("domain") and dd.get("name"):
+                        domain_names[str(dd["domain"])] = str(dd["name"])
+                except Exception:
+                    pass
         domains_map: dict[str, dict[str, Any]] = {
-            "recruitment": {"domain": "recruitment", "name": "招聘职位", "sources": []},
-            "news": {"domain": "news", "name": "新闻快讯", "sources": []},
+            "recruitment": {"domain": "recruitment", "name": domain_names["recruitment"], "sources": []},
+            "news": {"domain": "news", "name": domain_names["news"], "sources": []},
         }
         for sid, src in st["sources"].items():
             dom = src.get("domain", "recruitment")
-            domains_map.setdefault(dom, {"domain": dom, "name": dom, "sources": []})
+            domains_map.setdefault(dom, {"domain": dom, "name": domain_names.get(dom, dom), "sources": []})
             source_batches = [
                 b for b in st["batches"].values() if b.get("source_id") == sid
             ]
@@ -806,12 +1188,25 @@ class PlatformService:
                     "recent_batches": source_batches[:10],
                 }
             )
+        domain_entries = list(domains_map.values())
+        sources_all = st.get("sources", {})
+        for entry in domain_entries:
+            try:
+                prof = self.domain_fields.get_domain_profile(entry["domain"], sources_all, refresh=False)
+                c_fields = list(prof.get("common_fields") or [])
+                entry["common_fields_count"] = len(c_fields)
+                entry["common_fields"] = c_fields
+            except Exception:
+                entry["common_fields_count"] = 0
+                entry["common_fields"] = []
         return {
             "server_time": utc_now_iso(),
-            "domains": list(domains_map.values()),
+            "domains": domain_entries,
+            "total_batches": len(st.get("batches", {})),
             "nodes": st.get("nodes", []),
             "singbox": self.singbox.status(),
             "schedules": st.get("schedules", []),
             "in_flight": list(st.get("in_flight", {}).values()),
             "agent_invocations": st.get("agent_invocations", []),
+            "database": self.get_db_status(),
         }

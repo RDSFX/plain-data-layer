@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: plain-data-layer-postgres
+    restart: unless-stopped
+    ports:
+      - "${PDL_PG_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: plain_data_layer
+      POSTGRES_USER: pdl
+      POSTGRES_PASSWORD: pdl_local_dev
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pdl -d plain_data_layer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

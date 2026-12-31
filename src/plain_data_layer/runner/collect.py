@@ -20,8 +20,12 @@ from urllib.parse import urlencode
 from .cdp_runtime import collect_mokahr_pages
 from .crypto_decrypt import decrypt_response_body, fetch_html_init_data
 from .diagnostics import classify_http_response
+from .pagination_scheduler import PaginationScheduler, compute_actual_metrics
 from .utils import (
     extract_embedded_json,
+    extract_html_table_rows,
+    extract_item_id,
+    parse_json_or_jsonp,
     read_dotted_path,
     redact_dict,
     redact_url,
@@ -181,11 +185,31 @@ def parse_list_response(
     first_format = site_cfg.get("first_page_format", "json")
     selector = site_cfg.get("selector", "script#jobs")
 
+    if first_format == "html_table":
+        rows = extract_html_table_rows(raw_text)
+        if not rows:
+            raise CollectorError("parse_error", "No valid HTML table rows (>=2) extracted")
+        return {
+            "items": rows,
+            "declared_total": None,
+            "has_next": False,
+            "next_cursor": None,
+            "raw_data": {"items": rows},
+        }
+
     try:
-        if is_first and first_format == "embedded_json":
+        use_embedded = (
+            first_format == "embedded_json"
+            and (
+                is_first
+                or site_cfg.get("page_format") == "embedded_json"
+                or raw_text.lstrip().startswith("<")
+            )
+        )
+        if use_embedded:
             data = extract_embedded_json(raw_text, selector)
         else:
-            data = json.loads(raw_text)
+            data = parse_json_or_jsonp(raw_text)
     except Exception as exc:
         raise CollectorError("parse_error", f"Failed to parse response body: {exc}") from exc
 
@@ -229,7 +253,7 @@ def parse_detail_response(raw_text: str, http_status: int) -> dict[str, Any]:
             stop_retry=diag["stop_retry"],
         )
     try:
-        data = json.loads(raw_text)
+        data = parse_json_or_jsonp(raw_text)
     except Exception as exc:
         raise CollectorError("parse_error", f"Failed to parse detail JSON: {exc}") from exc
     if not isinstance(data, dict):
@@ -318,17 +342,15 @@ class TaskLedger:
 
         new_detail_tasks: list[dict[str, Any]] = []
         for row_idx, item in enumerate(parsed["items"], start=1):
-            raw_id = None
-            if isinstance(item, dict):
-                _, raw_id = read_dotted_path(item, id_field)
+            raw_id = extract_item_id(item, id_field)
             location = f"{parent_id}:row{row_idx}"
-            rec_id = f"{source_id}:{raw_id}" if (raw_id is not None and str(raw_id).strip()) else None
+            rec_id = f"{source_id}:{raw_id}" if raw_id else None
             with self._lock:
                 self.records.append(
                     {
                         "record_id": rec_id,
                         "source_id": source_id,
-                        "business_id": str(raw_id).strip() if raw_id is not None else None,
+                        "business_id": raw_id,
                         "kind": "list",
                         "task_id": parent_id,
                         "attempt_id": attempt_id,
@@ -337,8 +359,8 @@ class TaskLedger:
                         "payload": item,
                     }
                 )
-            if details_required and raw_id is not None and str(raw_id).strip():
-                job_id = str(raw_id).strip()
+            if details_required and raw_id:
+                job_id = raw_id
                 # Stable detail task ID: D01 for J01 when Jxx pattern, else D_<id>
                 if job_id.startswith("J") and job_id[1:].isdigit():
                     detail_task_id = f"{detail_prefix}{job_id[1:]}"
@@ -416,7 +438,9 @@ def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dic
             ep = eff_cfg.get("start_endpoint", "/open")
             return f"{base_url}{ep}"
         if "cursor" in t_in:
-            ep = eff_cfg.get("cursor_endpoint", "/api/list")
+            ep = eff_cfg.get("cursor_endpoint", eff_cfg.get("page_endpoint", "/api/list"))
+            if str(eff_cfg.get("http_method", "GET")).upper() == "POST" and eff_cfg.get("cursor_body_key"):
+                return f"{base_url}{ep}"
             param = eff_cfg.get("cursor_param", "cursor")
             sep = "&" if "?" in ep else "?"
             return f"{base_url}{ep}{sep}{urlencode({param: t_in['cursor']})}"
@@ -522,14 +546,39 @@ def run_collection(
     if run_cfg.get("auth_header_value"):
         headers["Authorization"] = run_cfg["auth_header_value"]
 
+    pag_sched_cfg = dict(run_cfg.get("pagination_scheduling") or site_cfg.get("pagination_scheduling") or {})
+    delay_sec = float(pag_sched_cfg.get("request_delay_sec") or site_cfg.get("request_delay_sec") or 0.0)
+    req_page_nodes = run_cfg.get("page_nodes")
+    if isinstance(req_page_nodes, list) and req_page_nodes:
+        allowed_set = set(node_ids)
+        bound = [str(n) for n in req_page_nodes if str(n) in allowed_set]
+        if bound:
+            node_ids = bound
+    has_csrf_cfg = bool(site_cfg.get("csrf_handshake"))
+    pag_mode_cfg = str(site_cfg.get("pagination", {}).get("mode", "cursor"))
+    scope_mode_cfg = str((target.get("scope") or {}).get("mode", "snapshot"))
+    pag_independent = (
+        pag_mode_cfg in ("page", "offset_auto")
+        and site_cfg.get("collection_mode") != "mokahr_cdp"
+        and scope_mode_cfg != "window"
+    )
+    pag_scheduler = PaginationScheduler(
+        source_id=str(target.get("source_id") or "unknown"),
+        runs_dir=batch_dir.parent,
+        nodes=tuple(node_ids),
+        scheduling=pag_sched_cfg,
+        independent=pag_independent,
+    )
+
     actual_dispatch = {
-        "list_mode": site_cfg.get("pagination", {}).get("mode", "cursor"),
-        "list_parallelism": 1 if site_cfg.get("pagination", {}).get("mode", "cursor") == "cursor" else list_parallelism,
+        "list_mode": pag_mode_cfg,
+        "list_parallelism": 1 if pag_mode_cfg == "cursor" else list_parallelism,
         "details_parallelism": max(1, details_parallelism),
         "nodes": node_ids,
         "fallback_to_local": fallback_used,
         "detail_timeout_retries": timeout_retries,
         "retry_invalid_response": invalid_retries,
+        "delay_sec": delay_sec,
     }
 
     # Optional reset signal for mock test station
@@ -643,6 +692,16 @@ def run_collection(
         actual_dispatch["list_mode"] = "mokahr_cdp_serial"
         actual_dispatch["list_parallelism"] = 1
         actual_dispatch["details_parallelism"] = 1
+        pag_scheduler.decide("default", completed_pages_cdp, delay_sec=delay_sec, dependent=True)
+        pag_scheduler.record_actual(
+            "default",
+            compute_actual_metrics(
+                ledger.attempts,
+                expected_total=declared_total_cdp,
+                unique_count=len({r["record_id"] for r in ledger.records if r.get("record_id")}),
+                pages=completed_pages_cdp,
+            ),
+        )
         return {
             "completed": all_ok,
             "execution_error": execution_error_cdp,
@@ -653,6 +712,7 @@ def run_collection(
             "invalid_responses": 0,
             "edges": ledger.edges,
             "actual_dispatch": actual_dispatch,
+            "pagination_decision": pag_scheduler.result(),
         }
 
     stats_lock = threading.Lock()
@@ -718,39 +778,52 @@ def run_collection(
         if csrf_method == "POST" and "content-type" not in {k.lower() for k in csrf_hdrs}:
             csrf_hdrs["Content-Type"] = "application/json"
         csrf_body = json.dumps(csrf_cfg.get("body") or {}).encode("utf-8") if csrf_method == "POST" else None
-        try:
-            st_c, _, text_c = _http_fetch(
-                csrf_url,
-                headers=csrf_hdrs,
-                timeout_sec=timeout_sec,
-                proxy_url=run_cfg.get("proxy_url"),
-                method=csrf_method,
-                body_bytes=csrf_body,
-                cookie_jar=session_cookie_jar,
-            )
-            tok = None
-            if st_c == 200 and csrf_cfg.get("token_path"):
-                try:
-                    jc = json.loads(text_c)
-                    ok_t, tv = read_dotted_path(jc, str(csrf_cfg["token_path"]))
-                    if ok_t and tv:
-                        tok = str(tv)
-                except Exception:
-                    pass
-            if not tok and csrf_cfg.get("cookie_name"):
-                for ck in session_cookie_jar:
-                    if ck.name == csrf_cfg["cookie_name"]:
-                        tok = ck.value
-                        break
-            if tok and csrf_cfg.get("header_name"):
-                csrf_headers[str(csrf_cfg["header_name"])] = tok
-            if tok and csrf_cfg.get("query_param"):
-                csrf_query_params[str(csrf_cfg["query_param"])] = tok
-        except Exception as exc:
-            err_msg = f"CSRF handshake failed ({csrf_url}): {exc}"
+        csrf_last_exc: Exception | None = None
+        for csrf_try in range(2):
+            try:
+                st_c, _, text_c = _http_fetch(
+                    csrf_url,
+                    headers=csrf_hdrs,
+                    timeout_sec=max(timeout_sec, 12.0),
+                    proxy_url=run_cfg.get("proxy_url"),
+                    method=csrf_method,
+                    body_bytes=csrf_body,
+                    cookie_jar=session_cookie_jar,
+                )
+                tok = None
+                if st_c == 200 and csrf_cfg.get("token_path"):
+                    try:
+                        jc = json.loads(text_c)
+                        ok_t, tv = read_dotted_path(jc, str(csrf_cfg["token_path"]))
+                        if ok_t and tv:
+                            tok = str(tv)
+                    except Exception:
+                        pass
+                if not tok and csrf_cfg.get("cookie_name"):
+                    for ck in session_cookie_jar:
+                        if ck.name == csrf_cfg["cookie_name"]:
+                            tok = ck.value
+                            break
+                if tok and csrf_cfg.get("header_name"):
+                    csrf_headers[str(csrf_cfg["header_name"])] = tok
+                if tok and csrf_cfg.get("query_param"):
+                    csrf_query_params[str(csrf_cfg["query_param"])] = tok
+                csrf_last_exc = None
+                break
+            except TimeoutError as exc:
+                csrf_last_exc = exc
+                if csrf_try == 0:
+                    time.sleep(1.5)
+                    continue
+            except Exception as exc:
+                csrf_last_exc = exc
+                break
+        if csrf_last_exc is not None:
+            err_msg = f"CSRF handshake failed ({csrf_url}): {csrf_last_exc}"
             write_jsonl(batch_dir / "tasks.jsonl", [])
             write_jsonl(batch_dir / "attempts.jsonl", [])
             write_jsonl(batch_dir / "records.jsonl", [])
+            pag_scheduler.decide("default", None, delay_sec=delay_sec, dependent=True)
             return {
                 "completed": False,
                 "execution_error": {"category": "csrf_error", "message": err_msg},
@@ -761,6 +834,7 @@ def run_collection(
                 "invalid_responses": 0,
                 "edges": [],
                 "actual_dispatch": actual_dispatch,
+                "pagination_decision": pag_scheduler.result(),
             }
 
     def pick_node() -> str:
@@ -769,10 +843,12 @@ def run_collection(
             node_rr["i"] += 1
             return nid
 
-    def execute_single_task(task: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    def execute_single_task(task: dict[str, Any], *, forced_node_id: str | None = None) -> tuple[bool, dict[str, Any] | None]:
         """Run one logical task with configured retries. Returns (ok, parsed_result)."""
         t_id = task["task_id"]
         t_type = task["task_type"]
+        vi_val = (task.get("input") or {}).get("variant_index")
+        t_channel = f"V{int(vi_val) + 1}" if vi_val is not None else "default"
         url = _build_task_url(task, site_cfg, run_cfg)
         if csrf_query_params:
             sep = "&" if "?" in url else "?"
@@ -788,11 +864,13 @@ def run_collection(
         while True:
             attempt_no += 1
             attempt_id = f"{t_id}:attempt{attempt_no}"
-            node_id = pick_node()
+            node_id = forced_node_id if (forced_node_id and forced_node_id in node_ids) else pick_node()
             started_at = utc_now_iso()
+            start_ms = round(time.time() * 1000, 1)
             t0 = time.monotonic()
             http_status = None
             raw_rel_path = None
+            response_bytes = 0
             status = "error"
             err_cat = None
             err_msg = None
@@ -816,7 +894,8 @@ def run_collection(
                 req_body_bytes = None
                 if req_method == "POST" and t_type == "list":
                     body_tpl = copy.deepcopy(eff_cfg.get("request_body_template") or {})
-                    pno = int(task.get("input", {}).get("page", 1))
+                    t_in = task.get("input") or {}
+                    pno = int(t_in.get("page", 1))
                     def _set_nested(d: dict[str, Any], key_path: str, val: Any) -> None:
                         parts = key_path.split(".")
                         cur: Any = d
@@ -825,15 +904,25 @@ def run_collection(
                                 cur[p] = {}
                             cur = cur[p]
                         cur[parts[-1]] = val
-                    if eff_cfg.get("page_body_key"):
+                    if "cursor" in t_in and eff_cfg.get("cursor_body_key"):
+                        _set_nested(body_tpl, str(eff_cfg["cursor_body_key"]), t_in["cursor"])
+                    elif eff_cfg.get("page_body_key"):
                         page_base = int(eff_cfg.get("page_base", 1))
                         _set_nested(body_tpl, str(eff_cfg["page_body_key"]), page_base + pno - 1)
                     elif eff_cfg.get("offset_body_key"):
                         step = int(eff_cfg.get("offset_step", 20))
                         _set_nested(body_tpl, str(eff_cfg["offset_body_key"]), (pno - 1) * step)
-                    req_body_bytes = json.dumps(body_tpl, ensure_ascii=False).encode("utf-8")
-                    if "content-type" not in {k.lower() for k in req_headers}:
-                        req_headers["Content-Type"] = "application/json"
+                    ctype_hdr = next((str(v).lower() for k, v in req_headers.items() if k.lower() == "content-type"), "")
+                    is_form = eff_cfg.get("body_format") == "form" or "application/x-www-form-urlencoded" in ctype_hdr
+                    if is_form:
+                        flat_pairs = [(str(k), "" if v is None else str(v)) for k, v in body_tpl.items()]
+                        req_body_bytes = urlencode(flat_pairs).encode("utf-8")
+                        if "content-type" not in {k.lower() for k in req_headers}:
+                            req_headers["Content-Type"] = "application/x-www-form-urlencoded"
+                    else:
+                        req_body_bytes = json.dumps(body_tpl, ensure_ascii=False).encode("utf-8")
+                        if "content-type" not in {k.lower() for k in req_headers}:
+                            req_headers["Content-Type"] = "application/json"
                 elif req_method == "POST" and t_type == "detail":
                     dtpl = dict(site_cfg.get("detail_body_template") or {})
                     det_id = str(task.get("input", {}).get("id", ""))
@@ -852,6 +941,7 @@ def run_collection(
                     body_bytes=req_body_bytes,
                     cookie_jar=session_cookie_jar,
                 )
+                response_bytes = len(body.encode("utf-8", errors="replace"))
                 if http_status == 200 and isinstance(decrypt_cfg, dict):
                     try:
                         body = decrypt_response_body(body, decrypt_cfg, cached_iv=cached_iv)
@@ -886,15 +976,22 @@ def run_collection(
                 err_msg = str(exc)
 
             duration_ms = int((time.monotonic() - t0) * 1000)
+            end_ms = round(time.time() * 1000, 1)
             finished_at = utc_now_iso()
             attempt_rec = {
                 "attempt_id": attempt_id,
                 "task_id": t_id,
+                "kind": t_type,
+                "channel": t_channel,
+                "page_index": task.get("page_index"),
                 "attempt_no": attempt_no,
                 "node_id": node_id,
                 "started_at": started_at,
                 "finished_at": finished_at,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
                 "duration_ms": duration_ms,
+                "response_bytes": response_bytes,
                 "http_status": http_status,
                 "status": status,
                 "error_category": err_cat,
@@ -978,8 +1075,10 @@ def run_collection(
         for p1_task in registered_seeds:
             vi = p1_task["input"].get("variant_index")
             prefix = f"V{int(vi) + 1}_" if vi is not None else ""
-            ok1, parsed1 = execute_single_task(p1_task)
+            ch_name = f"V{int(vi) + 1}" if vi is not None else "default"
+            ok1, parsed1 = execute_single_task(p1_task, forced_node_id=node_ids[0])
             if not ok1 or parsed1 is None:
+                pag_scheduler.decide(ch_name, None, delay_sec=delay_sec, dependent=has_csrf_cfg)
                 execution_error = {
                     "category": p1_task["error_category"] or "request_error",
                     "message": p1_task["error_message"] or f"List task {p1_task['task_id']} failed",
@@ -1011,6 +1110,16 @@ def run_collection(
             else:
                 total_pages = None  # Unknown total: walk serially until empty or short page
 
+            p1_att = next((a for a in ledger.attempts if a["attempt_id"] == p1_task.get("selected_attempt_id")), None)
+            dec = pag_scheduler.decide(
+                ch_name,
+                total_pages,
+                first=p1_att,
+                delay_sec=delay_sec,
+                dependent=has_csrf_cfg,
+            )
+            actual_dispatch["list_parallelism"] = max(actual_dispatch["list_parallelism"], dec.window_size)
+
             if total_pages is not None:
                 rem_tasks: list[dict[str, Any]] = []
                 for pno in range(2, total_pages + 1):
@@ -1028,27 +1137,38 @@ def run_collection(
                     rem_tasks.append(pt)
 
                 if rem_tasks:
-                    if list_workers > 1:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=list_workers) as pool:
-                            futs = {pool.submit(execute_single_task, pt): pt for pt in rem_tasks}
-                            for fut in concurrent.futures.as_completed(futs):
-                                pt = futs[fut]
-                                ok_p, parsed_p = fut.result()
-                                if not ok_p or parsed_p is None:
-                                    execution_error = {
-                                        "category": pt["error_category"] or "request_error",
-                                        "message": pt["error_message"] or f"List task {pt['task_id']} failed",
-                                    }
-                                    continue
-                                with stats_lock:
-                                    stats["completed_pages"] += 1
-                                exp_p = ledger.expand_list_result(
-                                    pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
-                                )
-                                detail_queue.extend(exp_p["new_detail_tasks"])
+                    wave_w = dec.window_size
+                    if wave_w > 1:
+                        for w_start in range(0, len(rem_tasks), wave_w):
+                            wave = rem_tasks[w_start : w_start + wave_w]
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                                futs = {}
+                                for w_idx, pt in enumerate(wave):
+                                    if delay_sec > 0 and w_idx > 0:
+                                        time.sleep(delay_sec)
+                                    futs[pool.submit(execute_single_task, pt, forced_node_id=node_ids[w_idx % len(node_ids)])] = pt
+                                for fut in concurrent.futures.as_completed(futs):
+                                    pt = futs[fut]
+                                    ok_p, parsed_p = fut.result()
+                                    if not ok_p or parsed_p is None:
+                                        execution_error = {
+                                            "category": pt["error_category"] or "request_error",
+                                            "message": pt["error_message"] or f"List task {pt['task_id']} failed",
+                                        }
+                                        continue
+                                    with stats_lock:
+                                        stats["completed_pages"] += 1
+                                    exp_p = ledger.expand_list_result(
+                                        pt, pt["selected_attempt_id"], parsed_p, site_cfg, target, visited_cursors
+                                    )
+                                    detail_queue.extend(exp_p["new_detail_tasks"])
+                            if delay_sec > 0 and (w_start + wave_w) < len(rem_tasks):
+                                time.sleep(delay_sec)
                     else:
                         for pt in rem_tasks:
-                            ok_p, parsed_p = execute_single_task(pt)
+                            if delay_sec > 0:
+                                time.sleep(delay_sec)
+                            ok_p, parsed_p = execute_single_task(pt, forced_node_id=node_ids[0])
                             if not ok_p or parsed_p is None:
                                 execution_error = {
                                     "category": pt["error_category"] or "request_error",
@@ -1063,11 +1183,13 @@ def run_collection(
             elif len(p1_items) >= step:
                 # Serial auto-exhaustion when API omits declared_total
                 seen_v_ids = {
-                    str(read_dotted_path(it, site_cfg.get("item_id_field", "id"))[1])
+                    rid
                     for it in p1_items
-                    if isinstance(it, dict)
+                    if (rid := extract_item_id(it, site_cfg.get("item_id_field", "id")))
                 }
                 for pno in range(2, max_pages + 1):
+                    if delay_sec > 0:
+                        time.sleep(delay_sec)
                     t_in = {"page": pno}
                     if vi is not None:
                         t_in["variant_index"] = vi
@@ -1079,7 +1201,7 @@ def run_collection(
                         discovery_ref=f"{p1_task['task_id']}:auto",
                         page_index=pno,
                     )
-                    ok_p, parsed_p = execute_single_task(pt)
+                    ok_p, parsed_p = execute_single_task(pt, forced_node_id=node_ids[0])
                     if not ok_p or parsed_p is None:
                         execution_error = {
                             "category": pt["error_category"] or "request_error",
@@ -1091,9 +1213,9 @@ def run_collection(
                     if not p_items:
                         break
                     cur_ids = {
-                        str(read_dotted_path(it, site_cfg.get("item_id_field", "id"))[1])
+                        rid
                         for it in p_items
-                        if isinstance(it, dict)
+                        if (rid := extract_item_id(it, site_cfg.get("item_id_field", "id")))
                     }
                     if cur_ids and cur_ids.issubset(seen_v_ids):
                         break
@@ -1104,6 +1226,18 @@ def run_collection(
                     detail_queue.extend(exp_p["new_detail_tasks"])
                     if len(p_items) < step:
                         break
+
+            ch_atts = [a for a in ledger.attempts if a.get("kind") == "list" and a.get("channel") == ch_name]
+            ch_ids = {r["record_id"] for r in ledger.records if r.get("kind") == "list" and r.get("record_id") and str(r.get("task_id", "")).startswith(prefix)}
+            pag_scheduler.record_actual(
+                ch_name,
+                compute_actual_metrics(
+                    ch_atts,
+                    expected_total=v_total,
+                    unique_count=len(ch_ids),
+                    pages=sum(1 for a in ch_atts if a.get("status") == "ok"),
+                ),
+            )
 
         if any_declared:
             stats["declared_total"] = total_sum
@@ -1185,6 +1319,24 @@ def run_collection(
     write_jsonl(batch_dir / "records.jsonl", ledger.records)
 
     all_tasks_ok = all(t["status"] == "completed" for t in ordered_tasks) and execution_error is None
+    if not pag_scheduler.decisions:
+        pag_scheduler.decide(
+            "default",
+            stats["completed_pages"] or len(registered_seeds),
+            delay_sec=delay_sec,
+            dependent=has_csrf_cfg or pagination_mode == "cursor",
+        )
+        list_atts = [a for a in ledger.attempts if a.get("kind") == "list"]
+        list_ids = {r["record_id"] for r in ledger.records if r.get("kind") == "list" and r.get("record_id")}
+        pag_scheduler.record_actual(
+            "default",
+            compute_actual_metrics(
+                list_atts,
+                expected_total=stats["declared_total"],
+                unique_count=len(list_ids),
+                pages=stats["completed_pages"],
+            ),
+        )
     return {
         "completed": all_tasks_ok,
         "execution_error": execution_error,
@@ -1195,4 +1347,5 @@ def run_collection(
         "invalid_responses": stats["invalid_responses"],
         "edges": ledger.edges,
         "actual_dispatch": actual_dispatch,
+        "pagination_decision": pag_scheduler.result(),
     }

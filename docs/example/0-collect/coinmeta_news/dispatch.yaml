@@ -1,4 +1,0 @@
-version: 1
-source_id: coinmeta_news
-route:
-  mode: direct

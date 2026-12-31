@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -420,4 +422,155 @@ def run_inspect(
         "changes": changes_summary,
     }
     write_json(batch_dir / "quality.json", quality)
+    anomalies_bundle = build_anomaly_bundle(
+        source_id=source_id,
+        run_id=batch_dir.name,
+        primary_id_field=primary_id_field,
+        quality=quality,
+        tasks=tasks,
+        attempts=attempts,
+        raw_records=raw_records,
+        clean_rows=clean_rows,
+    )
+    write_json(batch_dir / "anomalies.json", anomalies_bundle)
     return quality
+
+
+def _compute_anomaly_signature(quality: dict[str, Any]) -> str:
+    failed_fields = sorted(
+        f for f, st in (quality.get("field_stats") or {}).items() if not st.get("passed", True)
+    )
+    exec_cat = (quality.get("execution_error") or {}).get("category") or ""
+    sig_payload = {
+        "source_id": quality.get("source_id", ""),
+        "exit_code": int(quality.get("exit_code", 0)),
+        "failed_fields": failed_fields,
+        "exec_category": exec_cat,
+        "missing_ids": sorted(quality.get("missing") or [])[:20],
+        "extra_ids": sorted(quality.get("extra") or [])[:20],
+        "reasons": sorted(str(r) for r in (quality.get("reasons") or [])),
+    }
+    digest = hashlib.sha256(json.dumps(sig_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
+def build_anomaly_bundle(
+    *,
+    source_id: str,
+    run_id: str,
+    primary_id_field: str,
+    quality: dict[str, Any],
+    tasks: list[dict[str, Any]],
+    attempts: list[dict[str, Any]],
+    raw_records: list[dict[str, Any]],
+    clean_rows: list[dict[str, Any]],
+    max_anomaly_samples: int = 6,
+    max_normal_samples: int = 2,
+) -> dict[str, Any]:
+    """Build compact structured anomaly evidence bundle (anomalies.json) for repair triage."""
+    exit_code = int(quality.get("exit_code", 0))
+    sig = _compute_anomaly_signature(quality)
+
+    raw_list_by_bid: dict[str, dict[str, Any]] = {}
+    raw_detail_by_bid: dict[str, dict[str, Any]] = {}
+    for r in raw_records:
+        bid = str(r.get("business_id") or "")
+        if not bid:
+            continue
+        if r.get("kind") == "list" and bid not in raw_list_by_bid:
+            raw_list_by_bid[bid] = r
+        elif r.get("kind") == "detail" and bid not in raw_detail_by_bid:
+            raw_detail_by_bid[bid] = r
+
+    clean_by_bid = {str(r.get(primary_id_field) or ""): r for r in clean_rows if r.get(primary_id_field)}
+
+    field_anomalies: list[dict[str, Any]] = []
+    for fname, st in (quality.get("field_stats") or {}).items():
+        if st.get("passed", True) and int(st.get("missing_count") or 0) == 0:
+            continue
+        if st.get("passed", True):
+            continue
+        anomalous_samples: list[dict[str, Any]] = []
+        normal_samples: list[dict[str, Any]] = []
+        for bid, lrec in raw_list_by_bid.items():
+            crow = clean_by_bid.get(bid)
+            drec = raw_detail_by_bid.get(bid)
+            cval = crow.get(fname) if crow else None
+            anom_detail = None
+            if crow is not None:
+                anom_detail = next((a for a in crow.get("anomalies", []) if a.get("field") == fname), None)
+            if crow is None or _is_missing(cval):
+                if len(anomalous_samples) < max_anomaly_samples:
+                    anomalous_samples.append(
+                        {
+                            "business_id": bid,
+                            "clean_value": cval,
+                            "row_dropped": crow is None,
+                            "anomaly_detail": anom_detail,
+                            "raw_refs": crow.get("raw_refs", []) if crow else [lrec.get("ref", "")],
+                            "raw_list_payload": lrec.get("payload"),
+                            "raw_detail_payload": drec.get("payload") if drec else None,
+                        }
+                    )
+            elif len(normal_samples) < max_normal_samples:
+                normal_samples.append(
+                    {
+                        "business_id": bid,
+                        "clean_value": cval,
+                        "raw_list_payload": lrec.get("payload"),
+                        "raw_detail_payload": drec.get("payload") if drec else None,
+                    }
+                )
+        field_anomalies.append(
+            {
+                "field": fname,
+                "stats": st,
+                "anomalous_samples": anomalous_samples,
+                "normal_samples": normal_samples,
+            }
+        )
+
+    attempts_by_task: dict[str, list[dict[str, Any]]] = {}
+    for a in attempts:
+        attempts_by_task.setdefault(str(a.get("task_id") or ""), []).append(a)
+
+    failed_task_samples: list[dict[str, Any]] = []
+    for t in tasks:
+        if t.get("status") != "completed":
+            tid = str(t.get("task_id") or "")
+            failed_task_samples.append(
+                {
+                    "task_id": tid,
+                    "task_type": t.get("task_type"),
+                    "status": t.get("status"),
+                    "page_index": t.get("page_index"),
+                    "attempts": [
+                        {
+                            "attempt_id": a.get("attempt_id"),
+                            "status": a.get("status"),
+                            "http_status": a.get("http_status"),
+                            "error": a.get("error"),
+                            "diagnostic": a.get("diagnostic"),
+                        }
+                        for a in attempts_by_task.get(tid, [])
+                    ],
+                }
+            )
+
+    return {
+        "source_id": source_id,
+        "run_id": run_id,
+        "exit_code": exit_code,
+        "gate_decision": quality.get("gate_decision"),
+        "anomaly_signature": sig,
+        "needs_review": exit_code != 0,
+        "reasons": list(quality.get("reasons") or []),
+        "execution_error": quality.get("execution_error"),
+        "source_missing": list(quality.get("source_missing") or []),
+        "clean_missing": list(quality.get("clean_missing") or []),
+        "unverified_missing": list(quality.get("unverified_missing") or []),
+        "missing_ids": list(quality.get("missing") or []),
+        "extra_ids": list(quality.get("extra") or []),
+        "field_anomalies": field_anomalies,
+        "failed_task_samples": failed_task_samples[:10],
+    }

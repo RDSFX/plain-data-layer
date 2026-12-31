@@ -1,7 +1,162 @@
+/* plain-data-layer · Console App (data-flow Design v1.0, Paginated, PGSQL-ready) */
 let stateCache = null;
 let promptsCache = {};
 let llmCache = null;
-let selectedBatch = null;
+let dbCache = null;
+let customAgentsCache = [];
+let customPresetsCache = [];
+let customToolProfiles = {};
+let customHookStages = {};
+let customAgentPage = 1;
+const CUSTOM_PAGE_SIZE = 6;
+
+// Orchestrations designer state
+let orchsCache = [];
+let orchAvailableRoles = [];
+let orchCategories = {};
+let orchConditions = {};
+let orchFailurePolicies = {};
+let orchPromptFieldTypes = {};
+let sessionsCache = [];
+let orchPage = 1;
+const ORCH_PAGE_SIZE = 7;
+let selectedOrchId = "";
+let orchDraft = null;
+let selectedOrchStepIdx = 0;
+let orchDirty = false;
+let selectedWbOrchId = "orch_intake_full";
+let wbSessionPage = 1;
+const WB_SESS_PAGE_SIZE = 8;
+
+function openWorkbenchComposerModal() {
+  renderWorkbenchOrchSelector();
+  renderTaskFields();
+  const modal = df.el("wbComposerModal");
+  if (modal && !modal.open) modal.showModal();
+}
+
+function closeWorkbenchComposerModal() {
+  const modal = df.el("wbComposerModal");
+  if (modal && modal.open) modal.close();
+}
+
+df.el("wbComposerModal")?.addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeWorkbenchComposerModal();
+});
+df.el("delSessWrap")?.addEventListener("mouseleave", () => {
+  df.el("delSessWrap")?.classList.remove("force-closed");
+});
+
+function renderWorkbenchOrchStepChips() {
+  const box = df.el("wbOrchStepChips");
+  if (!box) return;
+  const orchObj = getSelectedWbOrch();
+  if (!orchObj) { box.innerHTML = ""; return; }
+  let roles = [];
+  if (selectedWbOrchId === "orch_custom_agent") {
+    const customSel = df.el("wb_role_id")?.value || "";
+    roles = customSel ? [customSel] : ["custom_agent"];
+  } else {
+    roles = (orchObj.steps || []).filter((s) => s.enabled !== false).map((s) => s.role);
+  }
+  box.innerHTML = roles
+    .map((r) => `<span class="wb-step-chip">${df.esc(ROLE_SHORT[r] || r)}</span>`)
+    .join('<span class="wb-step-sep">›</span>');
+}
+
+const TASK_KIND_TO_ORCH = {
+  onboard: "orch_intake_full",
+  probe: "orch_probe_only",
+  pagination_decide: "orch_pagination_decide",
+  fields: "orch_fields_offline",
+  warn: "orch_repair_abcd",
+};
+const ORCH_TO_TASK_KIND = {
+  orch_intake_full: "onboard",
+  orch_probe_only: "probe",
+  orch_pagination_decide: "pagination_decide",
+  orch_fields_offline: "fields",
+  orch_repair_abcd: "warn",
+};
+
+function isCurrentSessionLocked() {
+  const s = currentSessionDetail?.session;
+  if (!s) return false;
+  return Boolean(s.orchestration_locked || (currentSessionDetail?.events || []).length > 0);
+}
+
+function getSelectedWbOrch() {
+  return orchsCache.find((o) => o.orch_id === selectedWbOrchId) || null;
+}
+
+function renderWorkbenchOrchSelector() {
+  const sel = df.el("wbOrchSelect");
+  const badge = df.el("wbOrchLockBadge");
+  const pill = df.el("agentOrchPill");
+  const orchTab = df.el("orchTaskTabBtn");
+  if (!sel || !badge) return;
+
+  const s = currentSessionDetail?.session || {};
+  const locked = isCurrentSessionLocked();
+  if (locked && s.orchestration_id) {
+    selectedWbOrchId = s.orchestration_id;
+  }
+  const composerTitle = df.el("wbComposerTitle");
+  const openBtnLabel = df.el("openComposerBtnLabel");
+  if (composerTitle) composerTitle.textContent = locked ? "追问主控" : "任务派发";
+  if (openBtnLabel) openBtnLabel.textContent = locked ? "追问主控" : "任务派发";
+  const enabledOrchs = orchsCache.filter((o) => o.enabled !== false);
+  const options = enabledOrchs.slice();
+  if (selectedWbOrchId && !options.some((o) => o.orch_id === selectedWbOrchId)) {
+    options.unshift({
+      orch_id: selectedWbOrchId,
+      name: s.orchestration_name || selectedWbOrchId,
+      builtin: false,
+    });
+  }
+  sel.innerHTML = options.length
+    ? options.map((o) => `<option value="${df.esc(o.orch_id)}">${df.esc(o.builtin ? "[内置] " : "[自定义] ")}${df.esc(o.name)}</option>`).join("")
+    : `<option value="orch_intake_full">新源接入标准编排</option>`;
+  if (selectedWbOrchId) sel.value = selectedWbOrchId;
+  sel.disabled = locked;
+
+  if (locked) {
+    badge.className = "pill pill-warn";
+    badge.textContent = "已锁定（不可变更）";
+    if (pill) {
+      const o = getSelectedWbOrch();
+      pill.classList.remove("hidden");
+      pill.textContent = `编排：${o?.name || s.orchestration_name || selectedWbOrchId || "已固定"}`;
+    }
+  } else {
+    badge.className = "pill pill-accent";
+    badge.textContent = "开始前可选";
+    pill?.classList.add("hidden");
+  }
+  if (orchTab) {
+    orchTab.classList.toggle("hidden", activeTaskKind !== "orchestration");
+  }
+  renderWorkbenchOrchStepChips();
+}
+
+function onWorkbenchOrchChange(orchId) {
+  if (isCurrentSessionLocked()) {
+    df.toast("会话已开始，编排已锁定不可变更，请新建会话再切换。", true);
+    renderWorkbenchOrchSelector();
+    return;
+  }
+  selectedWbOrchId = orchId;
+  activeTaskKind = ORCH_TO_TASK_KIND[orchId] || "orchestration";
+  renderWorkbenchOrchSelector();
+  renderTaskFields();
+  renderMainSessionPane();
+  renderExpectedFlow();
+}
+
+// Active selections
+let currentView = "pipelines";
+let selectedBatchId = null;
+let currentBatchDetail = null;
 let selectedSession = null;
 let currentSessionDetail = null;
 let selectedTicketId = "";
@@ -9,12 +164,36 @@ let activeTaskKind = "onboard";
 let activeEventSource = null;
 let sseRefreshTimer = null;
 
-const VIEW_META = {
-  pipelines: ["流水线", "双端统一流程包 · 告警不自动唤起 Agent"],
-  inspector: ["体检与溯源", "从异常字段穿透至原始响应与请求尝试 · 人工发起修正"],
-  workbench: ["Agent 协作台", "实时 SSE 同步派单、decision / basis 与本地无痕 Chrome 接入"],
-  config: ["配置与模板", "模型渠道（7 核心 + 可选 JS 逆向）、设计者提示词治理与专职模板库"],
-  nodes: ["节点管理", "云端真实有头 Google Chrome CDP、本地无痕接入与 sing-box 链式代理"],
+// Pagination states
+const PIPE_PAGE_SIZE = 6;
+const INS_BATCH_PAGE_SIZE = 10;
+const INS_REC_PAGE_SIZE = 10;
+const AGG_PAGE_SIZE = 10;
+const NODE_PAGE_SIZE = 8;
+const SCH_PAGE_SIZE = 8;
+const HIST_PAGE_SIZE = 10;
+const LLM_PAGE_SIZE = 6;
+const TPL_PAGE_SIZE = 8;
+
+let insBatchPage = 1;
+let insRecPage = 1;
+let aggState = { domain: "recruitment", page: 1, sourceId: "", q: "" };
+let nodePage = 1;
+let schPage = 1;
+let histPage = 1;
+let llmPage = 1;
+let tplPage = 1;
+let tplCache = { role: "", items: [] };
+let llmDrafts = {}; // preserve unsaved edits across pages
+
+const VIEW_TITLE = {
+  pipelines: "流水线",
+  inspector: "体检与溯源",
+  workbench: "Agent 协作台",
+  orchestrations: "Agent 编排",
+  nodes: "节点管理",
+  services: "服务与数据库",
+  config: "配置与模板",
 };
 
 const ROLE_NAMES = {
@@ -22,10 +201,12 @@ const ROLE_NAMES = {
   probe: "站点探测 probe",
   js_reverse: "JS 逆向 js_reverse",
   build: "采集开发 build",
-  schedule: "串并决策 schedule",
+  schedule: "分页决策 Agent (schedule · 本地)",
   execute: "采集实施 execute",
   clean: "清洗处理 clean",
   inspect: "数据体检 inspect",
+  repair: "质检修复 repair",
+  template_curator: "模板沉淀 template_curator",
 };
 
 const ROLE_SHORT = {
@@ -33,10 +214,12 @@ const ROLE_SHORT = {
   probe: "探测",
   js_reverse: "逆向",
   build: "开发",
-  schedule: "调度",
+  schedule: "分页",
   execute: "实施",
   clean: "清洗",
   inspect: "体检",
+  repair: "修复",
+  template_curator: "沉淀",
 };
 
 const STAGE_ROLES = [
@@ -44,118 +227,185 @@ const STAGE_ROLES = [
   ["probe", "站点探测"],
   ["js_reverse", "JS 逆向"],
   ["build", "采集开发"],
-  ["schedule", "串并决策"],
+  ["schedule", "分页决策"],
   ["clean", "清洗规范"],
-  ["execute", "采集实施"],
+  ["execute", "双端实施"],
   ["inspect", "数据体检"],
+  ["repair", "质检修复"],
+  ["template_curator", "模板沉淀"],
 ];
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
-  return data;
+const PG_TABLE_DOCS = {
+  pdl_sources: "数据源注册表与活跃版本/批次指针",
+  pdl_source_versions: "不可变流程包版本与双端验证报告",
+  pdl_batches: "运行/试跑/重放批次元数据与质量摘要",
+  pdl_clean_records: "已清洗结构化记录（支持异常过滤与 JSONB 查询）",
+  pdl_in_flight: "在途批次版本固化锁",
+  pdl_nodes: "执行节点与代理链路（不含私有凭据）",
+  pdl_schedules: "5 字段 Cron 定时任务（UTC+8）",
+  pdl_agent_invocations: "人工发起 Agent 修正审计记录",
+  pdl_agent_sessions: "多 Agent 协作会话主表",
+  pdl_agent_events: "协作会话事件与工单流",
+};
+
+function exitStatusHtml(code) {
+  if (code === 0) return df.status("通过 (0)", "green");
+  if (code === 2) return df.status("阻断 (2)", "amber");
+  if (code === 3) return df.status("失败 (3)", "red");
+  return df.status("未运行");
 }
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-
-function pillForExit(code) {
-  if (code === 0) return '<span class="pill pill-ok"><span class="dot"></span>通过 (0)</span>';
-  if (code === 2) return '<span class="pill pill-warn"><span class="dot"></span>质量阻断 (2)</span>';
-  if (code === 3) return '<span class="pill pill-fail"><span class="dot"></span>执行失败 (3)</span>';
-  return '<span class="pill">未运行</span>';
-}
-
-function pillForSessionStatus(status, activeRole = "") {
+function sessionStatusHtml(status, activeRole = "") {
   if (status === "running" || status === "active") {
-    return `<span class="pill pill-accent"><span class="dot pulse"></span>运行中${activeRole ? " · " + esc(activeRole) : ""}</span>`;
+    return `<span class="pill pill-accent"><span class="dot pulse"></span>运行中${activeRole ? " · " + df.esc(activeRole) : ""}</span>`;
   }
-  if (status === "waiting_local_browser") {
-    return '<span class="pill pill-warn"><span class="dot pulse"></span>待接入本地无痕 Chrome</span>';
-  }
-  if (status === "completed") return '<span class="pill pill-ok"><span class="dot"></span>已完成</span>';
-  if (status === "blocked") return '<span class="pill pill-warn"><span class="dot"></span>已阻断</span>';
-  if (status === "error") return '<span class="pill pill-fail"><span class="dot"></span>异常</span>';
-  return `<span class="pill">${esc(status || "空闲")}</span>`;
+  if (status === "waiting_local_browser") return '<span class="pill pill-warn"><span class="dot pulse"></span>待接入本地无痕</span>';
+  if (status === "awaiting_approval") return '<span class="pill pill-warn"><span class="dot pulse"></span>待审批上线</span>';
+  if (status === "completed") return df.status("已完成", "green");
+  if (status === "blocked") return df.status("已阻断", "amber");
+  if (status === "error") return df.status("异常", "red");
+  if (status === "cancelled") return df.status("已中止");
+  return df.status(status || "空闲");
 }
 
-function updateThemeButton() {
-  const dark = document.documentElement.dataset.theme === "dark";
-  document.getElementById("themeLabel").textContent = dark ? "浅色模式" : "深色模式";
-}
-updateThemeButton();
-
-document.getElementById("themeToggle").addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  try { localStorage.setItem("pdl-theme", next); } catch {}
-  updateThemeButton();
-});
-
+/* ---------------- Navigation ---------------- */
 function switchView(view) {
+  currentView = view;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
-  const [t, d] = VIEW_META[view] || [view, ""];
-  document.getElementById("viewTitle").textContent = t;
-  document.getElementById("viewDesc").textContent = d;
-  const pipeBar = document.getElementById("pipePolicyBar");
-  const descEl = document.getElementById("viewDesc");
-  if (pipeBar) pipeBar.classList.toggle("hidden", view !== "pipelines");
-  if (descEl) descEl.classList.toggle("hidden", view === "pipelines");
-  if (view === "workbench" && !selectedSession) {
-    initWorkbenchSession();
+  df.el("viewTitle").textContent = VIEW_TITLE[view] || view;
+  df.el("pipePolicyBar")?.classList.toggle("hidden", view !== "pipelines");
+  df.el("nodeControlsBar")?.classList.toggle("hidden", view !== "nodes");
+  df.el("serviceControlsBar")?.classList.toggle("hidden", view !== "services");
+  df.el("orchControlsBar")?.classList.toggle("hidden", view !== "orchestrations");
+  df.el("refreshBtn")?.classList.toggle("hidden", view === "workbench");
+
+  if (view === "inspector") {
+    loadBatchesPage();
+  } else if (view === "workbench") {
+    if (!selectedSession) initWorkbenchSession();
+    else { renderWorkbenchOrchSelector(); renderTaskFields(); }
+  } else if (view === "orchestrations") {
+    renderOrchView();
+  } else if (view === "services") {
+    refreshDbStatus();
+    renderSchedules();
+    loadHistoryPage();
+  } else if (view === "config") {
+    renderTemplates();
   }
 }
 
 document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
-document.querySelectorAll("#view-config .subtab").forEach((btn) => {
+document.querySelectorAll("#view-config [data-subtab]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const target = btn.dataset.subtab;
-    document.querySelectorAll("#view-config .subtab").forEach((x) => x.classList.toggle("active", x.dataset.subtab === target));
+    document.querySelectorAll("#view-config [data-subtab]").forEach((x) => x.classList.toggle("active", x.dataset.subtab === target));
     document.querySelectorAll("#view-config .subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${target}`));
   });
 });
-document.getElementById("refreshBtn").addEventListener("click", refreshAll);
 
-async function refreshAll() {
+df.el("refreshBtn")?.addEventListener("click", () => refreshAll(true));
+
+async function refreshAll(notify = false) {
   try {
-    const [st, llm, sessions, prompts] = await Promise.all([
-      api("/api/state"),
-      api("/api/agent/config"),
-      api("/api/agent/sessions"),
-      api("/api/agent/prompts"),
+    const [st, llm, sessions, prompts, customRes, orchRes] = await Promise.all([
+      df.api("/api/state"),
+      df.api("/api/agent/config"),
+      df.api("/api/agent/sessions"),
+      df.api("/api/agent/prompts"),
+      df.api("/api/agent/custom").catch(() => ({ agents: [], presets: [], tool_profiles: {}, hook_stages: {} })),
+      df.api("/api/agent/orchestrations").catch(() => ({ orchestrations: [], available_roles: [], categories: {}, conditions: {}, failure_policies: {} })),
     ]);
     stateCache = st;
     promptsCache = prompts.prompts || {};
-    document.getElementById("serverTime").textContent = `同步 ${(st.server_time || "").slice(11, 19)} UTC`;
+    dbCache = st.database || null;
+    customAgentsCache = customRes.agents || [];
+    customPresetsCache = customRes.presets || [];
+    customToolProfiles = customRes.tool_profiles || {};
+    customHookStages = customRes.hook_stages || {};
+    orchsCache = orchRes.orchestrations || [];
+    orchAvailableRoles = orchRes.available_roles || [];
+    orchCategories = orchRes.categories || {};
+    orchConditions = orchRes.conditions || {};
+    orchFailurePolicies = orchRes.failure_policies || {};
+    orchPromptFieldTypes = orchRes.prompt_field_types || {};
+    sessionsCache = sessions.sessions || [];
+    const ncOrch = df.el("navCountOrchs");
+    if (ncOrch) ncOrch.textContent = orchsCache.length || "";
+    for (const ca of customAgentsCache) {
+      ROLE_NAMES[ca.role_id] = `${ca.name} (${ca.role_id})`;
+      ROLE_SHORT[ca.role_id] = ca.short_label || (ca.name || ca.role_id).slice(0, 2);
+    }
+    df.el("serverTime").textContent = (st.server_time || "").slice(11, 19);
 
-    const topSb = document.getElementById("topSingboxBadge");
+    const allSources = (st.domains || []).flatMap((d) => d.sources || []);
+    df.el("navCountSources").textContent = allSources.length || "";
+    df.el("navCountBatches").textContent = (st.total_batches ?? st.database?.tables?.pdl_batches ?? 0) || "";
+    df.el("navCountNodes").textContent = (st.nodes || []).length || "";
+
+    const topSb = df.el("topSingboxBadge");
     const sb = st.singbox || {};
-    topSb.className = "pill " + (sb.running ? "pill-ok" : (sb.binary ? "pill-accent" : "pill-warn"));
-    topSb.textContent = sb.running ? `sing-box 运行 (${(sb.active_ports || []).length}口)` : (sb.binary ? "sing-box 就绪" : "无 sing-box");
+    topSb.className = "pill " + (sb.running ? "pill-ok" : sb.binary ? "pill-accent" : "pill-warn");
+    topSb.textContent = sb.running ? `sing-box (${(sb.active_ports || []).length}口)` : sb.binary ? "sing-box 就绪" : "无 sing-box";
 
+    updateRailPgBadge(dbCache);
+    populateSourceFilters(allSources);
     renderPipelineMetrics(st);
     renderPipelines(st);
-    renderSchedules(st.schedules || []);
-    renderBatchList(st);
     renderSessions(sessions.sessions || []);
+    renderNodes();
     renderLlmConfig(llm);
+    renderCustomAgents();
     renderPromptEditor();
-    renderTemplates();
-    renderNodes(st.nodes || [], sb);
-  } catch (e) {
-    console.error(e);
+    renderServicesView();
+
+    if (currentView === "inspector") loadBatchesPage();
+    if (currentView === "workbench") renderWorkbenchOrchSelector();
+    if (currentView === "orchestrations") renderOrchView();
+    if (currentView === "services") loadHistoryPage();
+    if (currentView === "config") renderTemplates();
+    if (notify) df.toast("状态已刷新");
+  } catch (err) {
+    df.toast("刷新失败：" + err.message, true);
   }
 }
 
-/* ---------------- Pipelines (data-flow #pipelines architecture) ---------------- */
-const PIPE_VIEW_KEY = "pdl-pipeline-view-v1";
-const PIPE_PAGE_SIZE = 8;
+function updateRailPgBadge(db) {
+  const dot = df.el("railPgDot");
+  const txt = df.el("railPgText");
+  if (!dot || !txt) return;
+  if (!db) {
+    dot.className = "pg-dot warn";
+    txt.textContent = "PG 未知";
+    return;
+  }
+  if (db.connected) {
+    dot.className = "pg-dot ok";
+    txt.textContent = `PG 已连接 (${db.latency_ms ?? 0}ms)`;
+  } else if (!db.enabled) {
+    dot.className = "pg-dot";
+    txt.textContent = "PG 已禁用 (JSON)";
+  } else {
+    dot.className = "pg-dot warn";
+    txt.textContent = "PG 离线 (回退)";
+  }
+}
+
+function populateSourceFilters(allSources) {
+  for (const id of ["insFilterSource", "histSourceFilter"]) {
+    const sel = df.el(id);
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.innerHTML =
+      '<option value="">全部数据源</option>' +
+      allSources.map((s) => `<option value="${df.esc(s.source_id)}">${df.esc(s.name || s.source_id)}</option>`).join("");
+    if (prev && allSources.some((s) => s.source_id === prev)) sel.value = prev;
+  }
+}
+
+/* ---------------- VIEW 1: PIPELINES ---------------- */
+const PIPE_VIEW_KEY = "pdl-pipeline-view-v2";
 const pipeState = {
   mode: "serial",
   attentionOnly: false,
@@ -165,17 +415,17 @@ const pipeState = {
   foldedDomains: new Set(),
   domainOrder: [],
   runningSources: new Set(),
-  batchProgress: {}, // domain -> { total, completed, cancelled }
+  batchProgress: {},
 };
 
-function restorePipeView() {
+(function restorePipeView() {
   try {
     const saved = JSON.parse(localStorage.getItem(PIPE_VIEW_KEY) || "null");
     if (Array.isArray(saved?.order)) pipeState.domainOrder = saved.order.filter((x) => typeof x === "string");
     for (const id of saved?.hidden || []) if (typeof id === "string") pipeState.hiddenDomains.add(id);
     for (const id of saved?.folded || []) if (typeof id === "string") pipeState.foldedDomains.add(id);
   } catch {}
-}
+})();
 function savePipeView() {
   try {
     localStorage.setItem(
@@ -188,120 +438,66 @@ function savePipeView() {
     );
   } catch {}
 }
-restorePipeView();
-
-function dfIcon(name, small = false) {
-  return `<svg class="ico${small ? " mini" : ""}" aria-hidden="true"><use href="#df-${name}"/></svg>`;
-}
-function dfNum(n) {
-  return n == null ? "—" : Number(n).toLocaleString("en-US");
-}
-function dfDuration(ms) {
-  if (ms == null) return "—";
-  if (ms < 60000) return (ms / 1000).toFixed(1) + " 秒";
-  return Math.floor(ms / 60000) + " 分 " + Math.floor((ms / 1000) % 60) + " 秒";
-}
-function formatPipeTime(iso, compact = false) {
-  if (!iso) return "—";
-  const stamp = String(iso).replace("T", " ").replace("Z", "");
-  return compact ? stamp.slice(5, 16) : stamp.slice(0, 19);
-}
 
 function sourceMetrics(s) {
   const b = s.latest_batch || s.active_batch || null;
   const qs = b?.quality_summary || {};
-  const exitCode = b ? b.exit_code : null;
-  const recCount = qs.unique_records ?? qs.clean_records ?? null;
-  const durMs = b?.duration_ms ?? null;
-  const evalAt = b?.finished_at || b?.started_at || null;
-  const running = pipeState.runningSources.has(s.source_id);
-  return { batch: b, qs, exitCode, recCount, durMs, evalAt, running };
+  return {
+    batch: b,
+    qs,
+    exitCode: b ? b.exit_code : null,
+    recCount: qs.unique_records ?? qs.clean_records ?? null,
+    durMs: b?.duration_ms ?? null,
+    evalAt: b?.finished_at || b?.started_at || null,
+    running: pipeState.runningSources.has(s.source_id),
+  };
 }
-
 function needsAttention(s) {
-  const { exitCode } = sourceMetrics(s);
-  return exitCode === 2 || exitCode === 3;
+  const c = sourceMetrics(s).exitCode;
+  return c === 2 || c === 3;
 }
-
 function orderedDomains(st) {
   const domains = st?.domains || [];
-  const remaining = new Map(domains.map((d) => [d.domain, d]));
+  const map = new Map(domains.map((d) => [d.domain, d]));
   const out = [];
   for (const id of pipeState.domainOrder) {
-    if (remaining.has(id)) {
-      out.push(remaining.get(id));
-      remaining.delete(id);
-    }
+    if (map.has(id)) { out.push(map.get(id)); map.delete(id); }
   }
-  return out.concat([...remaining.values()]);
+  return out.concat([...map.values()]);
 }
-
 function getPipeSelectedSet(domain) {
-  if (!pipeState.selectedByDomain[domain]) pipeState.selectedByDomain[domain] = new Set();
-  return pipeState.selectedByDomain[domain];
+  return (pipeState.selectedByDomain[domain] ??= new Set());
 }
 
 function setPipeMode(mode) {
   pipeState.mode = mode === "concurrent" ? "concurrent" : "serial";
-  const sel = document.getElementById("pipeMode");
-  if (sel) sel.value = pipeState.mode;
-  document.getElementById("modeSerialBtn")?.classList.toggle("active", pipeState.mode === "serial");
-  document.getElementById("modeConcBtn")?.classList.toggle("active", pipeState.mode === "concurrent");
-  const inp = document.getElementById("maxWorkersInput");
-  const grp = document.getElementById("concGroup");
+  df.el("pipeMode").value = pipeState.mode;
+  df.el("modeSerialBtn")?.classList.toggle("active", pipeState.mode === "serial");
+  df.el("modeConcBtn")?.classList.toggle("active", pipeState.mode === "concurrent");
+  const inp = df.el("maxWorkersInput");
   if (inp) inp.disabled = pipeState.mode !== "concurrent";
-  if (grp) grp.classList.toggle("disabled", pipeState.mode !== "concurrent");
-}
-
-function updateTopRunningStatus() {
-  const activeCnt = pipeState.runningSources.size + Object.keys(stateCache?.in_flight || {}).length;
-  const pill = document.getElementById("globalStatusPill");
-  const stopBtn = document.getElementById("stopAllBtn");
-  if (pill) {
-    if (activeCnt > 0) {
-      pill.className = "pill pill-accent";
-      pill.innerHTML = `<span class="dot pulse"></span>运行中 (${activeCnt})`;
-    } else {
-      pill.className = "pill pill-ok";
-      pill.innerHTML = '<span class="dot"></span>空闲';
-    }
-  }
-  if (stopBtn) stopBtn.disabled = activeCnt === 0;
 }
 
 function renderPipelineMetrics(st) {
-  const el = document.getElementById("pipelineMetrics");
-  if (!el || !st) return;
   const allSources = (st.domains || []).flatMap((d) => d.sources || []);
   const released = allSources.filter((s) => !!s.active_batch_id).length;
   const totalRecords = allSources.reduce((sum, s) => sum + (sourceMetrics(s).recCount || 0), 0);
-  const runningCnt = pipeState.runningSources.size + Object.keys(st.in_flight || {}).length;
+  const runningCnt = pipeState.runningSources.size + (st.in_flight || []).length;
   const okCnt = allSources.filter((s) => sourceMetrics(s).exitCode === 0).length;
   const attnCnt = allSources.filter(needsAttention).length;
-  updateTopRunningStatus();
 
-  el.innerHTML = `
-    <div class="df-metric">
-      <span>${dfIcon("db")}数据源</span>
-      <strong>${allSources.length}<em>${released} 已放行</em></strong>
-    </div>
-    <div class="df-metric">
-      <span>${dfIcon("layers")}记录总数</span>
-      <strong>${dfNum(totalRecords)}</strong>
-    </div>
-    <div class="df-metric">
-      <span>${dfIcon("pulse")}运行中</span>
-      <strong>${runningCnt}</strong>
-    </div>
-    <div class="df-metric">
-      <span>${dfIcon("ok")}体检正常</span>
-      <strong class="green">${okCnt}</strong>
-    </div>
-    <button type="button" id="attentionMetric" class="df-metric" aria-pressed="${pipeState.attentionOnly}" onclick="togglePipeAttention()">
-      <span>${dfIcon("warn")}需关注</span>
-      <strong class="amber">${attnCnt}${dfIcon("up", true)}</strong>
-    </button>
-  `;
+  const pill = df.el("globalStatusPill");
+  pill.className = runningCnt > 0 ? "df-status blue" : "df-status green";
+  pill.textContent = runningCnt > 0 ? `运行中 (${runningCnt})` : "空闲";
+  df.el("stopAllBtn").disabled = runningCnt === 0;
+
+  df.el("pipelineMetrics").innerHTML = df.metrics([
+    ["数据源", allSources.length, "db", "", `${released} 已放行`],
+    ["记录总数", df.num(totalRecords), "layers"],
+    ["运行中", runningCnt, "pulse", runningCnt > 0 ? "blue" : ""],
+    ["体检正常", okCnt, "ok", "green"],
+    ["需关注", attnCnt, "warn", "amber", "", `id="attentionMetric" aria-pressed="${pipeState.attentionOnly}" onclick="togglePipeAttention()"`],
+  ]);
 }
 
 function togglePipeAttention() {
@@ -314,32 +510,30 @@ function togglePipeAttention() {
 }
 
 function renderPipeChooser(list) {
-  const chooser = document.getElementById("pipeChooser");
-  if (!chooser) return;
+  const chooser = df.el("pipeChooser");
   chooser.hidden = pipeState.attentionOnly || !list.length;
   if (chooser.hidden) return;
-  const choices = document.getElementById("pipeChoices");
-  const showAll = document.getElementById("pipeShowAll");
   const visible = list.filter((d) => !pipeState.hiddenDomains.has(d.domain));
+  const showAll = df.el("pipeShowAll");
   showAll.checked = visible.length === list.length;
   showAll.indeterminate = visible.length > 0 && !showAll.checked;
 
-  const toggleBtn = document.getElementById("pipeToggleAll");
+  const toggleBtn = df.el("pipeToggleAll");
   const allExpanded = visible.length > 0 && visible.every((d) => !pipeState.foldedDomains.has(d.domain));
   toggleBtn.disabled = !visible.length;
   toggleBtn.setAttribute("aria-expanded", String(allExpanded));
   toggleBtn.querySelector("span").textContent = allExpanded ? "全部折叠" : "全部展开";
 
-  choices.innerHTML = list
+  df.el("pipeChoices").innerHTML = list
     .map(
       (d) => `<div class="pipe-choice">
         <label>
-          <input type="checkbox" value="${esc(d.domain)}" ${pipeState.hiddenDomains.has(d.domain) ? "" : "checked"} onchange="toggleDomainVisible('${esc(d.domain)}', this.checked)" />
-          <span>${esc(d.name)}</span>
-          <span class="df-count" title="渠道数">${(d.sources || []).length}</span>
+          <input type="checkbox" ${pipeState.hiddenDomains.has(d.domain) ? "" : "checked"} onchange="toggleDomainVisible('${df.esc(d.domain)}', this.checked)" />
+          <span class="truncate">${df.esc(d.name)}</span>
+          <span class="df-count">${(d.sources || []).length}</span>
         </label>
-        <button type="button" class="pipe-grip" id="sort-domain-${esc(d.domain)}" data-domain="${esc(d.domain)}" data-name="${esc(d.name)}" ${list.length < 2 ? "disabled" : ""} title="拖动或按方向键排序">
-          <svg aria-hidden="true" width="12" height="16" viewBox="0 0 14 18"><path d="M4 4h.01M10 4h.01M4 9h.01M10 9h.01M4 14h.01M10 14h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+        <button type="button" class="pipe-grip" data-domain="${df.esc(d.domain)}" ${list.length < 2 ? "disabled" : ""} title="拖动排序">
+          <svg width="10" height="14" viewBox="0 0 14 18"><path d="M4 4h.01M10 4h.01M4 9h.01M10 9h.01M4 14h.01M10 14h.01" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
         </button>
       </div>`
     )
@@ -352,18 +546,15 @@ function toggleDomainVisible(domain, checked) {
   savePipeView();
   if (stateCache) renderPipelines(stateCache);
 }
-
-function showAllDomains(visible) {
+df.el("pipeShowAll")?.addEventListener("change", (e) => {
   for (const d of stateCache?.domains || []) {
-    if (visible) pipeState.hiddenDomains.delete(d.domain);
+    if (e.target.checked) pipeState.hiddenDomains.delete(d.domain);
     else pipeState.hiddenDomains.add(d.domain);
   }
   savePipeView();
   if (stateCache) renderPipelines(stateCache);
-}
-
-document.getElementById("pipeShowAll")?.addEventListener("change", (e) => showAllDomains(e.target.checked));
-document.getElementById("pipeToggleAll")?.addEventListener("click", (e) => {
+});
+df.el("pipeToggleAll")?.addEventListener("click", (e) => {
   const shouldFold = e.currentTarget.getAttribute("aria-expanded") === "true";
   for (const d of stateCache?.domains || []) {
     if (pipeState.hiddenDomains.has(d.domain)) continue;
@@ -374,157 +565,39 @@ document.getElementById("pipeToggleAll")?.addEventListener("click", (e) => {
   if (stateCache) renderPipelines(stateCache);
 });
 
-(function setupPipeDomainSort() {
-  const choices = document.getElementById("pipeChoices");
-  if (!choices) return;
-  let drag = null;
-  function move(id, to) {
-    const ids = orderedDomains(stateCache).map((d) => d.domain);
-    const from = ids.indexOf(id);
-    if (from < 0 || to < 0 || to >= ids.length || from === to) return false;
-    ids.splice(from, 1);
-    ids.splice(to, 0, id);
-    pipeState.domainOrder = ids;
-    renderPipelines(stateCache);
-    return true;
-  }
-  choices.addEventListener("keydown", (e) => {
-    const h = e.target.closest(".pipe-grip");
-    if (!h || drag) return;
-    const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    const id = h.dataset.domain;
-    const idx = orderedDomains(stateCache).findIndex((d) => d.domain === id);
-    if (move(id, idx + step)) {
-      savePipeView();
-      document.getElementById("sort-domain-" + id)?.focus({ preventScroll: true });
-    }
-  });
-  choices.addEventListener("pointerdown", (e) => {
-    const h = e.target.closest(".pipe-grip");
-    if (!h || h.disabled || drag || e.button !== 0) return;
-    const row = h.closest(".pipe-choice");
-    const box = row.getBoundingClientRect();
-    drag = {
-      id: h.dataset.domain,
-      name: h.dataset.name,
-      pointer: e.pointerId,
-      dx: e.clientX - box.left,
-      dy: e.clientY - box.top,
-      startX: e.clientX,
-      startY: e.clientY,
-      original: [...pipeState.domainOrder],
-      slots: [...choices.children].map((el) => {
-        const r = el.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 + choices.scrollTop };
-      }),
-    };
-    choices.setPointerCapture(e.pointerId);
-  });
-  choices.addEventListener("pointermove", (e) => {
-    if (!drag || drag.pointer !== e.pointerId) return;
-    if (!drag.ghost) {
-      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
-      const g = (drag.ghost = document.createElement("div"));
-      g.className = "pipe-drag-preview";
-      g.textContent = drag.name;
-      g.style.width = "160px";
-      g.style.height = "36px";
-      document.body.append(g);
-    }
-    drag.ghost.style.transform = `translate(${e.clientX - drag.dx}px,${e.clientY - drag.dy}px)`;
-    let target = -1;
-    let best = Infinity;
-    drag.slots.forEach((slot, i) => {
-      const dist = Math.hypot(e.clientX - slot.x, e.clientY + choices.scrollTop - slot.y);
-      if (dist < best) { best = dist; target = i; }
-    });
-    if (target >= 0) move(drag.id, target);
-  });
-  function endDrag(cancel) {
-    if (!drag) return;
-    const cur = drag;
-    drag = null;
-    if (choices.hasPointerCapture(cur.pointer)) choices.releasePointerCapture(cur.pointer);
-    cur.ghost?.remove();
-    if (cancel) {
-      pipeState.domainOrder = cur.original;
-      renderPipelines(stateCache);
-    } else {
-      savePipeView();
-    }
-  }
-  choices.addEventListener("pointerup", (e) => { if (e.pointerId === drag?.pointer) endDrag(false); });
-  choices.addEventListener("pointercancel", (e) => { if (e.pointerId === drag?.pointer) endDrag(true); });
-})();
-
 function togglePipeGroup(domain) {
   if (pipeState.foldedDomains.has(domain)) pipeState.foldedDomains.delete(domain);
   else pipeState.foldedDomains.add(domain);
   savePipeView();
   if (stateCache) renderPipelines(stateCache);
 }
-
 function togglePipeSource(domain, sid, checked) {
   const set = getPipeSelectedSet(domain);
-  if (checked) set.add(sid);
-  else set.delete(sid);
+  if (checked) set.add(sid); else set.delete(sid);
   if (stateCache) renderPipelines(stateCache);
 }
-
 function togglePipeSelectAll(domain, checked) {
   const dom = (stateCache?.domains || []).find((d) => d.domain === domain);
   if (!dom) return;
   const set = getPipeSelectedSet(domain);
   const pool = pipeState.attentionOnly ? dom.sources.filter(needsAttention) : dom.sources;
-  for (const s of pool) {
-    if (checked) set.add(s.source_id);
-    else set.delete(s.source_id);
-  }
+  for (const s of pool) { if (checked) set.add(s.source_id); else set.delete(s.source_id); }
   renderPipelines(stateCache);
 }
-
 function setPipePage(domain, page) {
   pipeState.pages[domain] = page;
   if (stateCache) renderPipelines(stateCache);
-}
-
-function buildPipePager(domain, total, page, size) {
-  if (!total) return "";
-  const last = Math.max(1, Math.ceil(total / size));
-  const start = (page - 1) * size + 1;
-  const end = Math.min(total, page * size);
-  const range = `<span>显示 ${dfNum(start)}–${dfNum(end)}，共 ${dfNum(total)} 个数据源</span>`;
-  if (last === 1) return `<div class="df-pager">${range}</div>`;
-  const btns = [];
-  btns.push(`<button type="button" ${page <= 1 ? "disabled" : ""} onclick="setPipePage('${esc(domain)}',${page - 1})" aria-label="上一页">${dfIcon("left", true)}</button>`);
-  for (let p = 1; p <= last; p++) {
-    btns.push(`<button type="button" ${p === page ? 'aria-current="page"' : ""} onclick="setPipePage('${esc(domain)}',${p})">${p}</button>`);
-  }
-  btns.push(`<button type="button" ${page >= last ? "disabled" : ""} onclick="setPipePage('${esc(domain)}',${page + 1})" aria-label="下一页">${dfIcon("right", true)}</button>`);
-  return `<div class="df-pager">${range}<nav class="df-pages" aria-label="分页">${btns.join("")}</nav></div>`;
-}
-
-function renderStatusChip(exitCode, running) {
-  if (running) return '<span class="df-status blue">运行中</span>';
-  if (exitCode === 0) return '<span class="df-status green">正常</span>';
-  if (exitCode === 2) return '<span class="df-status amber">质量阻断</span>';
-  if (exitCode === 3) return '<span class="df-status red">执行失败</span>';
-  return '<span class="df-status">未运行</span>';
 }
 
 function renderStepIcons(exitCode, running) {
   const c0 = running ? "blue" : exitCode === 3 ? "red" : exitCode != null ? "green" : "";
   const c1 = running ? "" : exitCode === 0 ? "green" : exitCode === 2 ? "amber" : exitCode === 3 ? "red" : "";
   const c2 = running ? "" : exitCode === 0 ? "green" : exitCode === 2 ? "amber" : exitCode === 3 ? "red" : "";
-  const icon2 = exitCode === 2 || exitCode === 3 ? "warn" : "ok";
-  return `<span class="${c0}">${dfIcon("collect", true)}</span><i></i><span class="${c1}">${dfIcon("clean", true)}</span><i></i><span class="${c2}">${dfIcon(icon2, true)}</span>`;
+  return `<span class="${c0}">${df.icon("collect", true)}</span><i></i><span class="${c1}">${df.icon("clean", true)}</span><i></i><span class="${c2}">${df.icon(exitCode === 2 || exitCode === 3 ? "warn" : "ok", true)}</span>`;
 }
 
 function renderPipelines(st) {
-  const pane = document.getElementById("domainList");
-  if (!pane || !st) return;
+  const pane = df.el("domainList");
   const list = orderedDomains(st);
   renderPipeChooser(list);
 
@@ -532,25 +605,25 @@ function renderPipelines(st) {
   const visibleDomains = list.filter((d) =>
     overview ? !pipeState.hiddenDomains.has(d.domain) : (d.sources || []).some(needsAttention)
   );
-
-  if (overview && list.length && !visibleDomains.length) {
-    pane.innerHTML = `<div class="df-empty">${dfIcon("layers")}<b>未选择大类</b><p>在左侧大类列表中勾选即可查看对应渠道。</p><button type="button" class="btn sm" onclick="showAllDomains(true)">显示全部大类</button></div>`;
-    return;
-  }
   if (!visibleDomains.length) {
-    pane.innerHTML = pipeState.attentionOnly
-      ? `<div class="df-empty">${dfIcon("ok")}<b>当前没有需要关注的数据源</b><p>未发现质量阻断或执行失败的渠道。</p><button type="button" class="btn sm" onclick="togglePipeAttention()">清除筛选</button></div>`
-      : `<div class="df-empty">${dfIcon("db")}<b>暂无数据源</b><p>前往 Agent 协作台接入新数据源即可在流水线中查看。</p><button type="button" class="btn sm" onclick="switchView('workbench')">前往 Agent 协作台</button></div>`;
+    pane.innerHTML = `<div class="df-card pane">${df.empty(
+      pipeState.attentionOnly ? "没有需要关注的数据源" : "暂无数据源",
+      pipeState.attentionOnly ? "当前未发现质量阻断或执行失败的渠道。" : "前往 Agent 协作台接入新数据源即可在流水线查看。",
+      pipeState.attentionOnly ? "ok" : "db",
+      pipeState.attentionOnly
+        ? '<button type="button" class="btn sm" onclick="togglePipeAttention()">清除筛选</button>'
+        : '<button type="button" class="btn sm primary" onclick="switchView(\'workbench\')">前往 Agent 协作台</button>'
+    )}</div>`;
     return;
   }
-
-  const attnBanner = pipeState.attentionOnly
-    ? `<div class="df-notice attention-bar"><span>仅显示质量阻断与执行失败的数据源</span><button type="button" class="btn xs" onclick="togglePipeAttention()">清除筛选 ${dfIcon("close", true)}</button></div>`
-    : "";
 
   const schList = st.schedules || [];
+  const attnBar = pipeState.attentionOnly
+    ? `<div class="df-notice attention-bar"><span>仅显示质量阻断与执行失败的数据源</span><button type="button" class="btn xs" onclick="togglePipeAttention()">清除筛选</button></div>`
+    : "";
+
   pane.innerHTML =
-    attnBanner +
+    attnBar +
     visibleDomains
       .map((d) => {
         const domId = d.domain;
@@ -559,125 +632,94 @@ function renderPipelines(st) {
         visibleSrcs.sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)) || (sourceMetrics(b).recCount || 0) - (sourceMetrics(a).recCount || 0));
 
         const selected = getPipeSelectedSet(domId);
-        for (const sid of [...selected]) {
-          if (!allDomSources.some((s) => s.source_id === sid)) selected.delete(sid);
-        }
         const checkedInView = visibleSrcs.filter((s) => selected.has(s.source_id)).length;
         const totalPages = Math.max(1, Math.ceil(visibleSrcs.length / PIPE_PAGE_SIZE));
         const page = Math.max(1, Math.min(pipeState.pages[domId] || 1, totalPages));
         const pageItems = visibleSrcs.slice((page - 1) * PIPE_PAGE_SIZE, page * PIPE_PAGE_SIZE);
-
-        const releasedRecords = allDomSources.reduce((acc, s) => {
-          const ab = s.active_batch;
-          return acc + (ab?.quality_summary?.unique_records || 0);
-        }, 0);
+        const releasedRecords = allDomSources.reduce((acc, s) => acc + (s.active_batch?.quality_summary?.unique_records || 0), 0);
         const domSchedules = schList.filter((sc) => allDomSources.some((s) => s.source_id === sc.source_id)).length;
         const prog = pipeState.batchProgress[domId];
         const busy = Boolean(prog);
         const folded = overview && pipeState.foldedDomains.has(domId);
 
-        const rowsHtml = pageItems
-          .map((s) => {
-            const sid = s.source_id;
-            const m = sourceMetrics(s);
-            const attn = needsAttention(s);
-            const mono = (s.name || sid || "?").slice(0, 1).toUpperCase();
-            const isChecked = selected.has(sid);
-            const openAttr = `onclick="openPipeDrawer('${esc(domId)}','${esc(sid)}')"`;
-            const inspectBtn = m.batch
-              ? `<button type="button" onclick="openBatchInInspector('${esc(m.batch.run_id)}')">体检</button>`
-              : "";
-            const subNote = m.running
-              ? '<small class="pipe-sub-note running">正在执行采集、清洗与体检...</small>'
-              : attn && (m.qs.reasons || []).length
-              ? `<small class="pipe-sub-note err">${esc(m.qs.reasons[0])}</small>`
-              : "";
-            return `<tr class="${attn ? "alert-row" : ""}">
-              <td><label class="df-pick"><input type="checkbox" id="sel-${esc(sid)}" aria-label="选择 ${esc(sid)}" ${busy ? "disabled" : ""} ${isChecked ? "checked" : ""} onchange="togglePipeSource('${esc(domId)}','${esc(sid)}',this.checked)" /></label></td>
-              <td>
-                <button type="button" class="pipe-name" ${openAttr}>
-                  <b>${esc(mono)}</b>
-                  <span>
-                    <span class="pipe-name-top">${esc(s.name || sid)}<span class="pipe-ver-tag">${esc(s.active_version || "v1")}</span></span>
-                    <code class="df-id">${esc(sid)}</code>
-                  </span>
-                </button>
-                ${subNote}
-              </td>
-              <td class="num">${m.recCount == null ? "—" : dfNum(m.recCount)}</td>
-              <td><button type="button" class="df-status-btn" ${openAttr}>${renderStatusChip(m.exitCode, m.running)}</button></td>
-              <td><button type="button" class="pipe-steps" aria-label="查看流水线阶段" ${openAttr}>${renderStepIcons(m.exitCode, m.running)}</button></td>
-              <td class="num">${dfDuration(m.durMs)}</td>
-              <td>${esc(formatPipeTime(m.evalAt, true))}</td>
-              <td>
-                <div class="pipe-tools">
-                  <button type="button" class="blue" id="runbtn-${esc(sid)}" aria-label="单跑 ${esc(sid)}" ${busy || m.running ? "disabled" : ""} onclick="runSourceNow('${esc(sid)}')" title="单跑采集">${dfIcon("play", true)}</button>
-                  ${inspectBtn}
-                  <button type="button" aria-label="更多 ${esc(sid)}" ${openAttr} title="查看详情 / 切换版本 / 导出">${dfIcon("more", true)}</button>
-                </div>
-              </td>
-            </tr>`;
-          })
-          .join("");
-
-        const titleHtml = overview
-          ? `<button type="button" class="pipe-fold" id="fold-${esc(domId)}" aria-expanded="${!folded}" onclick="togglePipeGroup('${esc(domId)}')">${dfIcon("down", true)}${esc(d.name)}<span class="df-count">${visibleSrcs.length} 个渠道</span></button>`
-          : esc(d.name);
+        const rowsHtml = pageItems.length
+          ? pageItems
+              .map((s) => {
+                const m = sourceMetrics(s);
+                const attn = needsAttention(s);
+                const mono = (s.name || s.source_id || "?").slice(0, 1).toUpperCase();
+                const openAttr = `onclick="openPipeDrawer('${df.esc(domId)}','${df.esc(s.source_id)}')"`;
+                return `<tr class="${attn ? "alert-row" : ""}">
+                  <td style="width:36px;text-align:center;"><input type="checkbox" ${busy ? "disabled" : ""} ${selected.has(s.source_id) ? "checked" : ""} onchange="togglePipeSource('${df.esc(domId)}','${df.esc(s.source_id)}',this.checked)" /></td>
+                  <td>
+                    <button type="button" class="pipe-name" ${openAttr}>
+                      <b class="${domId === "news" ? "news" : ""}">${df.esc(mono)}</b>
+                      <span>
+                        <span>${df.esc(s.name || s.source_id)} <span class="df-tag">${df.esc(s.active_version || "v1")}</span></span>
+                        <code class="df-id">${df.esc(s.source_id)}</code>
+                      </span>
+                    </button>
+                  </td>
+                  <td class="num">${m.recCount == null ? "—" : df.num(m.recCount)}</td>
+                  <td>${m.running ? df.status("运行中", "blue") : exitStatusHtml(m.exitCode)}</td>
+                  <td><button type="button" class="pipe-steps" ${openAttr}>${renderStepIcons(m.exitCode, m.running)}</button></td>
+                  <td class="num">${df.duration(m.durMs)}</td>
+                  <td class="muted-xs">${df.esc(df.time(m.evalAt, true))}</td>
+                  <td class="act">
+                    <div class="pipe-tools">
+                      <button type="button" class="blue" ${busy || m.running ? "disabled" : ""} onclick="runSourceNow('${df.esc(s.source_id)}')" title="单跑采集">${df.icon("play", true)}</button>
+                      ${m.batch ? `<button type="button" onclick="openBatchInInspector('${df.esc(m.batch.run_id)}')">体检</button>` : ""}
+                      <button type="button" ${openAttr} title="详情与版本切换">${df.icon("more", true)}</button>
+                    </div>
+                  </td>
+                </tr>`;
+              })
+              .join("")
+          : `<tr><td colspan="8">${df.empty("本大类暂无数据源", "可通过 Agent 协作台接入新数据源。", "db")}</td></tr>`;
 
         const progBar = prog
-          ? `<div class="df-notice"><span>执行中 · ${prog.completed}/${prog.total}（${pipeState.mode === "concurrent" ? "并发" : "串行"}）</span><div class="row-gap"><progress max="${prog.total || 1}" value="${prog.completed}"></progress><button type="button" class="btn xs danger" onclick="cancelDomainRun('${esc(domId)}')">停止本大类</button></div></div>`
+          ? `<div class="df-notice"><span>执行中 · ${prog.completed}/${prog.total}</span><div class="row-gap"><progress max="${prog.total || 1}" value="${prog.completed}"></progress><button type="button" class="btn xs danger" onclick="cancelDomainRun('${df.esc(domId)}')">停止</button></div></div>`
           : "";
 
         return `<section class="pipe-group${folded ? " folded" : ""}">
-          <div class="df-line pipe-head">
-            <div class="df-actions">
-              <h3>${titleHtml}</h3>
-              <small>${dfNum(releasedRecords)} 条已放行 · ${domSchedules} 个定时</small>
-              <button type="button" class="df-link-btn" onclick="openAggDialog('${esc(domId)}')">聚合看板 ${dfIcon("up", true)}</button>
+          <div class="pipe-head">
+            <div class="row-gap">
+              <button type="button" class="pipe-fold" aria-expanded="${!folded}" onclick="togglePipeGroup('${df.esc(domId)}')">
+                ${df.icon("down", true)}${df.esc(d.name)} <span class="df-count">${visibleSrcs.length}</span>
+              </button>
+              <span class="muted-xs">${df.num(releasedRecords)} 条已放行 · ${domSchedules} 个定时</span>
+              <button type="button" class="df-link-btn" onclick="openAggDrawer('${df.esc(domId)}')">聚合看板 ${df.icon("up", true)}</button>
+              <button type="button" class="df-link-btn" onclick="openDomainSchemaDrawer('${df.esc(domId)}')">公共字段 (${d.common_fields_count ?? 0})</button>
             </div>
-            <div class="df-actions pipe-run">
-              <button type="button" class="btn sm" onclick="openScheduleDialog('${esc(domId)}')">${dfIcon("cal", true)}定时任务</button>
-              <div class="df-inline split">
-                <button type="button" class="btn sm primary" ${busy || !visibleSrcs.length ? "disabled" : ""} onclick="runDomainPipelines('${esc(domId)}')">${dfIcon("play", true)}执行${checkedInView ? "已选" : pipeState.attentionOnly ? "筛选" : "全部"} (${checkedInView || visibleSrcs.length})</button>
-                <button type="button" class="btn sm primary" aria-label="大类操作" popovertarget="extra-${esc(domId)}">${dfIcon("down", true)}</button>
-              </div>
-              <div popover id="extra-${esc(domId)}" class="pipe-options" onclick="if(event.target.closest('button'))this.hidePopover()">
-                <h3>${esc(d.name)} (${esc(domId)})</h3>
-                <small class="muted-xs">仅已通过验收放行的批次纳入聚合，单跑不自动触发 Agent。</small>
-                <button type="button" class="btn sm" onclick="openAggDialog('${esc(domId)}')">查看聚合维度分布</button>
-                <button type="button" class="btn sm" onclick="openScheduleDialog('${esc(domId)}')">管理本大类定时任务</button>
-              </div>
+            <div class="row-gap">
+              <button type="button" class="btn sm" onclick="openNewScheduleDrawer('${df.esc(domId)}')">${df.icon("cal", true)}定时</button>
+              <button type="button" class="btn sm primary" ${busy || !visibleSrcs.length ? "disabled" : ""} onclick="runDomainPipelines('${df.esc(domId)}')">
+                ${df.icon("play", true)}执行${checkedInView ? "已选" : "全部"} (${checkedInView || visibleSrcs.length})
+              </button>
             </div>
           </div>
           ${progBar}
-          <div class="df-table">
-            <table class="pipe-table" aria-label="${esc(d.name)}渠道">
+          <div class="df-table-wrap">
+            <table class="df-table">
               <thead>
                 <tr>
-                  <th><label class="df-pick"><input type="checkbox" id="all-${esc(domId)}" aria-label="全选 ${esc(d.name)}" ${busy || !visibleSrcs.length ? "disabled" : ""} ${checkedInView && checkedInView === visibleSrcs.length ? "checked" : ""} data-part="${checkedInView > 0 && checkedInView < visibleSrcs.length}" onchange="togglePipeSelectAll('${esc(domId)}',this.checked)" /></label></th>
+                  <th style="width:36px;text-align:center;"><input type="checkbox" ${busy || !visibleSrcs.length ? "disabled" : ""} ${checkedInView && checkedInView === visibleSrcs.length ? "checked" : ""} onchange="togglePipeSelectAll('${df.esc(domId)}',this.checked)" /></th>
                   <th>数据源</th>
                   <th class="num">记录数</th>
                   <th>体检</th>
                   <th>流水线阶段</th>
-                  <th class="num">采集耗时</th>
-                  <th>体检时间</th>
-                  <th>操作</th>
+                  <th class="num">耗时</th>
+                  <th>最近时间</th>
+                  <th class="act">操作</th>
                 </tr>
               </thead>
               <tbody>${rowsHtml}</tbody>
             </table>
           </div>
-          ${buildPipePager(domId, visibleSrcs.length, page, PIPE_PAGE_SIZE)}
+          ${df.pager(visibleSrcs.length, page, PIPE_PAGE_SIZE, `setPipePage('${df.esc(domId)}',`, "个数据源")}
         </section>`;
       })
       .join("");
-
-  pane.querySelectorAll('[data-part="true"]').forEach((el) => { el.indeterminate = true; });
-}
-
-async function openBatchInInspector(runId) {
-  await loadBatchDetail(runId);
-  switchView("inspector");
 }
 
 function openPipeDrawer(domain, sid) {
@@ -685,72 +727,235 @@ function openPipeDrawer(domain, sid) {
   const s = dom?.sources?.find((x) => x.source_id === sid);
   if (!s) return;
   const m = sourceMetrics(s);
-  const vers = Object.keys(s.versions || {});
-  const verOpts = vers
-    .map((v) => `<option value="${esc(v)}" ${v === s.active_version ? "selected" : ""}>${esc(v)}</option>`)
+  const verOpts = Object.keys(s.versions || {})
+    .map((v) => `<option value="${df.esc(v)}" ${v === s.active_version ? "selected" : ""}>${df.esc(v)}</option>`)
     .join("");
-  const s0 = m.batch ? (m.exitCode === 3 ? "fail" : "ok") : "";
-  const s1 = m.batch ? (m.exitCode === 0 ? "ok" : m.exitCode === 2 ? "warn" : "fail") : "";
-  const s2 = m.batch ? (m.exitCode === 0 ? "ok" : m.exitCode === 2 ? "warn" : "fail") : "";
-  const reasonsHtml = (m.qs.reasons || [])
-    .map((r) => `<div class="df-alert warn">${esc(r)}</div>`)
-    .join("");
+  const reasonsHtml = (m.qs.reasons || []).map((r) => `<div class="df-alert warn">${df.esc(r)}</div>`).join("");
 
-  document.getElementById("pipeDrawerTitle").textContent = s.name || sid;
-  document.getElementById("pipeDrawerBody").innerHTML = `
+  df.drawer(
+    "pipeDrawer",
+    s.name || sid,
+    `
     <div class="row-gap">
-      <code class="df-id">${esc(sid)}</code>
-      ${renderStatusChip(m.exitCode, m.running)}
-      ${m.batch?.gate_decision ? `<span class="pill ${m.batch.gate_decision === "allow" ? "pill-ok" : "pill-warn"}">门禁：${esc(m.batch.gate_decision)}</span>` : ""}
+      <code class="df-id">${df.esc(sid)}</code>
+      ${m.running ? df.status("运行中", "blue") : exitStatusHtml(m.exitCode)}
+      ${m.batch?.gate_decision ? df.tag("门禁：" + m.batch.gate_decision, m.batch.gate_decision === "allow" ? "green" : "amber") : ""}
     </div>
     ${reasonsHtml}
-    <div class="drawer-kv"><small>数据大类</small><span>${esc(dom.name)} (${esc(domain)})</span></div>
-    <div class="drawer-kv"><small>入口 URL</small><span style="font-size:12px;">${esc(s.url || "—")}</span></div>
-    <div class="drawer-kv"><small>流程版本切换</small>
-      <span class="row-gap" style="justify-content:flex-end;">
-        <select id="ver-${esc(sid)}" style="min-height:28px;padding:2px 8px;font-size:12px;">${verOpts}</select>
-        <button type="button" class="btn xs" onclick="switchSourceVersion('${esc(sid)}')">切换</button>
+    <div class="drawer-kv"><small>数据大类</small><span>${df.esc(dom.name)} (${df.esc(domain)})</span></div>
+    <div class="drawer-kv"><small>入口 URL</small><span class="truncate" style="max-width:260px;">${df.esc(s.url || "—")}</span></div>
+    <div class="drawer-kv"><small>流程版本</small>
+      <span class="row-gap">
+        <select id="drawerVerSelect" style="min-height:28px;">${verOpts}</select>
+        <button type="button" class="btn xs" onclick="switchSourceVersion('${df.esc(sid)}')">切换</button>
       </span>
     </div>
-    <div class="drawer-kv"><small>已放行批次</small><span class="df-id">${esc(s.active_batch_id || "无")}</span></div>
-    <div class="drawer-kv"><small>最近记录数</small><span>${m.recCount == null ? "—" : dfNum(m.recCount)}</span></div>
-    <div class="drawer-kv"><small>采集耗时</small><span>${dfDuration(m.durMs)}</span></div>
-    <div class="drawer-kv"><small>最近体检时间</small><span>${esc(formatPipeTime(m.evalAt, false))}</span></div>
-    <div class="drawer-kv"><small>流水线阶段</small>
-      <span class="stepper">
-        <span class="step-chip ${s0}">0采集</span>
-        <span class="step-chip ${s1}">1清洗</span>
-        <span class="step-chip ${s2}">2体检</span>
-      </span>
+    <div class="drawer-kv"><small>已放行批次</small><span class="df-id">${df.esc(s.active_batch_id || "无")}</span></div>
+    <div class="drawer-kv"><small>最近记录数</small><span>${m.recCount == null ? "—" : df.num(m.recCount)}</span></div>
+    <div class="drawer-kv"><small>采集耗时</small><span>${df.duration(m.durMs)}</span></div>
+    <div class="drawer-kv"><small>最近体检时间</small><span>${df.esc(df.time(m.evalAt, false))}</span></div>
+    <div id="drawerPagBox" class="stack-xs" style="margin-top:4px;">
+      <div class="muted-xs" style="font-weight:600;">分页决策预估与策略</div>
+      <div class="muted-xs">正在加载分页决策预估...</div>
     </div>
-    <div class="row-gap" style="margin-top:6px;">
-      <button type="button" class="btn sm primary" onclick="document.getElementById('pipeDrawer').close(); runSourceNow('${esc(sid)}')">${dfIcon("play", true)}单跑采集</button>
-      ${m.batch ? `<button type="button" class="btn sm" onclick="document.getElementById('pipeDrawer').close(); openBatchInInspector('${esc(m.batch.run_id)}')">体检与溯源</button>` : ""}
+    <div class="row-gap" style="margin-top:8px;">
+      <button type="button" class="btn sm primary" onclick="df.el('pipeDrawer').close(); runSourceNow('${df.esc(sid)}')">${df.icon("play", true)}单跑采集</button>
+      ${m.batch ? `<button type="button" class="btn sm" onclick="df.el('pipeDrawer').close(); openBatchInInspector('${df.esc(m.batch.run_id)}')">体检与溯源</button>` : ""}
       <a class="btn sm" href="/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}" target="_blank">导出包 (.zip)</a>
-      <button type="button" class="btn sm" onclick="document.getElementById('pipeDrawer').close(); openScheduleDialog('${esc(domain)}','${esc(sid)}')">定时任务</button>
-      ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" onclick="document.getElementById('pipeDrawer').close(); initiateRevision('${esc(sid)}','${esc(m.batch.run_id)}')">交给 Agent 复核</button>` : ""}
+      ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" onclick="df.el('pipeDrawer').close(); initiateRevision('${df.esc(sid)}','${df.esc(m.batch.run_id)}')">人工修正</button>` : ""}
+    </div>`
+  );
+  loadDrawerPaginationPreview(sid);
+}
+
+async function loadDrawerPaginationPreview(sid) {
+  const box = df.el("drawerPagBox");
+  if (!box) return;
+  try {
+    const data = await df.api(`/api/sources/${encodeURIComponent(sid)}/pagination-preview`);
+    const ps = data.pagination_scheduling || {};
+    const avail = data.available_nodes || [];
+    const bound = new Set(Array.isArray(ps.page_nodes) ? ps.page_nodes : []);
+    const nodeChecks = avail
+      .map(
+        (nid) => `<label class="inline-check muted-xs"><input type="checkbox" class="dr-pag-node" value="${df.esc(nid)}" ${bound.has(nid) ? "checked" : ""} /><code>${df.esc(nid)}</code></label>`
+      )
+      .join("");
+    box.innerHTML = `
+      <div class="muted-xs" style="font-weight:600;">分页决策预估（只读，零请求）</div>
+      ${df.renderPaginationCard(data.preview)}
+      <div class="df-card" style="padding:10px 12px;margin-top:6px;">
+        <div class="muted-xs" style="font-weight:600;margin-bottom:7px;">分页调度设置（下次运行生效）</div>
+        <div class="form-grid-2">
+          <label class="df-field">最低并发页数<input id="drPagMin" type="number" min="1" placeholder="默认(3/16)" value="${df.esc(ps.min_parallel_pages ?? "")}" /></label>
+          <label class="df-field">请求间隔(秒)<input id="drPagDelay" type="number" min="0" max="60" step="0.1" placeholder="0" value="${df.esc(ps.request_delay_sec ?? "")}" /></label>
+          <div class="wide df-field">绑定分页出口节点（最多 8 个，留空自动使用启用池）
+            <div class="page-nodes-box">${nodeChecks || '<span class="muted-xs">暂无可用 HTTP 节点</span>'}</div>
+          </div>
+        </div>
+        <div class="row-gap" style="margin-top:8px;">
+          <button type="button" class="btn xs primary" onclick="saveSourcePaginationConfig('${df.esc(sid)}')">保存分页配置</button>
+        </div>
+      </div>`;
+  } catch (err) {
+    box.innerHTML = `<div class="muted-xs" style="font-weight:600;">分页决策预估</div><div class="df-alert warn">${df.esc(err.message)}</div>`;
+  }
+}
+
+async function saveSourcePaginationConfig(sid) {
+  const rawMin = df.el("drPagMin")?.value.trim() || "";
+  const rawDelay = df.el("drPagDelay")?.value.trim() || "";
+  const nodes = [...document.querySelectorAll(".dr-pag-node:checked")].map((el) => el.value);
+  try {
+    await df.api(`/api/sources/${encodeURIComponent(sid)}/pagination-config`, {
+      method: "POST",
+      body: JSON.stringify({
+        min_parallel_pages: rawMin === "" ? null : parseInt(rawMin, 10),
+        request_delay_sec: rawDelay === "" ? null : parseFloat(rawDelay),
+        page_nodes: nodes,
+      }),
+    });
+    df.toast("分页调度配置已保存（已持久化至 PostgreSQL）");
+    await loadDrawerPaginationPreview(sid);
+  } catch (err) {
+    df.toast("保存分页配置失败：" + err.message, true);
+  }
+}
+
+async function openDomainSchemaDrawer(domain) {
+  try {
+    const prof = await df.api(`/api/domains/${encodeURIComponent(domain)}/schema`);
+    renderDomainSchemaDrawer(prof);
+  } catch (err) {
+    df.toast("读取公共字段失败：" + err.message, true);
+  }
+}
+
+async function rebuildDomainSchema(domain) {
+  try {
+    const prof = await df.api("/api/domains/schemas/rebuild", {
+      method: "POST",
+      body: JSON.stringify({ domain }),
+    });
+    renderDomainSchemaDrawer(prof);
+    df.toast(`已重新聚合 ${prof.domain_name || domain} 公共字段`);
+    await refreshAll();
+  } catch (err) {
+    df.toast("重聚公共字段失败：" + err.message, true);
+  }
+}
+
+function renderDomainSchemaDrawer(prof) {
+  const dom = prof.domain || "";
+  const fields = Object.values(prof.fields || {});
+  fields.sort((a, b) => Number(Boolean(b.is_common)) - Number(Boolean(a.is_common)) || (b.seen_count || 0) - (a.seen_count || 0));
+  const rowsHtml = fields.length
+    ? fields
+        .map((f) => {
+          const covPct = prof.source_count > 0 ? `${f.seen_count}/${prof.source_count} (${Math.round((f.coverage_ratio || 0) * 100)}%)` : "模板种子";
+          const learned = (f.learned_paths || []).map((p) => `<span class="df-tag blue">${df.esc(p)}</span>`).join(" ");
+          const statics = (f.static_aliases || []).filter((p) => !(f.learned_paths || []).includes(p)).slice(0, 6).map((p) => `<span class="df-tag">${df.esc(p)}</span>`).join(" ");
+          return `<tr>
+            <td><code>${df.esc(f.field)}</code></td>
+            <td>${f.is_common ? df.tag("公共", "green") : df.tag("扩展")}</td>
+            <td class="muted-xs">${df.esc(f.type || "string")}</td>
+            <td class="muted-xs">${df.esc(covPct)}</td>
+            <td><div class="row-gap" style="gap:4px;">${learned}${statics || (!learned ? '<span class="muted-xs">—</span>' : "")}</div></td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5">${df.empty("暂无字段沉淀", "接入同大类数据源后自动聚合。", "layers")}</td></tr>`;
+
+  const srcs = (prof.contributing_sources || []).map((s) => `<span class="df-tag">${df.esc(s)}</span>`).join(" ");
+  df.drawer(
+    "domainSchemaDrawer",
+    `公共字段与嗅探别名 · ${prof.domain_name || dom} (${dom})`,
+    `
+    <div class="row-gap" style="justify-content:space-between;">
+      <div class="muted-sm">参与聚合：<strong>${prof.source_count || 0}</strong> 个源 · 公共字段：<strong>${(prof.common_fields || []).length}</strong> 个 · 更新：${df.esc(df.time(prof.updated_at, true))}</div>
+      <button type="button" class="btn xs primary" onclick="rebuildDomainSchema('${df.esc(dom)}')">重新聚合沉淀</button>
     </div>
-  `;
-  const dlg = document.getElementById("pipeDrawer");
-  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
-  dlg.showModal();
+    ${srcs ? `<div class="row-gap" style="gap:4px;"><span class="muted-xs">贡献源：</span>${srcs}</div>` : ""}
+    <div class="df-card pane" style="flex:1;min-height:0;">
+      <div class="df-table-wrap">
+        <table class="df-table">
+          <thead><tr><th>规范字段</th><th>级别</th><th>类型</th><th>源覆盖</th><th>实测路径(蓝) / 静态别名(灰)</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    </div>`,
+    "min(780px, 92vw)"
+  );
 }
 
-async function openAggDialog(domain) {
-  const dlg = document.getElementById("aggDialog");
-  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
-  dlg.showModal();
-  await loadAggregate(domain);
+async function openAggDrawer(domain) {
+  aggState = { domain, page: 1, sourceId: "", q: "" };
+  await loadAggDrawerPage(1);
 }
 
-function openScheduleDialog(domain, sourceId = "") {
-  const dlg = document.getElementById("schDialog");
-  const dom = (stateCache?.domains || []).find((d) => d.domain === domain);
-  const defaultSid = sourceId || dom?.sources?.[0]?.source_id || "demo_jobs";
-  const inp = document.getElementById("schSource");
-  if (inp) inp.value = defaultSid;
-  dlg.onclick = (e) => { if (e.target === dlg) dlg.close(); };
-  dlg.showModal();
+async function loadAggDrawerPage(page = 1) {
+  aggState.page = page;
+  try {
+    const qs = new URLSearchParams({
+      page: String(page),
+      page_size: String(AGG_PAGE_SIZE),
+    });
+    if (aggState.sourceId) qs.set("source_id", aggState.sourceId);
+    if (aggState.q) qs.set("q", aggState.q);
+    const data = await df.api(`/api/aggregate/${encodeURIComponent(aggState.domain)}?${qs.toString()}`);
+    const dims = data.dimensions || {};
+    const makeBars = (title, pairs) => {
+      const maxv = Math.max(1, ...(pairs || []).map((p) => p[1]));
+      const rows = (pairs || [])
+        .slice(0, 4)
+        .map(
+          ([k, v]) => `<div class="bar-row"><span class="truncate" style="width:54px;">${df.esc(k)}</span><div class="bar-fill" style="width:${Math.round((v / maxv) * 60)}px;"></div><span class="muted-xs">${v}</span></div>`
+        )
+        .join("");
+      return `<div class="agg-stat"><div class="agg-stat-title">${title}</div>${rows || '<div class="muted-xs">暂无</div>'}</div>`;
+    };
+    const items = data.items || [];
+    const rowsHtml = items.length
+      ? items
+          .map(
+            (r) => `<tr>
+              <td><code class="df-id">${df.esc(r.record_id || r.job_id || r.news_id || "")}</code></td>
+              <td class="truncate" style="max-width:200px;">${df.esc(r.title || r.name || "—")}</td>
+              <td>${df.esc(r.source_id || "—")}</td>
+              <td>${df.esc((r.cities || r.locations || []).slice(0, 2).join("、") || "—")}</td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4">${df.empty("暂无已放行聚合记录", "仅 exit_code=0 的正式批次纳入聚合。", "layers")}</td></tr>`;
+
+    df.drawer(
+      "aggDrawer",
+      `聚合看板 · ${aggState.domain}（共 ${df.num(data.total_records)} 条）`,
+      `
+      <div class="row-gap">
+        <button type="button" class="btn xs ${aggState.domain === "recruitment" ? "primary" : ""}" onclick="openAggDrawer('recruitment')">招聘职位</button>
+        <button type="button" class="btn xs ${aggState.domain === "news" ? "primary" : ""}" onclick="openAggDrawer('news')">新闻快讯</button>
+        <input type="search" id="aggSearchInput" value="${df.esc(aggState.q)}" placeholder="过滤关键词/标题" style="margin-left:auto;width:170px;" onkeydown="if(event.key==='Enter'){aggState.q=this.value.trim();loadAggDrawerPage(1);}" />
+      </div>
+      <div class="agg-bars-grid">
+        ${makeBars("按数据源", dims.by_source)}
+        ${makeBars("按城市", dims.by_city)}
+        ${makeBars("按关键词", dims.by_keyword)}
+      </div>
+      <div class="df-card pane">
+        <div class="df-table-wrap">
+          <table class="df-table">
+            <thead><tr><th>记录 ID</th><th>标题</th><th>数据源</th><th>城市</th></tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+        ${df.pager(data.total ?? data.total_records, data.page || 1, data.page_size || AGG_PAGE_SIZE, "loadAggDrawerPage", "条记录")}
+      </div>`,
+      "var(--df-size-report)"
+    );
+  } catch (err) {
+    df.toast("聚合查询失败：" + err.message, true);
+  }
 }
 
 async function runDomainPipelines(domain) {
@@ -767,9 +972,10 @@ async function runDomainPipelines(domain) {
   renderPipelineMetrics(stateCache);
   renderPipelines(stateCache);
 
-  const workers = pipeState.mode === "concurrent"
-    ? Math.max(1, Math.min(8, parseInt(document.getElementById("maxWorkersInput")?.value || "3", 10) || 3))
-    : 1;
+  const workers =
+    pipeState.mode === "concurrent"
+      ? Math.max(1, Math.min(8, parseInt(df.el("maxWorkersInput")?.value || "3", 10) || 3))
+      : 1;
   let cursor = 0;
   async function worker() {
     while (cursor < targets.length && !prog.cancelled) {
@@ -778,9 +984,9 @@ async function runDomainPipelines(domain) {
       renderPipelineMetrics(stateCache);
       renderPipelines(stateCache);
       try {
-        await api(`/api/sources/${encodeURIComponent(sid)}/run`, { method: "POST", body: "{}" });
+        await df.api(`/api/sources/${encodeURIComponent(sid)}/run`, { method: "POST", body: "{}" });
       } catch (err) {
-        console.error(`Run failed for ${sid}:`, err);
+        df.toast(`${sid} 执行失败：${err.message}`, true);
       } finally {
         pipeState.runningSources.delete(sid);
         prog.completed += 1;
@@ -790,566 +996,589 @@ async function runDomainPipelines(domain) {
   }
   await Promise.all(Array.from({ length: Math.min(workers, targets.length) }, () => worker()));
   delete pipeState.batchProgress[domain];
+  df.toast(`${dom.name} 批量执行完成（${prog.completed}/${prog.total}）`);
   await refreshAll();
 }
 
 function cancelDomainRun(domain) {
   if (pipeState.batchProgress[domain]) pipeState.batchProgress[domain].cancelled = true;
 }
-
 function cancelAllPipelineRuns() {
-  for (const dom of Object.keys(pipeState.batchProgress)) {
-    pipeState.batchProgress[dom].cancelled = true;
-  }
+  for (const dom of Object.keys(pipeState.batchProgress)) pipeState.batchProgress[dom].cancelled = true;
 }
 
 async function runSourceNow(sourceId) {
   pipeState.runningSources.add(sourceId);
-  if (stateCache) {
-    renderPipelineMetrics(stateCache);
-    renderPipelines(stateCache);
-  }
+  if (stateCache) { renderPipelineMetrics(stateCache); renderPipelines(stateCache); }
   try {
-    const res = await api(`/api/sources/${encodeURIComponent(sourceId)}/run`, { method: "POST", body: JSON.stringify({}) });
+    const res = await df.api(`/api/sources/${encodeURIComponent(sourceId)}/run`, {
+      method: "POST",
+      body: JSON.stringify({ record_pagination_session: true }),
+    });
+    df.toast(`${sourceId} 运行完成（退出码 ${res.exit_code}）`, res.exit_code !== 0);
     await refreshAll();
-    selectedBatch = res;
-    await loadBatchDetail(res.run_id);
+    selectedBatchId = res.run_id;
     switchView("inspector");
-  } catch (e) {
-    alert("单跑失败：" + e.message);
+    await loadBatchDetail(res.run_id);
+  } catch (err) {
+    df.toast("单跑失败：" + err.message, true);
   } finally {
     pipeState.runningSources.delete(sourceId);
-    if (stateCache) {
-      renderPipelineMetrics(stateCache);
-      renderPipelines(stateCache);
-    }
+    if (stateCache) { renderPipelineMetrics(stateCache); renderPipelines(stateCache); }
   }
 }
 
 async function switchSourceVersion(sourceId) {
-  const ver = document.getElementById(`ver-${sourceId}`)?.value;
+  const ver = df.el("drawerVerSelect")?.value;
   if (!ver) return;
   try {
-    await api(`/api/sources/${encodeURIComponent(sourceId)}/switch`, {
+    await df.api(`/api/sources/${encodeURIComponent(sourceId)}/switch`, {
       method: "POST",
       body: JSON.stringify({ version: ver, note: "控制台切换版本" }),
     });
-    await refreshAll();
-    document.getElementById("pipeDrawer")?.close();
-  } catch (e) {
-    alert("切换失败：" + e.message);
-  }
-}
-
-async function loadAggregate(domain) {
-  const data = await api(`/api/aggregate/${encodeURIComponent(domain)}`);
-  const dims = data.dimensions || {};
-  const makeBars = (title, pairs) => {
-    const maxv = Math.max(1, ...(pairs || []).map((p) => p[1]));
-    const rows = (pairs || []).slice(0, 5).map(([k, v]) => `
-      <div class="bar-row">
-        <span style="min-width:52px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(k)}</span>
-        <div class="bar-fill" style="width:${Math.round((v / maxv) * 58)}px;"></div>
-        <span class="muted-xs">${v}</span>
-      </div>`).join("");
-    return `<div class="agg-stat"><div class="agg-stat-title">${title}</div>${rows || '<div class="muted-xs">暂无</div>'}</div>`;
-  };
-  document.getElementById("aggregateCards").innerHTML = `
-    <div class="agg-stat"><div class="agg-stat-title">已放行记录</div><div class="agg-stat-val">${data.total_records}</div></div>
-    <div class="agg-stat"><div class="agg-stat-title">聚合源数</div><div class="agg-stat-val">${(data.used_batches || []).length}</div></div>
-    ${makeBars("按数据源", dims.by_source)}
-    ${makeBars("按城市", dims.by_city)}
-    ${makeBars("按关键词", dims.by_keyword)}
-  `;
-  document.getElementById("aggregateBox").textContent = JSON.stringify(
-    { domain: data.domain, used_batches: data.used_batches, total_records: data.total_records, dimensions: dims },
-    null,
-    2
-  );
-}
-
-function renderSchedules(schedules) {
-  const el = document.getElementById("schedulesList");
-  el.innerHTML = schedules.length
-    ? schedules.map((s) => `
-      <div class="list-item" style="cursor:default;">
-        <div style="min-width:0;">
-          <strong>${esc(s.name)}</strong> <span class="pill pill-accent">${esc(s.cron)}</span>
-          <div class="muted-xs">${esc(s.source_id)} · 下次 ${(esc(s.next_run_at || "")).slice(0, 16)}</div>
-        </div>
-        ${s.last_exit_code !== null && s.last_exit_code !== undefined ? pillForExit(s.last_exit_code) : '<span class="pill">待触发</span>'}
-      </div>`).join("")
-    : '<div class="muted-xs">暂无定时任务。</div>';
-}
-
-document.getElementById("scheduleForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  try {
-    await api("/api/schedules", {
-      method: "POST",
-      body: JSON.stringify({
-        source_id: document.getElementById("schSource").value.trim(),
-        cron: document.getElementById("schCron").value.trim(),
-        name: document.getElementById("schName").value.trim(),
-      }),
-    });
+    df.el("pipeDrawer")?.close();
+    df.toast(`已切换 ${sourceId} 至 ${ver}`);
     await refreshAll();
   } catch (err) {
-    alert("创建定时失败：" + err.message);
+    df.toast("切换失败：" + err.message, true);
   }
-});
+}
 
-/* ---------------- Inspector & Provenance ---------------- */
-function renderBatchList(st) {
-  const batches = [];
-  for (const d of st.domains || []) {
-    for (const s of d.sources || []) {
-      for (const b of s.recent_batches || []) batches.push(b);
-    }
+/* ---------------- VIEW 2: INSPECTOR & PROVENANCE (Server-Paginated) ---------------- */
+function switchInsTab(tab) {
+  document.querySelectorAll("[data-instab]").forEach((b) => b.classList.toggle("active", b.dataset.instab === tab));
+  for (const k of ["records", "fields", "pagination", "diag"]) {
+    df.el(`ins-tab-${k}`)?.classList.toggle("active", k === tab);
   }
-  batches.sort((a, b) => (b.started_at || "").localeCompare(a.started_at || ""));
-  document.getElementById("batchCountBadge").textContent = batches.length;
-  const el = document.getElementById("batchList");
-  el.innerHTML = batches.length
-    ? batches.map((b) => `
-      <div class="list-item ${selectedBatch && selectedBatch.run_id === b.run_id ? "selected" : ""}" onclick="loadBatchDetail('${esc(b.run_id)}')">
-        <div style="min-width:0;">
-          <strong>${esc(b.source_id)}</strong> <span class="muted-xs">${esc(b.flow_version)}</span>
-          <div class="muted-xs" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(b.run_id)}</div>
-        </div>
-        ${pillForExit(b.exit_code)}
-      </div>`).join("")
-    : '<div class="muted-xs">暂无运行批次。</div>';
+}
+function switchProvTab(tab) {
+  document.querySelectorAll("[data-provtab]").forEach((b) => b.classList.toggle("active", b.dataset.provtab === tab));
+  for (const k of ["record", "attempts", "raw"]) {
+    df.el(`prov-tab-${k}`)?.classList.toggle("active", k === tab);
+  }
+}
+
+let _insRecTimer = null;
+function debounceInsRecords() {
+  clearTimeout(_insRecTimer);
+  _insRecTimer = setTimeout(() => { insRecPage = 1; loadBatchRecordsPage(); }, 220);
+}
+
+async function openBatchInInspector(runId) {
+  selectedBatchId = runId;
+  switchView("inspector");
+  await loadBatchDetail(runId);
+}
+
+async function loadBatchesPage(page = insBatchPage) {
+  insBatchPage = page;
+  const qs = new URLSearchParams({ page: String(page), page_size: String(INS_BATCH_PAGE_SIZE) });
+  const src = df.el("insFilterSource")?.value || "";
+  const ec = df.el("insFilterExit")?.value || "";
+  if (src) qs.set("source_id", src);
+  if (ec !== "") qs.set("exit_code", ec);
+
+  try {
+    const data = await df.api(`/api/batches?${qs.toString()}`);
+    const st = data.stats || {};
+    df.el("navCountBatches").textContent = st.total_batches || "";
+    df.el("batchBackendPill").textContent = data.backend === "postgresql" ? "PG SQL" : "JSON";
+    df.el("batchBackendPill").className = "pill " + (data.backend === "postgresql" ? "pill-ok" : "pill");
+
+    df.el("inspectorMetrics").innerHTML = df.metrics([
+      ["总批次数", df.num(st.total_batches), "layers"],
+      ["通过 (0)", df.num(st.ok_batches), "ok", "green"],
+      ["质量阻断 (2)", df.num(st.warn_batches), "warn", "amber"],
+      ["执行失败 (3)", df.num(st.fail_batches), "warn", "red"],
+      ["累计记录", df.num(st.total_records), "db", "blue"],
+    ]);
+
+    const items = data.items || [];
+    df.el("batchList").innerHTML = items.length
+      ? items
+          .map(
+            (b) => `<div class="batch-item ${selectedBatchId === b.run_id ? "selected" : ""}" onclick="loadBatchDetail('${df.esc(b.run_id)}')">
+              <div class="batch-item-top">
+                <strong class="truncate">${df.esc(b.source_id)} <span class="muted-xs">${df.esc(b.flow_version)}</span></strong>
+                ${exitStatusHtml(b.exit_code)}
+              </div>
+              <div class="batch-item-id">${df.esc(b.run_id)}</div>
+              <div class="muted-xs">${df.esc(df.time(b.started_at, true))} · ${df.num((b.quality_summary || {}).unique_records ?? 0)} 条</div>
+            </div>`
+          )
+          .join("")
+      : df.empty("暂无批次", "可前往流水线运行数据源产生批次。", "layers");
+
+    df.el("batchPager").innerHTML = df.pager(data.total, data.page, data.page_size, "loadBatchesPage", "批", true);
+  } catch (err) {
+    df.toast("加载批次失败：" + err.message, true);
+  }
 }
 
 async function loadBatchDetail(runId) {
-  const detail = await api(`/api/batches/${encodeURIComponent(runId)}`);
-  selectedBatch = detail.run;
-  renderBatchList(stateCache);
-  const q = detail.quality;
-  const btn = document.getElementById("initiateRevisionBtn");
-  btn.disabled = false;
-  btn.onclick = () => initiateRevision(detail.run.source_id, detail.run.run_id);
+  selectedBatchId = runId;
+  insRecPage = 1;
+  document.querySelectorAll(".batch-item").forEach((el) => el.classList.toggle("selected", el.textContent.includes(runId)));
+  try {
+    const detail = await df.api(`/api/batches/${encodeURIComponent(runId)}`);
+    currentBatchDetail = detail;
+    const q = detail.quality || {};
+    const runMeta = detail.run || {};
 
-  const recsHtml = (detail.clean || []).map((r) => {
-    const rid = r.record_id;
-    const hasAnom = (r.anomalies || []).length > 0;
-    return `<button class="btn xs ${hasAnom ? "warn" : ""}" onclick="loadProvenance('${esc(runId)}','${esc(rid)}')">${esc(rid)}${hasAnom ? " ⚠" : ""}</button>`;
-  }).join("");
+    df.el("insSelectedRunPill").classList.remove("hidden");
+    df.el("insSelectedRunPill").textContent = runId;
 
-  document.getElementById("batchDetailBox").innerHTML = `
-    <div class="row-gap">
-      ${pillForExit(q.exit_code)}
-      <span class="pill">任务 ${q.logical_tasks}</span>
-      <span class="pill">尝试 ${q.attempts}</span>
-      <span class="pill">恢复 ${q.recovered_timeouts}</span>
-      <span class="pill">唯一 ${q.unique_records}</span>
-      <span class="pill">模型 ${detail.run.model_calls}</span>
-    </div>
-    <div class="muted-xs">基线：${esc(q.baseline || "无（首次）")} · 站点请求：${detail.run.site_requests} · 耗时：${detail.run.duration_ms}ms</div>
-    ${q.reasons && q.reasons.length ? `<div class="df-alert error">${esc(q.reasons.join("；"))}</div>` : ""}
-    <div class="muted-xs">原始缺失：${esc(JSON.stringify(q.source_missing))} · 清洗新增缺失：${esc(JSON.stringify(q.clean_missing))}</div>
-    <div class="row-gap">${recsHtml || '<span class="muted-xs">无清洗记录</span>'}</div>
-    <pre class="code-box">${esc(JSON.stringify({ changes: q.changes, field_stats: q.field_stats }, null, 2))}</pre>
-  `;
+    const revBtn = df.el("initiateRevisionBtn");
+    revBtn.disabled = false;
+    revBtn.onclick = () => initiateRevision(runMeta.source_id, runMeta.run_id);
+
+    const repBtn = df.el("replayBatchBtn");
+    repBtn.disabled = false;
+    repBtn.onclick = () => replayBatch(runMeta.source_id, runMeta.run_id);
+
+    df.el("insBatchSummary").innerHTML = `
+      ${exitStatusHtml(q.exit_code)}
+      <span class="pill">任务 ${q.logical_tasks ?? 0}</span>
+      <span class="pill">尝试 ${q.attempts ?? 0}</span>
+      <span class="pill">恢复 ${q.recovered_timeouts ?? 0}</span>
+      <span class="pill">唯一 ${q.unique_records ?? 0}</span>
+      <span class="pill">耗时 ${df.duration(runMeta.duration_ms)}</span>
+      <span class="pill">模型 ${runMeta.model_calls ?? 0}</span>
+    `;
+
+    // Fields & Changes tab
+    const reasonsHtml = (q.reasons || []).length ? `<div class="df-alert warn">${df.esc(q.reasons.join("；"))}</div>` : "";
+    const fsRows = Object.entries(q.field_stats || {})
+      .map(
+        ([f, s]) => `<tr><td><code>${df.esc(f)}</code></td><td class="num">${df.esc(s.missing_fraction || "—")}</td><td class="num">${df.esc(s.empty_count ?? 0)}</td></tr>`
+      )
+      .join("");
+    df.el("insFieldsBox").innerHTML = `
+      ${reasonsHtml}
+      <div class="muted-xs">基线：${df.esc(q.baseline || "无（首次）")} · 原始缺失：${df.esc(JSON.stringify(q.source_missing || []))} · 清洗新增缺失：${df.esc(JSON.stringify(q.clean_missing || []))}</div>
+      ${fsRows ? `<table class="df-table"><thead><tr><th>字段</th><th class="num">缺失比例</th><th class="num">空值数</th></tr></thead><tbody>${fsRows}</tbody></table>` : ""}
+      <pre class="code-box">${df.esc(JSON.stringify(q.changes || {}, null, 2))}</pre>
+    `;
+
+    // Pagination Decision tab
+    const pagBox = df.el("insPaginationBox");
+    if (pagBox) {
+      pagBox.innerHTML = df.renderPaginationCard(runMeta.pagination_decision);
+    }
+
+    // Diagnostics & Repair tab
+    df.el("insDiagBox").innerHTML = `
+      <div class="muted-xs" style="font-weight:600;">anomalies.json</div>
+      <pre class="code-box">${df.esc(detail.anomalies ? JSON.stringify(detail.anomalies, null, 2) : "无异常归因包")}</pre>
+      <div class="muted-xs" style="font-weight:600;">repair_log</div>
+      <pre class="code-box">${df.esc(detail.repair_log ? JSON.stringify(detail.repair_log, null, 2) : "无自动/人工修复记录")}</pre>
+    `;
+
+    await loadBatchRecordsPage(1);
+  } catch (err) {
+    df.toast("加载批次详情失败：" + err.message, true);
+  }
+}
+
+async function loadBatchRecordsPage(page = insRecPage) {
+  if (!selectedBatchId) return;
+  insRecPage = page;
+  const qs = new URLSearchParams({
+    page: String(page),
+    page_size: String(INS_REC_PAGE_SIZE),
+    anomalies_only: df.el("insRecAnomOnly")?.checked ? "1" : "0",
+  });
+  const q = df.el("insRecSearch")?.value.trim();
+  if (q) qs.set("q", q);
+  try {
+    const data = await df.api(`/api/batches/${encodeURIComponent(selectedBatchId)}/records?${qs.toString()}`);
+    const items = data.items || [];
+    df.el("insRecordsBody").innerHTML = items.length
+      ? items
+          .map((r) => {
+            const rid = r.record_id || r.job_id || r.news_id || "";
+            const hasAnom = (r.anomalies || []).length > 0;
+            const loc = (r.cities || r.locations || []).slice(0, 2).join("、") || (r.keywords || []).slice(0, 2).join("、") || "—";
+            return `<tr class="${hasAnom ? "alert-row" : ""}">
+              <td><code class="df-id">${df.esc(rid)}</code></td>
+              <td class="truncate" style="max-width:170px;">${df.esc(r.title || r.name || rid)}</td>
+              <td class="muted-xs truncate" style="max-width:100px;">${df.esc(loc)}</td>
+              <td class="num">${hasAnom ? df.status("异常", "amber") : df.status("正常", "green")}</td>
+              <td class="act"><button type="button" class="btn xs" onclick="loadProvenance('${df.esc(selectedBatchId)}','${df.esc(rid)}')">溯源</button></td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="5">${df.empty("无匹配记录", "调整搜索或取消「仅看异常」。", "layers")}</td></tr>`;
+    df.el("insRecordsPager").innerHTML = df.pager(data.total, data.page, data.page_size, "loadBatchRecordsPage", "条");
+  } catch (err) {
+    df.toast("加载清洗记录失败：" + err.message, true);
+  }
 }
 
 async function loadProvenance(runId, recordId) {
-  const data = await api(`/api/batches/${encodeURIComponent(runId)}/provenance?record_id=${encodeURIComponent(recordId)}`);
-  document.getElementById("provenanceBox").textContent = JSON.stringify(data, null, 2);
+  try {
+    const data = await df.api(`/api/batches/${encodeURIComponent(runId)}/provenance?record_id=${encodeURIComponent(recordId)}`);
+    df.el("provRecordPill").classList.remove("hidden");
+    df.el("provRecordPill").textContent = recordId;
+    df.el("provRecordBox").innerHTML = `
+      <div class="row-gap" style="margin-bottom:8px;">
+        <span class="muted-xs" style="font-weight:600;">raw_refs：</span>
+        ${(data.record?.raw_refs || []).map((r) => `<span class="df-tag blue">${df.esc(r)}</span>`).join("") || '<span class="muted-xs">无</span>'}
+      </div>
+      <pre class="code-box">${df.esc(JSON.stringify(data.record || {}, null, 2))}</pre>`;
+    df.el("provAttemptsBox").innerHTML = (data.attempts || []).length
+      ? (data.attempts || [])
+          .map(
+            (a) => `<div class="result-card ${a.status === "ok" ? "decision" : "blocked"}" style="margin-bottom:7px;">
+              <div class="row-gap" style="justify-content:space-between;">
+                <strong>${df.esc(a.task_id)} · attempt ${df.esc(a.attempt ?? "")}</strong>
+                ${df.status(a.status || "—", a.status === "ok" ? "green" : "amber")}
+              </div>
+              <div class="muted-xs">${df.esc(a.raw_file || "")} · HTTP ${df.esc(a.http_status ?? "—")} · ${df.esc(a.duration_ms ?? 0)}ms</div>
+            </div>`
+          )
+          .join("")
+      : df.empty("无尝试记录");
+    const rawEntries = Object.entries(data.raw_files || {});
+    df.el("provRawBox").innerHTML = rawEntries.length
+      ? rawEntries
+          .map(
+            ([k, v]) => `<div class="stack-xs" style="margin-bottom:8px;"><div class="muted-xs" style="font-weight:600;">${df.esc(k)}</div><pre class="code-box">${df.esc(v.slice(0, 6000))}</pre></div>`
+          )
+          .join("")
+      : df.empty("无原始响应快照");
+  } catch (err) {
+    df.toast("加载溯源失败：" + err.message, true);
+  }
 }
 
-async function initiateRevision(sourceId, batchId) {
-  const issue = prompt(`请输入需要修正的问题（关联批次 ${batchId}）：`, "核查异常缺失字段并离线重放修正");
-  if (!issue) return;
-  const sess = await api("/api/agent/revisions", {
-    method: "POST",
-    body: JSON.stringify({ source_id: sourceId, batch_id: batchId, issue }),
-  });
-  await refreshAll();
-  await openSession(sess.session_id);
-  switchView("workbench");
+async function replayBatch(sourceId, runId) {
+  const ok = await df.confirm("离线重放批次", `使用 ${sourceId} 当前活跃版本离线重放历史批次 ${runId}（零站点请求）？`, "开始重放", false);
+  if (!ok) return;
+  try {
+    const res = await df.api(`/api/sources/${encodeURIComponent(sourceId)}/replay`, {
+      method: "POST",
+      body: JSON.stringify({ source_run_id: runId }),
+    });
+    df.toast(`重放完成：${res.run_id} (退出码 ${res.exit_code})`, res.exit_code !== 0);
+    await loadBatchesPage(1);
+    await loadBatchDetail(res.run_id);
+  } catch (err) {
+    df.toast("离线重放失败：" + err.message, true);
+  }
 }
 
-/* ---------------- Agent Workbench (data-flow Dual-Pane Style + Ticket IDs + Session CRUD + SSE) ---------------- */
+function initiateRevision(sourceId, batchId) {
+  df.drawer(
+    "revDrawer",
+    `人工发起修正 · ${sourceId}`,
+    `<div class="muted-sm">关联历史批次：<code class="df-id">${df.esc(batchId)}</code></div>
+     <label class="df-field">需要修正的问题描述
+       <textarea id="revIssueInput" rows="4">核查异常缺失字段并离线重放修正</textarea>
+     </label>
+     <div class="row-gap">
+       <button type="button" class="btn sm primary" onclick="submitRevision('${df.esc(sourceId)}','${df.esc(batchId)}')">创建修正会话</button>
+       <button type="button" class="btn sm" onclick="df.el('revDrawer').close()">取消</button>
+     </div>`
+  );
+}
+async function submitRevision(sourceId, batchId) {
+  const issue = df.el("revIssueInput")?.value.trim();
+  if (!issue) return df.toast("请填写问题描述", true);
+  try {
+    const sess = await df.api("/api/agent/revisions", {
+      method: "POST",
+      body: JSON.stringify({ source_id: sourceId, batch_id: batchId, issue }),
+    });
+    df.el("revDrawer")?.close();
+    df.toast("已创建人工修正会话");
+    await refreshAll();
+    switchView("workbench");
+    await openSession(sess.session_id);
+  } catch (err) {
+    df.toast("创建修正会话失败：" + err.message, true);
+  }
+}
+
+/* ---------------- VIEW 3: AGENT WORKBENCH ---------------- */
 const TASK_META = {
-  onboard: { hint: "接入新源并完成探测 → 开发 → 调度 → 清洗 → 双端验收交付。", submit: "提交接入到主会话" },
-  probe: { hint: "仅派发站点探测验证入口、分页与最小依赖，不发布流程包。", submit: "提交单独探测" },
-  warn: { hint: "人工针对已有数据源发起告警或字段缺失排查。", submit: "提交复核任务" },
-  follow: { hint: "在当前会话中补充信息或向主控 controller 提问。", submit: "发送追问" },
+  onboard: { hint: "接入新源并完成探测 → 开发 → 分页决策 → 清洗 → 双端验收交付。", submit: "提交接入" },
+  probe: { hint: "仅派发站点探测验证入口、分页与最小依赖。", submit: "提交探测" },
+  pagination_decide: { hint: "派发本地确定性分页决策 Agent（零 LLM、零站点请求）输出串并预估。", submit: "执行分页决策" },
+  fields: { hint: "基于历史原始载荷离线验证新增字段并重放，0 站点请求生成候选包待审批。", submit: "提交新增字段" },
+  warn: { hint: "人工针对已有数据源发起告警排查与 A/B/C/D 四分类修复。", submit: "提交复核" },
+  custom: { hint: "选择并派发你创建的个性化 Agent（受 Sandbox 沙箱约束）。", submit: "派发自定义 Agent" },
+  orchestration: { hint: "按所选自定义编排顺序执行全部启用环节。", submit: "开始运行编排" },
+  follow: { hint: "在当前会话补充信息或向主控提问。", submit: "发送追问" },
 };
 
-function renderTaskFields() {
-  document.querySelectorAll("#taskTabs .subtab").forEach((b) => b.classList.toggle("active", b.dataset.kind === activeTaskKind));
-  const meta = TASK_META[activeTaskKind] || TASK_META.onboard;
-  document.getElementById("taskHint").textContent = meta.hint;
-  document.getElementById("intakeSubmitBtn").textContent = meta.submit;
-  document.getElementById("previewTargetBtn").classList.toggle("hidden", !["onboard", "probe"].includes(activeTaskKind));
-  document.getElementById("targetPreview").classList.add("hidden");
-
-  const box = document.getElementById("taskFields");
-  if (activeTaskKind === "onboard" || activeTaskKind === "probe") {
-    const proxyNodes = (stateCache?.nodes || []).filter((n) => n.enabled && (n.mode === "singbox" || n.mode === "chain" || n.proxy_url));
-    const proxyOpts = proxyNodes
-      .map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)} (${esc(n.mode || "proxy")} · ${esc(n.proxy_url || n.endpoint || "")})</option>`)
-      .join("");
-    box.innerHTML = `
-      <label class="task-field">入口 URL
-        <input id="inUrl" type="text" value="https://apply.careers.dji.com/social-recruitment/dji/170070#/" placeholder="https://..." required />
-      </label>
-      <label class="task-field">数据源 ID（可选，自动识别）
-        <input id="inSourceId" type="text" placeholder="例如 dji_jobs（留空自动推导）" />
-      </label>
-      <label class="task-field wide">探测出口节点（可选，用于地域/IP 限制站点走 sing-box 代理）
-        <select id="inProxyNode">
-          <option value="">云主机直连（默认）</option>
-          ${proxyOpts}
-        </select>
-      </label>
-      <label class="task-field wide">数据目标（自然语言描述）
-        <textarea id="inGoal" rows="2">采集该公司全部在招职位，每个岗位一条，需要职位名、工作地点和任职要求。</textarea>
-      </label>
-      <label class="task-field wide">结构化样例 JSON（可选）
-        <textarea id="inSample" rows="1" placeholder='{"job_id":"J01","title":"数据工程师","cities":["深圳"],"require":"掌握 Python"}'></textarea>
-      </label>
-      <label class="opt-in-box">
-        <input id="inEnableJsReverse" type="checkbox" onchange="renderExpectedFlow()" />
-        <span><strong>检测到加密密文时，派发 JS 逆向 Agent（js_reverse）</strong> 追踪解密函数与算法特征（成本较高，按需开启）</span>
-      </label>
-    `;
-  } else if (activeTaskKind === "warn") {
-    const sources = (stateCache?.domains || []).flatMap((d) => d.sources || []);
-    const opts = sources.map((s) => `<option value="${esc(s.source_id)}">${esc(s.source_id)} (${esc(s.domain)})</option>`).join("");
-    box.innerHTML = `
-      <label class="task-field">数据源
-        <select id="inWarnSource">${opts || '<option value="">暂无已注册数据源</option>'}</select>
-      </label>
-      <label class="task-field">关注字段（可选）
-        <input id="inWarnField" type="text" placeholder="例如 require, cities" />
-      </label>
-      <label class="task-field wide">异常说明
-        <textarea id="inNotes" rows="2" placeholder="描述需要人工复核的异常批次、字段缺失或故障现象" required></textarea>
-      </label>
-    `;
-  } else {
-    box.innerHTML = `
-      <label class="task-field wide">补充说明 / 追问主控
-        <textarea id="inNotes" rows="2" placeholder="输入补充上下文、修改约束，或向主控 controller 提问..." required></textarea>
-      </label>
-    `;
+/* ---------------- SHARED PROMPT TEMPLATE RENDERER & COLLECTOR ---------------- */
+function renderPromptTemplateFields(container, tpl, idPrefix) {
+  if (!container) return;
+  const fields = tpl?.fields || [];
+  if (!fields.length) {
+    container.innerHTML = `<div class="task-field wide muted-xs">该编排尚未配置提问模板字段，请前往「Agent 编排 → 提问模板」添加。</div>`;
+    return;
   }
+  const sources = (stateCache?.domains || []).flatMap((d) => d.sources || []);
+  const srcOpts = sources.map((s) => `<option value="${df.esc(s.source_id)}">${df.esc(s.name || s.source_id)} (${df.esc(s.source_id)})</option>`).join("");
+  const proxyNodes = (stateCache?.nodes || []).filter((n) => n.enabled && (n.mode === "singbox" || n.mode === "chain" || n.proxy_url));
+  const proxyOpts = proxyNodes.map((n) => `<option value="${df.esc(n.node_id)}">${df.esc(n.node_id)} (${df.esc(n.mode || "proxy")})</option>`).join("");
+  const enabledCustom = customAgentsCache.filter((a) => a.enabled !== false);
+  const customOpts = enabledCustom.map((a) => `<option value="${df.esc(a.role_id)}">${df.esc(a.name)} (${df.esc(a.role_id)})</option>`).join("");
+  const sessOpts = sessionsCache.map((s) => `<option value="${df.esc(s.session_id)}">${df.esc(s.title)} (${df.esc(s.session_id)})</option>`).join("");
+
+  container.innerHTML = fields
+    .map((f) => {
+      const elId = `${idPrefix}_${f.key}`;
+      const cls = f.wide ? "task-field wide" : "task-field";
+      const reqAttr = f.required ? "required" : "";
+      const defVal = f.default ?? "";
+      const ph = df.esc(f.placeholder || "");
+      if (f.type === "checkbox") {
+        return `<label class="opt-in-box"><input id="${df.esc(elId)}" type="checkbox" ${defVal ? "checked" : ""} onchange="if('${idPrefix}'==='wb'){ renderExpectedFlow(); renderWorkbenchOrchStepChips(); }" /><span>${df.esc(f.label)}</span></label>`;
+      }
+      if (f.type === "textarea" || f.type === "json") {
+        return `<label class="${cls}">${df.esc(f.label)}<textarea id="${df.esc(elId)}" rows="${f.type === "json" ? 1 : 2}" placeholder="${ph}" ${reqAttr}>${df.esc(defVal)}</textarea></label>`;
+      }
+      if (f.type === "source_select") {
+        const emptyOpt = f.required ? (sources.length ? "" : '<option value="">暂无已注册数据源</option>') : '<option value="">不指定</option>';
+        return `<label class="${cls}">${df.esc(f.label)}<select id="${df.esc(elId)}" ${reqAttr}>${emptyOpt}${srcOpts}</select></label>`;
+      }
+      if (f.type === "proxy_select") {
+        return `<label class="${cls}">${df.esc(f.label)}<select id="${df.esc(elId)}"><option value="">云主机直连（默认）</option>${proxyOpts}</select></label>`;
+      }
+      if (f.type === "custom_agent_select") {
+        const emptyOpt = enabledCustom.length ? "" : '<option value="">暂无已启用自定义 Agent</option>';
+        return `<label class="${cls}">${df.esc(f.label)}<select id="${df.esc(elId)}" ${reqAttr} onchange="if('${idPrefix}'==='wb') renderExpectedFlow()">${emptyOpt}${customOpts}</select></label>`;
+      }
+      if (f.type === "session_select") {
+        const emptyOpt = sessionsCache.length ? "" : '<option value="">暂无会话</option>';
+        return `<label class="${cls}">${df.esc(f.label)}<select id="${df.esc(elId)}" ${reqAttr}>${emptyOpt}${sessOpts}</select></label>`;
+      }
+      return `<label class="${cls}">${df.esc(f.label)}<input id="${df.esc(elId)}" type="text" value="${df.esc(defVal)}" placeholder="${ph}" ${reqAttr} /></label>`;
+    })
+    .join("");
+}
+
+function collectPromptTemplateValues(tpl, idPrefix) {
+  const out = {};
+  for (const f of tpl?.fields || []) {
+    const el = df.el(`${idPrefix}_${f.key}`);
+    if (!el) continue;
+    if (f.type === "checkbox") out[f.key] = Boolean(el.checked);
+    else if (f.type === "json") {
+      const raw = el.value.trim();
+      out[f.key] = raw ? JSON.parse(raw) : null;
+    } else {
+      out[f.key] = el.value.trim();
+    }
+  }
+  return out;
+}
+
+function renderTaskFields() {
+  const box = df.el("taskFields");
+  if (!box) return;
+  df.el("targetPreview")?.classList.add("hidden");
+
+  if (isCurrentSessionLocked()) {
+    df.el("taskHint").textContent = "会话已开始，编排已锁定；可继续补充上下文或向主控提问。";
+    df.el("intakeSubmitBtn").textContent = "发送追问";
+    df.el("previewTargetBtn")?.classList.add("hidden");
+    box.innerHTML = `<label class="task-field wide">补充说明 / 追问主控<textarea id="inNotes" rows="2" placeholder="输入补充上下文或提问..." required></textarea></label>`;
+    return;
+  }
+
+  const orch = getSelectedWbOrch();
+  const tpl = orch?.prompt_template || { hint: "填写参数后按编排步骤执行。", submit_label: "开始运行编排", show_target_preview: false, fields: [] };
+  df.el("taskHint").textContent = tpl.hint || "";
+  df.el("intakeSubmitBtn").textContent = tpl.submit_label || "提交任务";
+  df.el("previewTargetBtn")?.classList.toggle("hidden", !tpl.show_target_preview);
+  renderPromptTemplateFields(box, tpl, "wb");
   if (!currentSessionDetail?.subsession_order?.length) renderExpectedFlow();
 }
 
-document.getElementById("taskTabs").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-kind]");
-  if (!btn) return;
-  activeTaskKind = btn.dataset.kind;
-  renderTaskFields();
-});
-
-document.getElementById("taskResetBtn").addEventListener("click", () => {
-  renderTaskFields();
-});
-
-document.getElementById("newAgentSessBtn").addEventListener("click", createNewAgentSession);
-document.getElementById("deleteAgentSessBtn").addEventListener("click", deleteCurrentAgentSession);
-document.getElementById("stopAgentBtn").addEventListener("click", cancelCurrentAgentSession);
-document.getElementById("agentSessionSelect").addEventListener("change", (e) => {
-  if (e.target.value) openSession(e.target.value);
-});
+df.el("taskResetBtn")?.addEventListener("click", renderTaskFields);
+df.el("stopAgentBtn")?.addEventListener("click", cancelCurrentAgentSession);
 
 async function initWorkbenchSession() {
-  const data = await api("/api/agent/sessions");
+  const data = await df.api("/api/agent/sessions");
   const sessions = data.sessions || [];
   renderSessions(sessions);
-  if (sessions.length) {
-    await openSession(sessions[0].session_id);
-  } else {
-    await createNewAgentSession();
-  }
+  if (sessions.length) await openSession(sessions[0].session_id);
+  else await createNewAgentSession();
 }
-
 async function createNewAgentSession() {
   try {
-    const sess = await api("/api/agent/sessions", { method: "POST", body: JSON.stringify({ title: "新协作会话" }) });
+    const sess = await df.api("/api/agent/sessions", { method: "POST", body: JSON.stringify({ title: "新协作会话" }) });
     activeTaskKind = "onboard";
+    selectedWbOrchId = "orch_intake_full";
+    wbSessionPage = 1;
     await refreshSessionsOnly();
     await openSession(sess.session_id);
   } catch (err) {
-    alert("新建会话失败：" + err.message);
+    df.toast("新建会话失败：" + err.message, true);
   }
 }
-
-async function deleteCurrentAgentSession() {
+async function deleteCurrentAgentSessionNow() {
   if (!selectedSession) return;
   const s = currentSessionDetail?.session;
-  if (s && s.status === "running") {
-    alert("运行中的会话无法直接删除，请先点击【停止】后再删除。");
-    return;
-  }
-  if (!confirm(`确定删除会话「${s?.title || selectedSession}」(${selectedSession})？删除后无法恢复。`)) return;
+  if (s?.status === "running") return df.toast("运行中的会话无法直接删除，请先停止。", true);
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  df.el("deleteAgentSessBtn")?.blur();
+  df.el("delSessWrap")?.classList.add("force-closed");
   try {
-    await api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}`, { method: "DELETE" });
+    await df.api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}`, { method: "DELETE" });
     closeEventStream();
     selectedSession = null;
     currentSessionDetail = null;
     selectedTicketId = "";
-    const data = await api("/api/agent/sessions");
-    const sessions = data.sessions || [];
-    renderSessions(sessions);
-    if (sessions.length) {
-      await openSession(sessions[0].session_id);
-    } else {
-      await createNewAgentSession();
-    }
+    df.toast("会话已删除");
+    const data = await df.api("/api/agent/sessions");
+    renderSessions(data.sessions || []);
+    if ((data.sessions || []).length) await openSession(data.sessions[0].session_id);
+    else await createNewAgentSession();
   } catch (err) {
-    alert("删除会话失败：" + err.message);
+    df.toast("删除会话失败：" + err.message, true);
   }
 }
-
 async function cancelCurrentAgentSession() {
   if (!selectedSession) return;
-  if (!confirm("确定停止当前会话？")) return;
+  if (!(await df.confirm("中止会话", "确定中止当前进行中/等待中的协作会话？", "中止会话"))) return;
   try {
-    await api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}/cancel`, { method: "POST", body: "{}" });
-    await openSession(selectedSession);
-  } catch (err) {
-    alert("停止会话失败：" + err.message);
-  }
-}
-
-function renderStageStrip(detail) {
-  const strip = document.getElementById("agentStageStrip");
-  const s = detail?.session || {};
-  const events = detail?.events || [];
-  if (!events.length) {
-    strip.innerHTML = "";
-    return;
-  }
-  const doneRoles = new Set();
-  const blockedRoles = new Set();
-  for (const ev of events) {
-    if (ev.type === "decision" && ev.data?.role) {
-      const text = (ev.data.body || {}).decision || "";
-      if (/阻断|暂不|未通过|失败|等待用户接入/i.test(text)) blockedRoles.add(ev.data.role);
-      else doneRoles.add(ev.data.role);
-    }
-  }
-  const hasJsRev = events.some((ev) => (ev.type === "dispatch" && ev.data?.target_role === "js_reverse") || (ev.type === "decision" && ev.data?.role === "js_reverse")) || s.active_role === "js_reverse";
-  const isProbeOnly = s.kind === "probe";
-  const stages = (isProbeOnly ? STAGE_ROLES.filter(([r]) => ["controller", "probe", "js_reverse"].includes(r)) : STAGE_ROLES)
-    .filter(([r]) => r !== "js_reverse" || hasJsRev);
-  strip.innerHTML = stages.map(([role, label], idx) => {
-    let cls = "";
-    let icon = String(idx + 1);
-    if (s.status === "running" && s.active_role === role) {
-      cls = "step-running";
-    } else if (s.status === "waiting_local_browser" && role === "probe") {
-      cls = "step-warn"; icon = "!";
-    } else if (s.status === "error" && s.active_role === role) {
-      cls = "step-fail"; icon = "!";
-    } else if (blockedRoles.has(role) && !doneRoles.has(role)) {
-      cls = "step-warn"; icon = "!";
-    } else if (doneRoles.has(role)) {
-      cls = "step-ok"; icon = "✓";
-    }
-    return `<span class="stage-step ${cls}"><i>${icon}</i>${esc(label)}</span>`;
-  }).join("");
-}
-
-function renderExpectedFlow() {
-  const feed = document.getElementById("subChatFeed");
-  const badge = document.getElementById("subActiveBadge");
-  document.getElementById("subSessionTabs").innerHTML = "";
-  badge.className = "pill";
-  badge.textContent = "等待派发";
-
-  if (activeTaskKind === "follow") {
-    feed.innerHTML = '<div class="empty-state">当前为补充 / 追问模式，由主控直接答复，按需再派发专职工单。</div>';
-    return;
-  }
-  const optJsRev = Boolean(document.getElementById("inEnableJsReverse")?.checked);
-  const roles = activeTaskKind === "probe"
-    ? (optJsRev ? ["probe", "js_reverse"] : ["probe"])
-    : activeTaskKind === "warn"
-    ? ["clean", "probe", "inspect"]
-    : (optJsRev ? ["probe", "js_reverse", "build", "schedule", "clean", "execute", "inspect"] : ["probe", "build", "schedule", "clean", "execute", "inspect"]);
-  const desc = activeTaskKind === "probe"
-    ? "仅验证入口、分页与最小运行依赖（必要时自动切换云端有头 Chrome CDP 或请求本地无痕 Chrome），不发布流程包。"
-    : "主控按阶段派发独立工单（每个工单锁定提示词版本与工单号 tkt_*），最终通过双端（平台 + 独立 CLI）零模型复验后交付。";
-
-  feed.innerHTML = `
-    <div style="font-weight:600;font-size:13px;">预计派发的专职 Agent（含工单号追踪）</div>
-    ${roles.map((r) => `
-      <div class="role-preview-row">
-        <span class="role-badge role-${r}">${esc(ROLE_SHORT[r] || r)}</span>
-        <div style="min-width:0;">
-          <div style="font-weight:600;font-size:13px;">${esc(ROLE_NAMES[r] || r)}</div>
-          <div class="muted-xs">agents/${esc(r)}/work/tkt_${esc(r)}_*</div>
-        </div>
-      </div>`).join("")}
-    <div class="muted-xs">${esc(desc)}</div>
-  `;
-}
-
-async function previewTarget() {
-  try {
-    let sample = null;
-    const rawSample = (document.getElementById("inSample")?.value || "").trim();
-    if (rawSample) sample = JSON.parse(rawSample);
-    const res = await api("/api/agent/target/normalize", {
-      method: "POST",
-      body: JSON.stringify({
-        url: document.getElementById("inUrl")?.value || "",
-        goal_text: document.getElementById("inGoal")?.value || "",
-        source_id: (document.getElementById("inSourceId")?.value || "").trim() || null,
-        structured_sample: sample,
-      }),
-    });
-    const pre = document.getElementById("targetPreview");
-    pre.classList.remove("hidden");
-    pre.textContent = JSON.stringify(res.target, null, 2);
-  } catch (err) {
-    alert("目标解析失败：" + err.message);
-  }
-}
-
-document.getElementById("taskForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const submitBtn = document.getElementById("intakeSubmitBtn");
-  submitBtn.disabled = true;
-  try {
-    if (!selectedSession) {
-      await createNewAgentSession();
-    }
-    const useLlm = document.getElementById("inUseLlm").checked;
-    let payload = { task_kind: activeTaskKind, use_llm: useLlm };
-
-    if (activeTaskKind === "onboard" || activeTaskKind === "probe") {
-      let sample = null;
-      const rawSample = (document.getElementById("inSample")?.value || "").trim();
-      if (rawSample) sample = JSON.parse(rawSample);
-      payload.url = (document.getElementById("inUrl")?.value || "").trim();
-      payload.source_id = (document.getElementById("inSourceId")?.value || "").trim();
-      payload.goal_text = (document.getElementById("inGoal")?.value || "").trim();
-      payload.structured_sample = sample;
-      payload.enable_js_reverse = Boolean(document.getElementById("inEnableJsReverse")?.checked);
-      payload.proxy_node_id = (document.getElementById("inProxyNode")?.value || "").trim() || null;
-    } else if (activeTaskKind === "warn") {
-      payload.source_id = document.getElementById("inWarnSource")?.value || "";
-      const f = (document.getElementById("inWarnField")?.value || "").trim();
-      const notes = (document.getElementById("inNotes")?.value || "").trim();
-      payload.content = f ? `关注字段：${f}\n${notes}` : notes;
-    } else {
-      payload.content = (document.getElementById("inNotes")?.value || "").trim();
-    }
-
-    await api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}/message`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    activeTaskKind = "follow";
-    renderTaskFields();
+    await df.api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}/cancel`, { method: "POST", body: "{}" });
+    df.toast("会话已中止");
     await refreshSessionsOnly();
     await openSession(selectedSession);
   } catch (err) {
-    alert("提交失败：" + err.message);
+    df.toast("中止会话失败：" + err.message, true);
+  }
+}
+async function refreshSessionsOnly() {
+  const data = await df.api("/api/agent/sessions");
+  renderSessions(data.sessions || []);
+}
+function setWbSessionPage(p) {
+  wbSessionPage = p;
+  renderSessions(sessionsCache);
+}
+function renderSessions(sessions) {
+  sessionsCache = Array.isArray(sessions) ? sessions : [];
+  const listEl = df.el("wbSessionList");
+  const pagerEl = df.el("wbSessionPager");
+  const countPill = df.el("wbSessCountPill");
+  if (countPill) countPill.textContent = String(sessionsCache.length);
+  if (!listEl || !pagerEl) return;
+  const totalPages = Math.max(1, Math.ceil(sessionsCache.length / WB_SESS_PAGE_SIZE));
+  wbSessionPage = Math.max(1, Math.min(wbSessionPage, totalPages));
+  const slice = sessionsCache.slice((wbSessionPage - 1) * WB_SESS_PAGE_SIZE, wbSessionPage * WB_SESS_PAGE_SIZE);
+  listEl.innerHTML = slice.length
+    ? slice
+        .map((s) => {
+          const st = s.status || "idle";
+          const dotCls = st === "running" || st === "active" ? "running" : st === "completed" ? "ok" : st === "blocked" || st === "waiting_local_browser" || st === "awaiting_approval" ? "blocked" : st === "error" ? "error" : "";
+          const selCls = selectedSession === s.session_id ? "selected" : "";
+          return `<button type="button" class="wb-sess-item ${selCls}" onclick="openSession('${df.esc(s.session_id)}')">
+            <div class="row-gap" style="justify-content:space-between;flex-wrap:nowrap;">
+              <strong class="truncate" style="font-size:12.5px;">${df.esc(s.title || s.session_id)}</strong>
+              <span class="st-dot ${dotCls}" style="flex:none;"></span>
+            </div>
+            <div class="muted-xs truncate">${s.ticket_count || 0} 工单 · ${df.esc(st)}${s.orchestration_name ? " · " + df.esc(s.orchestration_name) : ""}</div>
+          </button>`;
+        })
+        .join("")
+    : df.empty("暂无会话", "点击上方「新建会话」开始。", "bot");
+  pagerEl.innerHTML = df.pager(sessionsCache.length, wbSessionPage, WB_SESS_PAGE_SIZE, "setWbSessionPage", "个", true);
+}
+function closeEventStream() {
+  if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
+  if (sseRefreshTimer) { clearTimeout(sseRefreshTimer); sseRefreshTimer = null; }
+  df.el("sseStatusBadge")?.classList.add("hidden");
+}
+async function previewTarget() {
+  try {
+    const raw = (df.el("wb_structured_sample")?.value || df.el("inSample")?.value || "").trim();
+    const res = await df.api("/api/agent/target/normalize", {
+      method: "POST",
+      body: JSON.stringify({
+        url: df.el("wb_url")?.value || df.el("inUrl")?.value || "",
+        goal_text: df.el("wb_goal_text")?.value || df.el("inGoal")?.value || "",
+        source_id: (df.el("wb_source_id")?.value || df.el("inSourceId")?.value || "").trim() || null,
+        structured_sample: raw ? JSON.parse(raw) : null,
+      }),
+    });
+    const pre = df.el("targetPreview");
+    pre.classList.remove("hidden");
+    pre.textContent = JSON.stringify(res.target, null, 2);
+  } catch (err) {
+    df.toast("目标解析失败：" + err.message, true);
+  }
+}
+df.el("taskForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = df.el("intakeSubmitBtn");
+  btn.disabled = true;
+  try {
+    if (!selectedSession) await createNewAgentSession();
+    let payload;
+    if (isCurrentSessionLocked()) {
+      payload = {
+        task_kind: "follow",
+        use_llm: df.el("inUseLlm").checked,
+        orchestration_id: selectedWbOrchId,
+        content: (df.el("inNotes")?.value || "").trim(),
+      };
+    } else {
+      const orch = getSelectedWbOrch();
+      const tpl = orch?.prompt_template || { fields: [] };
+      const inputs = collectPromptTemplateValues(tpl, "wb");
+      const baseKind = ORCH_TO_TASK_KIND[selectedWbOrchId] || "orchestration";
+      payload = {
+        task_kind: baseKind,
+        use_llm: df.el("inUseLlm").checked,
+        orchestration_id: selectedWbOrchId,
+        inputs,
+        ...inputs,
+      };
+      if (baseKind === "warn" && inputs.focus_field) {
+        payload.content = `关注字段：${inputs.focus_field}\n${inputs.content || ""}`.trim();
+      }
+      if (baseKind === "pagination_decide") {
+        payload.content = `派发分页决策 Agent 对 ${inputs.source_id || ""} 执行只读分页决策预估`;
+      }
+    }
+    await df.api(`/api/agent/sessions/${encodeURIComponent(selectedSession)}/message`, { method: "POST", body: JSON.stringify(payload) });
+    closeWorkbenchComposerModal();
+    await refreshSessionsOnly();
+    await openSession(selectedSession);
+  } catch (err) {
+    df.toast("提交失败：" + err.message, true);
   } finally {
-    submitBtn.disabled = false;
+    btn.disabled = false;
   }
 });
 
-async function refreshSessionsOnly() {
-  const data = await api("/api/agent/sessions");
-  renderSessions(data.sessions || []);
-}
-
-function renderSessions(sessions) {
-  const sel = document.getElementById("agentSessionSelect");
-  if (!sel) return;
-  sel.innerHTML = sessions.length
-    ? sessions.map((s) => `<option value="${esc(s.session_id)}">${esc(s.title)} (${s.ticket_count || 0} 工单 · ${esc(s.status || "idle")})</option>`).join("")
-    : '<option value="">暂无会话</option>';
-  if (selectedSession && sessions.some((s) => s.session_id === selectedSession)) {
-    sel.value = selectedSession;
-  } else if (sessions.length && !selectedSession) {
-    sel.value = sessions[0].session_id;
-  }
-}
-
-function closeEventStream() {
-  if (activeEventSource) {
-    activeEventSource.close();
-    activeEventSource = null;
-  }
-  if (sseRefreshTimer) {
-    clearTimeout(sseRefreshTimer);
-    sseRefreshTimer = null;
-  }
-  const sseEl = document.getElementById("sseStatusBadge");
-  if (sseEl) sseEl.classList.add("hidden");
-}
-
-function copyText(text, btn) {
-  navigator.clipboard.writeText(text).then(() => {
-    const old = btn.textContent;
-    btn.textContent = "已复制";
-    setTimeout(() => { btn.textContent = old; }, 1200);
-  });
-}
-
-async function attachLocalBrowser(sid) {
-  const cdpInput = document.querySelector(`[data-local-cdp="${sid}"]`);
-  const chk = document.querySelector(`[data-local-incog="${sid}"]`);
-  const btn = document.querySelector(`[data-local-btn="${sid}"]`);
-  if (!chk || !chk.checked) {
-    alert("请先勾选确认：已以【无痕模式 --incognito】启动本地真实 Google Chrome。");
+function renderExpectedFlow() {
+  const feed = df.el("subChatFeed");
+  const badge = df.el("subActiveBadge");
+  df.el("subSessionTabs").innerHTML = "";
+  badge.className = "pill";
+  badge.textContent = "等待派发";
+  if (activeTaskKind === "follow") {
+    feed.innerHTML = df.empty("补充 / 追问模式", "由主控直接答复，按需再派发专职工单。", "bot");
     return;
   }
-  const cdpUrl = (cdpInput && cdpInput.value.trim()) || "http://127.0.0.1:19222";
-  if (btn) { btn.disabled = true; btn.textContent = "正在接入本地无痕 Chrome..."; }
-  try {
-    await api(`/api/agent/sessions/${encodeURIComponent(sid)}/attach-local-browser`, {
-      method: "POST",
-      body: JSON.stringify({
-        cdp_url: cdpUrl,
-        incognito_confirmed: true,
-        use_llm: document.getElementById("inUseLlm").checked,
-      }),
-    });
-    await openSession(sid);
-  } catch (err) {
-    alert("接入失败：" + err.message);
-    if (btn) { btn.disabled = false; btn.textContent = "已启动本地无痕 Chrome，继续探测"; }
+  const customSel = df.el("wb_role_id")?.value || "";
+  const orchObj = getSelectedWbOrch();
+  let roles = [];
+  if (selectedWbOrchId === "orch_custom_agent") {
+    roles = customSel ? [customSel] : [];
+  } else if (orchObj) {
+    roles = (orchObj.steps || []).filter((s) => s.enabled !== false).map((s) => s.role);
   }
-}
-
-function buildLocalBrowserCardHtml(d, sid) {
-  const cmds = d.commands || {};
-  const winCmd = cmds.windows_powershell || "";
-  const tunCmd = cmds.ssh_reverse_tunnel || "";
-  return `<div class="local-browser-card">
-    <h3>请求接入用户本地 Google Chrome（无痕模式 --incognito）${d.ticket_id ? ` <span class="ticket-code">${esc(d.ticket_id)}</span>` : ""}</h3>
-    <div class="muted-sm"><strong>云端受阻原因：</strong>${esc(d.reason || "云端有头 CDP 无法访问目标页面")}</div>
-    <div class="muted-xs">Step 1 · 本机以无痕模式启动真实 Google Chrome（Windows PowerShell）：</div>
-    <div class="cmd-copy-row">
-      <pre class="code-box">${esc(winCmd)}</pre>
-      <button type="button" class="btn xs" onclick='copyText(${JSON.stringify(winCmd)}, this)'>复制</button>
-    </div>
-    <div class="muted-xs">Step 2 · 建立 SSH 反向隧道映射至云端：</div>
-    <div class="cmd-copy-row">
-      <pre class="code-box">${esc(tunCmd)}</pre>
-      <button type="button" class="btn xs" onclick='copyText(${JSON.stringify(tunCmd)}, this)'>复制</button>
-    </div>
-    <div class="row-gap">
-      <input data-local-cdp="${esc(sid)}" type="text" value="${esc(d.default_cdp_url || "http://127.0.0.1:19222")}" style="flex:1;min-width:190px;" />
-      <label class="inline-check" style="font-size:12px;">
-        <input data-local-incog="${esc(sid)}" type="checkbox" /> 已确认以无痕模式（--incognito）启动
-      </label>
-      <button type="button" data-local-btn="${esc(sid)}" class="btn primary sm" onclick="attachLocalBrowser('${esc(sid)}')">已启动本地无痕 Chrome，继续探测</button>
-    </div>
-  </div>`;
+  feed.innerHTML = `<div style="font-weight:600;font-size:12.5px;">预计派发的专职 Agent</div>` +
+    roles.map((r) => `<div class="role-preview-row"><span class="role-badge role-${r}">${df.esc(ROLE_SHORT[r] || r)}</span><div><div style="font-weight:600;font-size:12.5px;">${df.esc(ROLE_NAMES[r] || r)}</div><div class="muted-xs">agents/${df.esc(r)}/work/tkt_${df.esc(r)}_*</div></div></div>`).join("");
 }
 
 function focusTicket(ticketId) {
@@ -1358,72 +1587,210 @@ function focusTicket(ticketId) {
   renderSubSessionPane();
 }
 
+function buildLocalBrowserCardHtml(d, sid) {
+  const cmds = d.commands || {};
+  const winCmd = cmds.windows_powershell || "";
+  const tunCmd = cmds.ssh_reverse_tunnel || "";
+  return `<div class="local-browser-card">
+    <strong style="color:var(--df-warning);">请求接入用户本地无痕 Google Chrome (--incognito)</strong>
+    <div class="muted-xs">原因：${df.esc(d.reason || "云端有头 CDP 受阻")}</div>
+    <div class="cmd-copy-row"><pre class="code-box">${df.esc(winCmd)}</pre><button type="button" class="btn xs" onclick='df.copy(${JSON.stringify(winCmd)}, this)'>复制</button></div>
+    <div class="cmd-copy-row"><pre class="code-box">${df.esc(tunCmd)}</pre><button type="button" class="btn xs" onclick='df.copy(${JSON.stringify(tunCmd)}, this)'>复制</button></div>
+    <div class="row-gap">
+      <input data-local-cdp="${df.esc(sid)}" type="text" value="${df.esc(d.default_cdp_url || "http://127.0.0.1:19222")}" style="flex:1;min-width:160px;" />
+      <label class="inline-check muted-xs"><input data-local-incog="${df.esc(sid)}" type="checkbox" />已确认无痕模式启动</label>
+      <button type="button" class="btn primary xs" onclick="attachLocalBrowser('${df.esc(sid)}')">继续探测</button>
+    </div>
+  </div>`;
+}
+async function attachLocalBrowser(sid) {
+  const cdpInput = document.querySelector(`[data-local-cdp="${sid}"]`);
+  const chk = document.querySelector(`[data-local-incog="${sid}"]`);
+  if (!chk?.checked) return df.toast("请先勾选确认已以无痕模式启动 Chrome。", true);
+  try {
+    await df.api(`/api/agent/sessions/${encodeURIComponent(sid)}/attach-local-browser`, {
+      method: "POST",
+      body: JSON.stringify({ cdp_url: cdpInput?.value.trim() || "http://127.0.0.1:19222", incognito_confirmed: true, use_llm: df.el("inUseLlm").checked }),
+    });
+    await openSession(sid);
+  } catch (err) {
+    df.toast("接入失败：" + err.message, true);
+  }
+}
+
+function renderStageStrip(detail) {
+  const strip = df.el("agentStageStrip");
+  const s = detail?.session || {};
+  const events = detail?.events || [];
+  if (!events.length) { strip.innerHTML = ""; return; }
+  const doneRoles = new Set();
+  const blockedRoles = new Set();
+  for (const ev of events) {
+    if (ev.type === "decision" && ev.data?.role) {
+      if (/阻断|暂不|未通过|失败|等待用户接入/i.test((ev.data.body || {}).decision || "")) blockedRoles.add(ev.data.role);
+      else doneRoles.add(ev.data.role);
+    }
+  }
+  const hasJsRev = events.some((ev) => ev.data?.target_role === "js_reverse" || ev.data?.role === "js_reverse") || s.active_role === "js_reverse";
+  const stages = (s.kind === "probe" ? STAGE_ROLES.filter(([r]) => ["controller", "probe", "js_reverse"].includes(r)) : STAGE_ROLES).filter(([r]) => r !== "js_reverse" || hasJsRev);
+  strip.innerHTML = stages
+    .map(([role, label], idx) => {
+      let cls = "", ico = String(idx + 1);
+      if (s.status === "running" && s.active_role === role) cls = "step-running";
+      else if (s.status === "waiting_local_browser" && role === "probe") { cls = "step-warn"; ico = "!"; }
+      else if (blockedRoles.has(role) && !doneRoles.has(role)) { cls = "step-warn"; ico = "!"; }
+      else if (doneRoles.has(role)) { cls = "step-ok"; ico = "✓"; }
+      return `<span class="stage-step ${cls}"><i>${ico}</i>${df.esc(label)}</span>`;
+    })
+    .join("");
+}
+
 function renderMainSessionPane() {
   const detail = currentSessionDetail;
   if (!detail) return;
   const s = detail.session || {};
   const events = detail.events || [];
   const subs = detail.subsessions || {};
-  const feed = document.getElementById("mainChatFeed");
-  const grid = document.getElementById("agentGrid");
-
-  const isEmpty = events.length === 0;
-  grid.classList.toggle("new-task", isEmpty);
-  if (isEmpty) {
-    feed.innerHTML = "";
+  df.el("agentGrid")?.classList.remove("new-task");
+  if (!events.length) {
+    const o = getSelectedWbOrch();
+    const stepNames = (o?.steps || []).filter((x) => x.enabled !== false).map((x) => x.label || x.role).join(" → ");
+    df.el("mainChatFeed").innerHTML = `
+      <div class="wb-ready-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong>主会话已就绪 · 等待提交首条任务</strong>
+          ${df.tag(o ? `编排：${o.name}` : "未绑定编排", "blue")}
+        </div>
+        <div class="muted-xs">点击左侧垂直帘「任务派发」按钮，在浮窗中选择编排并填写提问模板后提交；会话开始后，该编排将自动锁定且不可变更。</div>
+        <div class="row-gap" style="margin-top:2px;"><button type="button" class="btn primary xs" onclick="openWorkbenchComposerModal()">打开任务派发</button></div>
+        ${stepNames ? `<div class="muted-xs"><strong>预计流程：</strong>${df.esc(stepNames)}</div>` : ""}
+      </div>`;
     return;
   }
 
-  const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 70;
   const parts = [];
   for (const ev of events) {
-    const ts = esc((ev.timestamp || "").slice(11, 19));
+    const ts = df.esc((ev.timestamp || "").slice(11, 19));
     if (ev.type === "user_message") {
-      const m = ev.data || {};
-      parts.push(`<div class="msg-row user">
-        <div class="msg-meta"><strong>你</strong><span class="pill">${esc(m.task_kind || "task")}</span><span>${ts}</span></div>
-        <div class="msg-bubble">${esc(m.content || "")}</div>
-      </div>`);
+      parts.push(`<div class="msg-row user"><div class="msg-meta"><strong>你</strong><span class="pill">${df.esc(ev.data?.task_kind || "task")}</span><span>${ts}</span></div><div class="msg-bubble">${df.esc(ev.data?.content || "")}</div></div>`);
     } else if (ev.type === "dispatch") {
       const t = ev.data || {};
       const sub = subs[t.ticket_id] || {};
-      const chosen = selectedTicketId === t.ticket_id ? "chosen" : "";
       const lastDec = (sub.decisions || [])[sub.decisions?.length - 1];
-      const summary = lastDec ? (lastDec.body || {}).decision : t.purpose;
-      parts.push(`<button type="button" class="handoff-card ${chosen}" onclick="focusTicket('${esc(t.ticket_id)}')">
-        <span class="role-badge role-${esc(t.target_role)}">${esc(ROLE_SHORT[t.target_role] || t.target_role)}</span>
+      parts.push(`<button type="button" class="handoff-card ${selectedTicketId === t.ticket_id ? "chosen" : ""}" onclick="focusTicket('${df.esc(t.ticket_id)}')">
+        <span class="role-badge role-${df.esc(t.target_role)}">${df.esc(ROLE_SHORT[t.target_role] || t.target_role)}</span>
         <div class="handoff-body">
-          <div class="row-gap">
-            <strong>${esc(ROLE_NAMES[t.target_role] || t.target_role)}</strong>
-            <span class="ticket-code">${esc(t.ticket_id)}</span>
-            <span class="pill">prompt ${esc(t.prompt_version)}</span>
-          </div>
-          <div class="muted-sm">${esc(summary || "")}</div>
+          <div class="row-gap"><strong>${df.esc(ROLE_NAMES[t.target_role] || t.target_role)}</strong><span class="ticket-code">${df.esc(t.ticket_id)}</span></div>
+          <div class="muted-xs truncate">${df.esc(lastDec ? lastDec.body?.decision : t.purpose)}</div>
         </div>
-        ${pillForSessionStatus(sub.status === "ok" ? "completed" : sub.status)}
+        ${sessionStatusHtml(sub.status === "ok" ? "completed" : sub.status)}
       </button>`);
     } else if (ev.type === "decision" && ev.data?.role === "controller") {
-      const dec = ev.data;
-      const body = dec.body || {};
-      const isBlocked = /阻断|暂不|未通过|等待用户接入/i.test(body.decision || "");
-      const refs = (dec.artifact_refs || []).length
-        ? `<div class="muted-xs" style="margin-top:4px;">产物：${dec.artifact_refs.map((r) => `<code>${esc(r.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
-        : "";
-      parts.push(`<div class="result-card decision ${isBlocked ? "blocked" : ""}">
-        <div class="row-gap" style="justify-content:space-between;">
-          <div class="row-gap"><strong>主控 controller</strong><span class="pill">prompt ${esc(dec.prompt_version)}</span></div>
-          <span class="muted-xs">${ts}</span>
-        </div>
-        <div><strong>decision：</strong>${esc(body.decision)}</div>
-        <div class="muted-sm"><strong>basis：</strong>${esc(body.basis)}</div>
-        ${refs}
+      const body = ev.data.body || {};
+      parts.push(`<div class="result-card decision ${/阻断|未通过|等待/.test(body.decision || "") ? "blocked" : ""}">
+        <div class="row-gap" style="justify-content:space-between;"><strong>主控 controller</strong><span class="muted-xs">${ts}</span></div>
+        <div><strong>decision：</strong>${df.esc(body.decision)}</div>
+        <div class="muted-xs"><strong>basis：</strong>${df.esc(body.basis)}</div>
       </div>`);
     } else if (ev.type === "local_browser_request") {
       parts.push(buildLocalBrowserCardHtml(ev.data || {}, s.session_id));
+    } else if (ev.type === "overlap_warning") {
+      const ow = ev.data || {};
+      parts.push(`<div class="action-card overlap-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong>同域源 ID 重合度告警</strong>
+          ${ow.blocked ? df.status("已阻断上线", "red") : df.status("需人工复核", "amber")}
+        </div>
+        <div class="muted-xs">${df.esc(ow.message || "")}</div>
+        <div class="row-gap"><span class="df-tag">重合源 ${df.esc(ow.peer_source_id || "")}</span><span class="df-tag">重合率 ${Math.round((ow.overlap_ratio || 0) * 100)}%（${ow.shared_count ?? 0}/${ow.candidate_count ?? 0}）</span></div>
+      </div>`);
+    } else if (ev.type === "approval_candidate") {
+      const c = ev.data || {};
+      const matched = (detail.approval_candidates || []).find((x) => x.candidate_id === c.candidate_id) || c;
+      const doneRes = matched.approval_result;
+      const patchTxt = JSON.stringify(c.mapping_patch || {}, null, 2);
+      const afterM = c.after_metrics || {};
+      const statusBadge = doneRes
+        ? (doneRes.status === "approved" ? df.status(`已发布 ${doneRes.new_version || ""}`, "green") : doneRes.status === "verified" ? df.status("已双端复验", "green") : doneRes.status === "rejected" ? df.status("已放弃") : df.status("复验未通过", "red"))
+        : df.status("等待审批", "amber");
+      parts.push(`<div class="action-card approval-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong>候选修订包 · ${df.esc(c.source_id || "")} → ${df.esc(c.next_version || "v2")}（${c.kind === "fields" ? "新增字段" : "A 类修复"}）</strong>
+          ${statusBadge}
+        </div>
+        <div class="muted-xs">${df.esc(c.summary || "")}</div>
+        <pre class="code-box" style="max-height:110px;">${df.esc(patchTxt)}</pre>
+        <div class="row-gap muted-xs">
+          <span>重放退出码：${df.esc(afterM.exit_code ?? "—")}</span>
+          <span>站点请求：${df.esc(afterM.site_requests ?? 0)} 次</span>
+          ${afterM.new_field ? `<span>新字段非空：${df.esc(afterM.new_field_non_empty ?? 0)}/${df.esc(afterM.new_field_total ?? 0)}</span>` : ""}
+        </div>
+        ${doneRes ? "" : `<div class="row-gap">
+          <button type="button" class="btn primary xs" onclick="approveCandidate('${df.esc(s.session_id)}','verify_and_activate')">双端复验并发布新版本</button>
+          <button type="button" class="btn xs" onclick="approveCandidate('${df.esc(s.session_id)}','dual_verify')">仅双端复验</button>
+          <button type="button" class="btn danger xs" onclick="approveCandidate('${df.esc(s.session_id)}','reject')">放弃候选</button>
+        </div>`}
+      </div>`);
+    } else if (ev.type === "reprobe_suggestion") {
+      const rs = ev.data || {};
+      parts.push(`<div class="action-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong>建议回流增量重探 · ${df.esc(rs.source_id || "")} → ${df.esc(rs.next_version || "v2")}</strong>
+          ${df.tag("B 类 / 缺字段", "amber")}
+        </div>
+        <div class="muted-xs">${df.esc(rs.reason || "")}</div>
+        <div class="row-gap"><button type="button" class="btn warn xs" onclick="triggerReprobeFromSession('${df.esc(s.session_id)}')">发起增量重探 (${df.esc(rs.next_version || "v2")})</button></div>
+      </div>`);
+    } else if (ev.type === "template_curation_suggestion") {
+      const ts = ev.data || {};
+      parts.push(`<div class="action-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong>可沉淀为复用模板 · ${df.esc(ts.target_role || "probe")}/${df.esc(ts.kind || "composite")}/${df.esc(ts.name || "")}/${df.esc(ts.version || "v1")}</strong>
+          ${df.tag("模板沉淀", "blue")}
+        </div>
+        <div class="muted-xs">${df.esc(ts.reason || "")}</div>
+        <div class="row-gap"><button type="button" class="btn xs primary" onclick="triggerCurateFromSession('${df.esc(s.session_id)}')">派发模板沉淀 Agent 入库</button></div>
+      </div>`);
     }
   }
-  feed.innerHTML = parts.join("") || '<div class="empty-state">会话已启动，等待事件...</div>';
-  if (atBottom) feed.scrollTop = feed.scrollHeight;
+  df.el("mainChatFeed").innerHTML = parts.join("");
+}
+
+async function approveCandidate(sid, action) {
+  const label = action === "verify_and_activate" ? "双端复验并正式启用新版本" : action === "dual_verify" ? "仅执行双端复验" : "放弃此候选包";
+  if (!(await df.confirm("候选包审批", `确定要执行：${label}？`, "确认", action !== "reject"))) return;
+  try {
+    const res = await df.api(`/api/agent/sessions/${encodeURIComponent(sid)}/approve-candidate`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    df.toast(res.status === "approved" ? `已发布并启用 ${res.new_version}` : res.status === "verified" ? "双端复验通过" : res.status === "rejected" ? "已放弃候选包" : "双端复验未通过", res.status === "verify_failed");
+    await openSession(sid, { keepStream: true });
+    await refreshAll();
+  } catch (err) {
+    df.toast("审批操作失败：" + err.message, true);
+  }
+}
+
+async function triggerReprobeFromSession(sid) {
+  try {
+    const res = await df.api(`/api/agent/sessions/${encodeURIComponent(sid)}/reprobe`, { method: "POST", body: JSON.stringify({}) });
+    df.toast(`已发起增量重探：${res.source_id} → ${res.flow_version}`);
+    await refreshSessionsOnly();
+    await openSession(res.session_id);
+  } catch (err) {
+    df.toast("发起重探失败：" + err.message, true);
+  }
+}
+
+async function triggerCurateFromSession(sid) {
+  try {
+    const res = await df.api(`/api/agent/sessions/${encodeURIComponent(sid)}/curate-from-session`, { method: "POST", body: JSON.stringify({}) });
+    df.toast(res.report?.admitted ? `模板已入库：${res.report.template_ref}` : `模板未通过门禁：${res.report?.reason || ""}`, !res.report?.admitted);
+    await openSession(sid, { keepStream: true });
+  } catch (err) {
+    df.toast("模板沉淀失败：" + err.message, true);
+  }
 }
 
 function renderSubSessionPane() {
@@ -1431,410 +1798,1256 @@ function renderSubSessionPane() {
   if (!detail) return;
   const order = detail.subsession_order || [];
   const subs = detail.subsessions || {};
-  const tabsEl = document.getElementById("subSessionTabs");
-  const feedEl = document.getElementById("subChatFeed");
-  const badgeEl = document.getElementById("subActiveBadge");
+  if (!order.length) { renderExpectedFlow(); return; }
+  if (!selectedTicketId || !subs[selectedTicketId]) selectedTicketId = order[order.length - 1];
 
-  if (!order.length) {
-    renderExpectedFlow();
-    return;
-  }
-  if (!selectedTicketId || !subs[selectedTicketId]) {
-    selectedTicketId = order[order.length - 1];
-  }
-
-  tabsEl.innerHTML = order.map((tid) => {
-    const sub = subs[tid];
-    const active = tid === selectedTicketId;
-    return `<button type="button" class="sub-tab ${active ? "active" : ""}" onclick="focusTicket('${esc(tid)}')">
-      <span class="st-dot ${esc(sub.status || "running")}"></span>
-      <span>${esc(ROLE_SHORT[sub.role] || sub.role)}</span>
-      <code>${esc(tid)}</code>
-    </button>`;
-  }).join("");
-
+  df.el("subSessionTabs").innerHTML = order
+    .map((tid) => `<button type="button" class="sub-tab ${tid === selectedTicketId ? "active" : ""}" onclick="focusTicket('${df.esc(tid)}')"><span class="st-dot ${df.esc(subs[tid].status)}"></span>${df.esc(ROLE_SHORT[subs[tid].role] || subs[tid].role)}</button>`)
+    .join("");
   const cur = subs[selectedTicketId];
-  badgeEl.className = "pill " + (cur.status === "ok" ? "pill-ok" : cur.status === "running" ? "pill-accent" : "pill-warn");
-  badgeEl.textContent = `${cur.role} · ${cur.ticket_id}`;
-
-  const inputsHtml = (cur.authorized_inputs || []).length
-    ? `<div class="muted-xs" style="margin-top:4px;">授权输入：${cur.authorized_inputs.map((f) => `<code>${esc(f.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
-    : "";
-
-  const cards = [];
-  cards.push(`<div class="row-gap" style="justify-content:space-between;padding:2px 0;">
-    <div class="row-gap">
-      <span class="role-badge role-${esc(cur.role)}">${esc(ROLE_SHORT[cur.role] || cur.role)}</span>
-      <div>
-        <div style="font-weight:600;">${esc(ROLE_NAMES[cur.role] || cur.role)}</div>
-        <div class="row-gap"><span class="ticket-code">${esc(cur.ticket_id)}</span><span class="pill">prompt ${esc(cur.prompt_version)}</span></div>
-      </div>
-    </div>
-    ${pillForSessionStatus(cur.status === "ok" ? "completed" : cur.status)}
-  </div>`);
-
-  cards.push(`<div class="msg-row user">
-    <div class="msg-meta"><strong>主控下达工单</strong><span class="ticket-code">${esc(cur.ticket_id)}</span><span>${esc((cur.created_at || "").slice(11, 19))}</span></div>
-    <div class="msg-bubble">${esc(cur.purpose || "")}${inputsHtml}</div>
-  </div>`);
-
+  df.el("subActiveBadge").textContent = `${cur.role} · ${cur.ticket_id}`;
+  const cards = [`<div class="msg-row user"><div class="msg-meta"><strong>工单指令</strong><span class="ticket-code">${df.esc(cur.ticket_id)}</span></div><div class="msg-bubble">${df.esc(cur.purpose || "")}</div></div>`];
+  if (cur.pagination_decision) {
+    cards.push(df.renderPaginationCard(cur.pagination_decision));
+  }
   for (const dec of cur.decisions || []) {
-    const body = dec.body || {};
-    const isBlocked = /阻断|暂不|未通过|失败|等待用户接入/i.test(body.decision || "");
-    const refs = (dec.artifact_refs || []).length
-      ? `<div class="muted-xs" style="margin-top:4px;">产出文件：${dec.artifact_refs.map((r) => `<code>${esc(r.split(/[\\/]/).slice(-2).join("/"))}</code>`).join(" ")}</div>`
-      : "";
-    cards.push(`<div class="result-card decision ${isBlocked ? "blocked" : ""}">
-      <div class="row-gap" style="justify-content:space-between;">
-        <div class="row-gap"><strong>回传主控 · decision / basis</strong><span class="ticket-code">${esc(dec.ticket_id || cur.ticket_id)}</span></div>
-        <span class="muted-xs">${esc((dec.timestamp || "").slice(11, 19))}</span>
-      </div>
-      <div><strong>decision：</strong>${esc(body.decision)}</div>
-      <div class="muted-sm"><strong>basis：</strong>${esc(body.basis)}</div>
-      ${refs}
-    </div>`);
+    const b = dec.body || {};
+    cards.push(`<div class="result-card decision ${/阻断|未通过|失败/.test(b.decision || "") ? "blocked" : ""}"><div><strong>decision：</strong>${df.esc(b.decision)}</div><div class="muted-xs"><strong>basis：</strong>${df.esc(b.basis)}</div></div>`);
   }
-
-  for (const req of cur.local_browser_requests || []) {
-    cards.push(buildLocalBrowserCardHtml(req, detail.session.session_id));
+  for (const te of cur.tool_events || []) {
+    const d = te.data || {};
+    cards.push(`<div class="result-card status"><div class="muted-xs"><strong>${te.type === "tool_call" ? "调用" : "返回"}</strong> <code>${df.esc(d.tool || "")}</code> · ${df.esc(d.summary || JSON.stringify(d.args || {}))}</div></div>`);
   }
-
-  if (!cur.decisions?.length && cur.status === "running") {
-    cards.push('<div class="result-card status"><span class="pill pill-accent"><span class="dot pulse"></span>专职 Agent 执行中...</span></div>');
-  }
-
-  feedEl.innerHTML = cards.join("");
+  for (const req of cur.local_browser_requests || []) cards.push(buildLocalBrowserCardHtml(req, detail.session.session_id));
+  df.el("subChatFeed").innerHTML = cards.join("");
 }
 
 function openHandoffFilesModal() {
   const detail = currentSessionDetail;
-  const dlg = document.getElementById("handoffFilesDialog");
-  const body = document.getElementById("handoffFilesBody");
   const subs = detail?.subsessions || {};
-  const order = detail?.subsession_order || [];
-  document.getElementById("handoffFilesTitle").textContent = `交接文件 · ${detail?.session?.source_id || detail?.session?.session_id || ""}`;
-
-  const sections = order.map((tid) => {
+  const sections = (detail?.subsession_order || []).map((tid) => {
     const sub = subs[tid];
-    const items = [
-      ...(sub.authorized_inputs || []).map((p) => ["授权输入", p]),
-      ...(sub.artifacts || []).map((p) => ["工单产出", p]),
-    ];
+    const items = [...(sub.authorized_inputs || []).map((p) => ["输入", p]), ...(sub.artifacts || []).map((p) => ["产出", p])];
     if (!items.length) return "";
-    return `<div>
-      <div class="row-gap" style="margin-bottom:6px;">
-        <strong>${esc(ROLE_NAMES[sub.role] || sub.role)}</strong>
-        <span class="ticket-code">${esc(tid)}</span>
-      </div>
-      ${items.map(([tag, path]) => `
-        <div class="list-item" style="cursor:default;margin-bottom:4px;">
-          <div style="min-width:0;">
-            <span class="pill">${esc(tag)}</span>
-            <code style="font-size:11.5px;margin-left:6px;word-break:break-all;">${esc(path)}</code>
-          </div>
-          <button type="button" class="btn xs" onclick='copyText(${JSON.stringify(path)}, this)'>复制</button>
-        </div>`).join("")}
-    </div>`;
+    return `<div><div class="row-gap" style="margin-bottom:4px;"><strong>${df.esc(ROLE_NAMES[sub.role] || sub.role)}</strong><span class="ticket-code">${df.esc(tid)}</span></div>` +
+      items.map(([tag, p]) => `<div class="drawer-kv"><span>${df.tag(tag)} <code class="df-id" style="display:inline;">${df.esc(p)}</code></span><button class="btn xs" onclick='df.copy(${JSON.stringify(p)},this)'>复制</button></div>`).join("") + `</div>`;
   }).filter(Boolean);
-
-  body.innerHTML = sections.join("") || '<div class="empty-state">当前会话暂无交接文件。</div>';
-  dlg.showModal();
-}
-
-function renderWorkbenchFromDetail(detail) {
-  currentSessionDetail = detail;
-  const s = detail.session || {};
-  const isRunning = s.status === "running" || s.status === "active";
-
-  document.getElementById("agentSessStatusPill").outerHTML = `<span id="agentSessStatusPill">${pillForSessionStatus(s.status, s.active_role)}</span>`;
-  document.getElementById("deleteAgentSessBtn").disabled = isRunning;
-  document.getElementById("stopAgentBtn").classList.toggle("hidden", !isRunning);
-  document.getElementById("timelineProgress").textContent = s.progress_message || (detail.target && detail.target.url) || "";
-
-  const tgtPill = document.getElementById("agentTargetPill");
-  if (s.source_id) {
-    tgtPill.classList.remove("hidden");
-    tgtPill.textContent = `目标：${s.domain || "—"} / ${s.source_id}`;
-  } else {
-    tgtPill.classList.add("hidden");
-  }
-  const sidPill = document.getElementById("agentSessionIdPill");
-  sidPill.classList.remove("hidden");
-  sidPill.textContent = s.session_id;
-
-  const blockEl = document.getElementById("agentBlock");
-  if (s.status === "blocked" || s.status === "waiting_local_browser") {
-    blockEl.classList.remove("hidden");
-    blockEl.textContent = s.status === "waiting_local_browser"
-      ? "云端有头 Chrome CDP 访问受阻：请在主会话或探测子会话中按指引启动本地无痕 Chrome (--incognito) 后继续。"
-      : `会话已阻断：${s.summary?.reason || s.progress_message || "请查看主控与专职 decision / basis 证据。"}`;
-  } else {
-    blockEl.classList.add("hidden");
-  }
-
-  renderStageStrip(detail);
-
-  const order = detail.subsession_order || [];
-  if (order.length && (!selectedTicketId || !detail.subsessions[selectedTicketId])) {
-    selectedTicketId = order[order.length - 1];
-  }
-  renderMainSessionPane();
-  renderSubSessionPane();
+  df.drawer("handoffDrawer", "交接文件", sections.join("") || df.empty("当前会话暂无交接文件"));
 }
 
 async function openSession(sid, { keepStream = false } = {}) {
   if (!keepStream) closeEventStream();
   selectedSession = sid;
-  const sel = document.getElementById("agentSessionSelect");
-  if (sel) sel.value = sid;
-
-  const detail = await api(`/api/agent/sessions/${encodeURIComponent(sid)}`);
+  renderSessions(sessionsCache);
+  const detail = await df.api(`/api/agent/sessions/${encodeURIComponent(sid)}`);
+  currentSessionDetail = detail;
   const s = detail.session || {};
-  if (!detail.events?.length && activeTaskKind === "follow") {
-    activeTaskKind = "onboard";
-    renderTaskFields();
+  const isRunning = s.status === "running" || s.status === "active";
+  const canStop = ["running", "active", "waiting_local_browser", "awaiting_approval"].includes(s.status);
+  df.el("agentSessStatusPill").outerHTML = `<span id="agentSessStatusPill">${sessionStatusHtml(s.status, s.active_role)}</span>`;
+  df.el("deleteAgentSessBtn").disabled = isRunning;
+  df.el("delSessWrap")?.classList.toggle("is-disabled", isRunning);
+  const stopBtn = df.el("stopAgentBtn");
+  if (stopBtn) stopBtn.disabled = !canStop;
+  if (s.orchestration_locked && s.orchestration_id) {
+    selectedWbOrchId = s.orchestration_id;
+    activeTaskKind = "follow";
+  } else if (!s.orchestration_locked && (detail.events || []).length === 0) {
+    if (activeTaskKind === "follow") activeTaskKind = ORCH_TO_TASK_KIND[selectedWbOrchId] || "onboard";
+    selectedWbOrchId = TASK_KIND_TO_ORCH[activeTaskKind] || selectedWbOrchId || "orch_intake_full";
   }
-  renderWorkbenchFromDetail(detail);
-  await refreshSessionsOnly();
+  renderWorkbenchOrchSelector();
+  renderTaskFields();
+  df.el("timelineProgress").textContent = s.progress_message || detail.target?.url || "";
+  const tp = df.el("agentTargetPill");
+  tp.classList.toggle("hidden", !s.source_id);
+  if (s.source_id) tp.textContent = `${s.domain || "—"} / ${s.source_id}`;
+  const sp = df.el("agentSessionIdPill");
+  sp.classList.remove("hidden");
+  sp.textContent = s.session_id;
+  df.el("agentBlock").classList.toggle("hidden", !["blocked", "waiting_local_browser", "awaiting_approval"].includes(s.status));
+  renderStageStrip(detail);
+  renderMainSessionPane();
+  renderSubSessionPane();
 
-  if (!keepStream && (s.status === "running" || s.status === "active")) {
-    const sseBadge = document.getElementById("sseStatusBadge");
-    sseBadge.className = "pill pill-ok";
-    sseBadge.innerHTML = '<span class="dot pulse"></span>实时流';
-    const after = (detail.events || []).length;
-    const es = new EventSource(`/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${after}`);
+  if (!keepStream && isRunning) {
+    df.el("sseStatusBadge").classList.remove("hidden");
+    const es = new EventSource(`/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${(detail.events || []).length}`);
     activeEventSource = es;
     es.onmessage = (msg) => {
       const ev = JSON.parse(msg.data);
-      if (ev.type === "done") {
-        closeEventStream();
-        openSession(sid, { keepStream: true }).then(() => refreshAll());
-        return;
-      }
-      if (ev.type === "dispatch" && ev.data?.ticket_id) {
-        selectedTicketId = ev.data.ticket_id;
-      }
-      if (!sseRefreshTimer) {
-        sseRefreshTimer = setTimeout(() => {
-          sseRefreshTimer = null;
-          openSession(sid, { keepStream: true });
-        }, 180);
-      }
+      if (ev.type === "done") { closeEventStream(); openSession(sid, { keepStream: true }).then(() => refreshAll()); return; }
+      if (!sseRefreshTimer) sseRefreshTimer = setTimeout(() => { sseRefreshTimer = null; openSession(sid, { keepStream: true }); }, 200);
     };
     es.onerror = () => closeEventStream();
   }
 }
 
-renderTaskFields();
-
-/* ---------------- Config, Prompts & Templates ---------------- */
-function renderLlmConfig(llm) {
-  llmCache = llm;
-  const ctrlModel = llm?.roles?.controller?.model;
-  const orchPill = document.getElementById("orchModelPill");
-  if (orchPill) orchPill.textContent = ctrlModel ? `controller · ${ctrlModel}` : "controller";
-  const badge = document.getElementById("llmBadge");
-  badge.className = "pill " + (llm.valid ? "pill-ok" : "pill-warn");
-  badge.innerHTML = `<span class="dot"></span>${llm.valid ? "7 角色模型就绪" : `模型缺 ${llm.errors.length} 项`}`;
-  document.getElementById("llmFilePath").textContent = `配置文件：${llm.config_file || "config/agents/llm.yaml"}`;
-
-  const errEl = document.getElementById("llmErrors");
-  if (llm.errors && llm.errors.length) {
-    errEl.classList.remove("hidden");
-    errEl.textContent = "配置校验未通过：" + llm.errors.map((e) => `${e.role}.${e.field}`).join("、");
-  } else {
-    errEl.classList.add("hidden");
-  }
-
-  document.getElementById("llmGrid").innerHTML = Object.entries(llm.roles || {}).map(([role, r]) => `
-    <div class="llm-card" data-role="${esc(role)}">
-      <div class="row-gap" style="justify-content:space-between;">
-        <strong>${esc(r.name)} (${esc(role)})</strong>
-        <span class="pill ${r.configured ? "pill-ok" : (r.optional ? "pill-warn" : "pill-fail")}">${r.configured ? "就绪" : (r.optional ? "可选·未配" : "缺项")}</span>
-      </div>
-      <input type="text" data-field="base_url" value="${esc(r.base_url)}" placeholder="base_url" />
-      <input type="password" data-field="api_key" value="" placeholder="api_key（当前：${esc(r.api_key_masked || "未填写")}）" />
-      <input type="text" data-field="model" value="${esc(r.model)}" placeholder="model" />
-      <input type="text" data-field="reasoning_effort" value="${esc(r.reasoning_effort || "")}" placeholder="reasoning_effort（可选）" />
-    </div>`).join("");
+/* ---------------- VIEW 4: AGENT ORCHESTRATIONS ---------------- */
+function switchOrchTab(tab) {
+  document.querySelectorAll("[data-orchtab]").forEach((b) => b.classList.toggle("active", b.dataset.orchtab === tab));
+  df.el("orch-tab-step")?.classList.toggle("active", tab === "step");
+  df.el("orch-tab-prompt")?.classList.toggle("active", tab === "prompt");
+  df.el("orch-tab-run")?.classList.toggle("active", tab === "run");
+  if (tab === "prompt") renderOrchPromptEditor();
+  if (tab === "run") renderOrchRunPanel();
 }
 
-document.getElementById("saveLlmBtn").addEventListener("click", async () => {
-  const updates = {};
+function markOrchDirty(flag = true) {
+  orchDirty = flag;
+  df.el("orchDirtyPill")?.classList.toggle("hidden", !flag);
+}
+
+function renderOrchView() {
+  renderOrchMetrics();
+  renderOrchRolePicker();
+  renderOrchList();
+  if (!selectedOrchId && orchsCache.length) {
+    selectOrch(orchsCache[0].orch_id);
+  } else if (orchDraft) {
+    renderOrchCanvas();
+    renderOrchStepInspector();
+    renderOrchRunPanel();
+  }
+}
+
+function renderOrchMetrics() {
+  const builtinCnt = orchsCache.filter((o) => o.builtin).length;
+  const customCnt = orchsCache.filter((o) => !o.builtin).length;
+  const activeCnt = orchsCache.filter((o) => o.enabled !== false).length;
+  const box = df.el("orchMetrics");
+  if (!box) return;
+  box.innerHTML = df.metrics([
+    ["编排总数", orchsCache.length, "pair"],
+    ["系统沉淀", builtinCnt, "layers", "blue"],
+    ["用户自定义", customCnt, "bot", "green"],
+    ["启用中", activeCnt, "ok", "green"],
+    ["可用环节角色", orchAvailableRoles.length, "node"],
+  ]);
+}
+
+function renderOrchRolePicker() {
+  const sel = df.el("orchAddRoleSelect");
+  if (!sel) return;
+  sel.innerHTML = orchAvailableRoles
+    .map((r) => {
+      const tag = r.kind === "custom" ? "[自定义] " : r.kind === "gate" ? "[门禁] " : "";
+      return `<option value="${df.esc(r.role)}">${df.esc(tag + r.label)} (${df.esc(r.role)})</option>`;
+    })
+    .join("");
+}
+
+function setOrchPage(p) { orchPage = p; renderOrchList(); }
+
+function renderOrchList() {
+  const listEl = df.el("orchList");
+  const pagerEl = df.el("orchPager");
+  if (!listEl || !pagerEl) return;
+  const q = (df.el("orchSearchInput")?.value || "").trim().toLowerCase();
+  const cat = df.el("orchCatFilter")?.value || "all";
+  const filtered = orchsCache.filter((o) => {
+    if (cat === "builtin" && !o.builtin) return false;
+    if (cat === "custom_only" && o.builtin) return false;
+    if (q && !`${o.orch_id} ${o.name} ${o.description || ""}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  df.el("orchTotalPill").textContent = String(filtered.length);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / ORCH_PAGE_SIZE));
+  orchPage = Math.max(1, Math.min(orchPage, totalPages));
+  const slice = filtered.slice((orchPage - 1) * ORCH_PAGE_SIZE, orchPage * ORCH_PAGE_SIZE);
+
+  listEl.innerHTML = slice.length
+    ? slice
+        .map(
+          (o) => `<div class="orch-item ${selectedOrchId === o.orch_id ? "selected" : ""}" onclick="selectOrch('${df.esc(o.orch_id)}')">
+            <div class="row-gap" style="justify-content:space-between;flex-wrap:nowrap;">
+              <strong class="truncate">${df.esc(o.name)}</strong>
+              ${o.builtin ? df.tag(o.is_modified ? "已改写" : "内置", o.is_modified ? "amber" : "blue") : df.tag("自定义", "green")}
+            </div>
+            <div class="muted-xs truncate">${df.esc(o.orch_id)} · ${(o.steps || []).filter((s) => s.enabled !== false).length}/${(o.steps || []).length} 步</div>
+          </div>`
+        )
+        .join("")
+    : df.empty("无匹配编排", "调整筛选或点击右上角「新建编排」。", "pair");
+  pagerEl.innerHTML = df.pager(filtered.length, orchPage, ORCH_PAGE_SIZE, "setOrchPage", "个", true);
+}
+
+function selectOrch(orchId) {
+  const found = orchsCache.find((o) => o.orch_id === orchId);
+  if (!found) return;
+  selectedOrchId = orchId;
+  orchDraft = JSON.parse(JSON.stringify(found));
+  selectedOrchStepIdx = 0;
+  markOrchDirty(false);
+  renderOrchList();
+  renderOrchCanvas();
+  renderOrchStepInspector();
+  renderOrchPromptEditor();
+  renderOrchRunPanel();
+}
+
+function renderOrchCanvas() {
+  if (!orchDraft) return;
+  df.el("orchCanvasTitle").textContent = orchDraft.name || orchDraft.orch_id;
+  const badge = df.el("orchCanvasBadge");
+  badge.classList.remove("hidden");
+  badge.className = "pill " + (orchDraft.builtin ? "pill-accent" : "pill-ok");
+  badge.textContent = orchDraft.builtin ? (orchDraft.is_modified ? "系统沉淀 · 已改写" : "系统沉淀") : "用户自定义";
+  df.el("orchSaveBtn").disabled = false;
+  df.el("orchCloneBtn").disabled = false;
+  df.el("orchResetBtn").classList.toggle("hidden", !(orchDraft.builtin && orchDraft.is_modified));
+  df.el("orchDeleteBtn").classList.toggle("hidden", Boolean(orchDraft.builtin));
+
+  df.el("orchMetaName").value = orchDraft.name || "";
+  df.el("orchMetaDesc").value = orchDraft.description || "";
+  df.el("orchMetaEnabled").checked = orchDraft.enabled !== false;
+
+  const steps = orchDraft.steps || [];
+  const canvas = df.el("orchFlowCanvas");
+  if (!steps.length) {
+    canvas.innerHTML = df.empty("暂无环节", "从下方选择角色点击「追加到末尾」。", "pair");
+    return;
+  }
+  const html = [];
+  steps.forEach((s, idx) => {
+    const roleMeta = orchAvailableRoles.find((r) => r.role === s.role) || {};
+    const shortTxt = roleMeta.short_label || ROLE_SHORT[s.role] || s.role.slice(0, 2);
+    const condLbl = orchConditions[s.condition] || s.condition;
+    const failLbl = orchFailurePolicies[s.on_failure] || s.on_failure;
+    html.push(`<div class="orch-node ${idx === selectedOrchStepIdx ? "selected" : ""} ${s.enabled === false ? "disabled" : ""}" onclick="selectOrchStep(${idx})">
+      <div class="orch-node-idx">${idx + 1}</div>
+      <span class="role-badge role-${df.esc(s.role)}">${df.esc(shortTxt)}</span>
+      <div class="orch-node-body">
+        <div class="row-gap"><strong>${df.esc(s.label || s.role)}</strong><code class="df-id" style="display:inline;">${df.esc(s.role)}</code>${s.enabled === false ? df.tag("已停用") : ""}</div>
+        <div class="muted-xs truncate">${df.esc(s.purpose || "未填写指令说明")}</div>
+        <div class="row-gap muted-xs" style="margin-top:2px;">
+          <span class="df-tag">${df.esc(condLbl)}</span>
+          <span class="df-tag">${df.esc("失败：" + failLbl)}</span>
+        </div>
+      </div>
+      <div class="orch-node-ops" onclick="event.stopPropagation()">
+        <button type="button" class="btn xs" onclick="moveOrchStep(${idx}, -1)" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
+        <button type="button" class="btn xs" onclick="moveOrchStep(${idx}, 1)" ${idx === steps.length - 1 ? "disabled" : ""} title="下移">↓</button>
+        <button type="button" class="btn xs" onclick="toggleOrchStep(${idx})" title="启用/停用">${s.enabled === false ? "开" : "关"}</button>
+        <button type="button" class="btn xs danger" onclick="removeOrchStep(${idx})" ${steps.length <= 1 ? "disabled" : ""} title="移除">×</button>
+      </div>
+    </div>`);
+    if (idx < steps.length - 1) {
+      html.push(`<div class="orch-arrow">↓</div>`);
+    }
+  });
+  canvas.innerHTML = html.join("");
+}
+
+function selectOrchStep(idx) {
+  selectedOrchStepIdx = idx;
+  renderOrchCanvas();
+  renderOrchStepInspector();
+}
+
+function renderOrchStepInspector() {
+  const box = df.el("orchStepInspector");
+  if (!box || !orchDraft || !(orchDraft.steps || []).length) return;
+  const s = orchDraft.steps[selectedOrchStepIdx];
+  if (!s) return;
+  const roleOpts = orchAvailableRoles.map((r) => `<option value="${df.esc(r.role)}" ${s.role === r.role ? "selected" : ""}>${df.esc(r.label)} (${df.esc(r.role)})</option>`).join("");
+  const condOpts = Object.entries(orchConditions).map(([k, v]) => `<option value="${df.esc(k)}" ${s.condition === k ? "selected" : ""}>${df.esc(v)}</option>`).join("");
+  const failOpts = Object.entries(orchFailurePolicies).map(([k, v]) => `<option value="${df.esc(k)}" ${s.on_failure === k ? "selected" : ""}>${df.esc(v)}</option>`).join("");
+  box.innerHTML = `
+    <div class="row-gap" style="justify-content:space-between;">
+      <strong>环节 #${selectedOrchStepIdx + 1} · ${df.esc(s.step_id)}</strong>
+      <label class="inline-check muted-xs"><input type="checkbox" ${s.enabled !== false ? "checked" : ""} onchange="updateDraftStepField('enabled', this.checked)" />启用</label>
+    </div>
+    <label class="df-field">执行角色<select onchange="updateDraftStepField('role', this.value)">${roleOpts}</select></label>
+    <label class="df-field">环节名称<input type="text" value="${df.esc(s.label || "")}" oninput="updateDraftStepField('label', this.value)" /></label>
+    <label class="df-field">执行条件<select onchange="updateDraftStepField('condition', this.value)">${condOpts}</select></label>
+    <label class="df-field">失败策略<select onchange="updateDraftStepField('on_failure', this.value)">${failOpts}</select></label>
+    <label class="df-field">环节指令 / 职责说明<textarea rows="5" oninput="updateDraftStepField('purpose', this.value)">${df.esc(s.purpose || "")}</textarea></label>
+  `;
+}
+
+function updateDraftStepField(key, val) {
+  if (!orchDraft || !orchDraft.steps[selectedOrchStepIdx]) return;
+  orchDraft.steps[selectedOrchStepIdx][key] = val;
+  markOrchDirty(true);
+  if (key !== "purpose" && key !== "label") renderOrchCanvas();
+  else {
+    const nodes = df.el("orchFlowCanvas")?.querySelectorAll(".orch-node");
+    const n = nodes?.[selectedOrchStepIdx];
+    if (n && key === "label") {
+      const st = n.querySelector("strong");
+      if (st) st.textContent = val;
+    }
+  }
+}
+
+function moveOrchStep(idx, delta) {
+  if (!orchDraft) return;
+  const ni = idx + delta;
+  if (ni < 0 || ni >= orchDraft.steps.length) return;
+  const tmp = orchDraft.steps[idx];
+  orchDraft.steps[idx] = orchDraft.steps[ni];
+  orchDraft.steps[ni] = tmp;
+  selectedOrchStepIdx = ni;
+  markOrchDirty(true);
+  renderOrchCanvas();
+  renderOrchStepInspector();
+}
+
+function toggleOrchStep(idx) {
+  if (!orchDraft || !orchDraft.steps[idx]) return;
+  orchDraft.steps[idx].enabled = orchDraft.steps[idx].enabled === false;
+  markOrchDirty(true);
+  renderOrchCanvas();
+  renderOrchStepInspector();
+}
+
+function removeOrchStep(idx) {
+  if (!orchDraft || orchDraft.steps.length <= 1) return;
+  orchDraft.steps.splice(idx, 1);
+  selectedOrchStepIdx = Math.max(0, Math.min(selectedOrchStepIdx, orchDraft.steps.length - 1));
+  markOrchDirty(true);
+  renderOrchCanvas();
+  renderOrchStepInspector();
+}
+
+function addOrchStepFromSelect() {
+  if (!orchDraft) return;
+  const role = df.el("orchAddRoleSelect")?.value;
+  if (!role) return;
+  const meta = orchAvailableRoles.find((r) => r.role === role) || {};
+  orchDraft.steps.push({
+    step_id: `s_${Date.now().toString(36).slice(-4)}_${role}`,
+    role,
+    label: meta.label || role,
+    purpose: `执行 ${meta.label || role} 环节`,
+    condition: "always",
+    on_failure: "block",
+    enabled: true,
+  });
+  selectedOrchStepIdx = orchDraft.steps.length - 1;
+  markOrchDirty(true);
+  renderOrchCanvas();
+  renderOrchStepInspector();
+}
+
+async function saveCurrentOrch() {
+  if (!orchDraft) return;
+  try {
+    await df.api(`/api/agent/orchestrations/${encodeURIComponent(orchDraft.orch_id)}/update`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: orchDraft.name,
+        description: orchDraft.description,
+        category: orchDraft.category,
+        enabled: orchDraft.enabled,
+        steps: orchDraft.steps,
+        prompt_template: orchDraft.prompt_template,
+      }),
+    });
+    markOrchDirty(false);
+    df.toast(`已保存编排：${orchDraft.name}`);
+    await refreshAll();
+    selectOrch(orchDraft.orch_id);
+  } catch (err) {
+    df.toast("保存编排失败：" + err.message, true);
+  }
+}
+
+function openNewOrchDrawer() {
+  df.drawer(
+    "newOrchDrawer",
+    "新建自定义 Agent 编排",
+    `<label class="df-field">编排 ID (orch_id)<input id="noId" type="text" placeholder="如 my_check_flow" /></label>
+     <label class="df-field">编排名称<input id="noName" type="text" placeholder="如 每日质量与合规联检" /></label>
+     <label class="df-field">说明<textarea id="noDesc" rows="2" placeholder="简述编排目标"></textarea></label>
+     <label class="df-field">初始起始角色<select id="noStartRole">${orchAvailableRoles.map((r) => `<option value="${df.esc(r.role)}">${df.esc(r.label)}</option>`).join("")}</select></label>
+     <button type="button" class="btn sm primary" onclick="submitNewOrch()">创建编排</button>`
+  );
+}
+
+async function submitNewOrch() {
+  const orch_id = (df.el("noId")?.value || "").trim().toLowerCase();
+  const name = (df.el("noName")?.value || "").trim();
+  const role = df.el("noStartRole")?.value || "schedule";
+  const rMeta = orchAvailableRoles.find((r) => r.role === role) || {};
+  if (!orch_id || !name) return df.toast("请填写编排 ID 和名称", true);
+  try {
+    await df.api("/api/agent/orchestrations", {
+      method: "POST",
+      body: JSON.stringify({
+        orch_id,
+        name,
+        description: (df.el("noDesc")?.value || "").trim(),
+        category: "custom",
+        steps: [{ step_id: `s_1_${role}`, role, label: rMeta.label || role, purpose: "", condition: "always", on_failure: "block", enabled: true }],
+      }),
+    });
+    df.el("newOrchDrawer")?.close();
+    df.toast(`已创建编排：${name}`);
+    await refreshAll();
+    selectOrch(orch_id);
+  } catch (err) {
+    df.toast("创建失败：" + err.message, true);
+  }
+}
+
+function cloneCurrentOrch() {
+  if (!orchDraft) return;
+  const defId = `${orchDraft.orch_id}_copy`.slice(0, 44);
+  df.drawer(
+    "cloneOrchDrawer",
+    `克隆编排 · ${orchDraft.name}`,
+    `<label class="df-field">新编排 ID<input id="coId" type="text" value="${df.esc(defId)}" /></label>
+     <label class="df-field">新编排名称<input id="coName" type="text" value="${df.esc(orchDraft.name + "（副本）")}" /></label>
+     <button type="button" class="btn sm primary" onclick="submitCloneOrch()">确认克隆</button>`
+  );
+}
+
+async function submitCloneOrch() {
+  if (!orchDraft) return;
+  const new_orch_id = (df.el("coId")?.value || "").trim().toLowerCase();
+  const new_name = (df.el("coName")?.value || "").trim();
+  try {
+    await df.api(`/api/agent/orchestrations/${encodeURIComponent(orchDraft.orch_id)}/clone`, {
+      method: "POST",
+      body: JSON.stringify({ new_orch_id, new_name }),
+    });
+    df.el("cloneOrchDrawer")?.close();
+    df.toast(`已克隆为：${new_orch_id}`);
+    await refreshAll();
+    selectOrch(new_orch_id);
+  } catch (err) {
+    df.toast("克隆失败：" + err.message, true);
+  }
+}
+
+async function resetCurrentOrch() {
+  if (!orchDraft || !orchDraft.builtin) return;
+  if (!(await df.confirm("恢复默认", `确定丢弃对「${orchDraft.name}」的修改并恢复系统默认？`, "恢复"))) return;
+  try {
+    await df.api(`/api/agent/orchestrations/${encodeURIComponent(orchDraft.orch_id)}/reset`, { method: "POST", body: "{}" });
+    df.toast("已恢复系统默认编排");
+    await refreshAll();
+    selectOrch(orchDraft.orch_id);
+  } catch (err) {
+    df.toast("恢复失败：" + err.message, true);
+  }
+}
+
+async function deleteCurrentOrch() {
+  if (!orchDraft || orchDraft.builtin) return;
+  if (!(await df.confirm("删除编排", `确定删除自定义编排「${orchDraft.name}」？`, "删除"))) return;
+  const delId = orchDraft.orch_id;
+  try {
+    await df.api(`/api/agent/orchestrations/${encodeURIComponent(delId)}/delete`, { method: "POST", body: "{}" });
+    df.toast(`已删除 ${delId}`);
+    selectedOrchId = "";
+    orchDraft = null;
+    await refreshAll();
+    renderOrchView();
+  } catch (err) {
+    df.toast("删除失败：" + err.message, true);
+  }
+}
+
+function renderOrchPromptEditor() {
+  const box = df.el("orchPromptEditor");
+  if (!box || !orchDraft) return;
+  const tpl = (orchDraft.prompt_template ??= {
+    hint: `填写参数后按「${orchDraft.name || orchDraft.orch_id}」步骤顺序执行。`,
+    submit_label: "开始运行编排",
+    show_target_preview: false,
+    fields: [{ key: "source_id", label: "数据源（可选）", type: "source_select", required: false, wide: false, placeholder: "", default: "" }],
+  });
+  const types = Object.keys(orchPromptFieldTypes).length
+    ? orchPromptFieldTypes
+    : { text: "单行文本", textarea: "多行文本", source_select: "数据源下拉", proxy_select: "代理出口节点", custom_agent_select: "个性化 Agent 下拉", session_select: "协作会话下拉", json: "JSON 结构", checkbox: "勾选开关" };
+  const fieldCards = (tpl.fields || [])
+    .map((f, idx) => {
+      const tOpts = Object.entries(types).map(([k, v]) => `<option value="${df.esc(k)}" ${f.type === k ? "selected" : ""}>${df.esc(v)}</option>`).join("");
+      return `<div class="tpl-field-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong class="muted-xs">字段 #${idx + 1} · <code>{${df.esc(f.key)}}</code></strong>
+          <div class="row-gap" style="gap:3px;">
+            <button type="button" class="btn xs" onclick="moveOrchPromptField(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="btn xs" onclick="moveOrchPromptField(${idx}, 1)" ${idx === tpl.fields.length - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="btn xs danger" onclick="removeOrchPromptField(${idx})" ${tpl.fields.length <= 1 ? "disabled" : ""}>×</button>
+          </div>
+        </div>
+        <div class="form-grid-2" style="gap:5px 7px;">
+          <label class="df-field">键名 (key)<input type="text" value="${df.esc(f.key)}" oninput="updateOrchPromptField(${idx}, 'key', this.value.trim().toLowerCase())" /></label>
+          <label class="df-field">控件类型<select onchange="updateOrchPromptField(${idx}, 'type', this.value)">${tOpts}</select></label>
+          <label class="df-field wide">显示名称<input type="text" value="${df.esc(f.label)}" oninput="updateOrchPromptField(${idx}, 'label', this.value)" /></label>
+          <label class="df-field wide">占位提示<input type="text" value="${df.esc(f.placeholder || "")}" oninput="updateOrchPromptField(${idx}, 'placeholder', this.value)" /></label>
+          <label class="inline-check muted-xs"><input type="checkbox" ${f.required ? "checked" : ""} onchange="updateOrchPromptField(${idx}, 'required', this.checked)" />必填</label>
+          <label class="inline-check muted-xs"><input type="checkbox" ${f.wide ? "checked" : ""} onchange="updateOrchPromptField(${idx}, 'wide', this.checked)" />占满整行</label>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  box.innerHTML = `
+    <div class="muted-xs">自定义编排提问模板会直接出现在「Agent 协作台」主会话底部；环节指令中可用 <code>{字段键名}</code> 自动注入用户输入。</div>
+    <label class="df-field">提交按钮文案<input type="text" value="${df.esc(tpl.submit_label || "")}" oninput="orchDraft.prompt_template.submit_label=this.value;markOrchDirty(true);" /></label>
+    <label class="df-field">底部说明提示<input type="text" value="${df.esc(tpl.hint || "")}" oninput="orchDraft.prompt_template.hint=this.value;markOrchDirty(true);" /></label>
+    <div class="stack-sm">${fieldCards}</div>
+    <button type="button" class="btn xs" onclick="addOrchPromptField()">+ 添加提问字段</button>
+  `;
+}
+
+function updateOrchPromptField(idx, key, val) {
+  if (!orchDraft?.prompt_template?.fields?.[idx]) return;
+  orchDraft.prompt_template.fields[idx][key] = val;
+  markOrchDirty(true);
+}
+function addOrchPromptField() {
+  if (!orchDraft) return;
+  const fields = (orchDraft.prompt_template.fields ??= []);
+  const n = fields.length + 1;
+  fields.push({ key: `field_${n}`, label: `自定义字段 ${n}`, type: "text", required: false, wide: false, placeholder: "", default: "" });
+  markOrchDirty(true);
+  renderOrchPromptEditor();
+}
+function moveOrchPromptField(idx, delta) {
+  const fields = orchDraft?.prompt_template?.fields;
+  if (!fields) return;
+  const ni = idx + delta;
+  if (ni < 0 || ni >= fields.length) return;
+  const tmp = fields[idx];
+  fields[idx] = fields[ni];
+  fields[ni] = tmp;
+  markOrchDirty(true);
+  renderOrchPromptEditor();
+}
+function removeOrchPromptField(idx) {
+  const fields = orchDraft?.prompt_template?.fields;
+  if (!fields || fields.length <= 1) return;
+  fields.splice(idx, 1);
+  markOrchDirty(true);
+  renderOrchPromptEditor();
+}
+
+function renderOrchRunPanel() {
+  const box = df.el("orchRunPanel");
+  if (!box || !orchDraft) return;
+  const tpl = orchDraft.prompt_template || { fields: [] };
+  box.innerHTML = `
+    <div class="muted-xs">运行 <strong>${df.esc(orchDraft.name)}</strong> 后将自动跳转至「Agent 协作台」实时监控。</div>
+    <div id="orchRunFields" class="task-fields"></div>
+    <label class="inline-check muted-xs"><input id="orRunLlm" type="checkbox" checked />启用 LLM（本地确定性环节始终零 LLM）</label>
+    <button type="button" class="btn sm primary" onclick="runCurrentOrch()">${df.esc(tpl.submit_label || "运行编排并前往协作台")}</button>
+  `;
+  renderPromptTemplateFields(df.el("orchRunFields"), tpl, "or");
+}
+
+async function runCurrentOrch() {
+  if (!orchDraft) return;
+  try {
+    const inputs = collectPromptTemplateValues(orchDraft.prompt_template, "or");
+    const res = await df.api(`/api/agent/orchestrations/${encodeURIComponent(orchDraft.orch_id)}/run`, {
+      method: "POST",
+      body: JSON.stringify({
+        async: true,
+        inputs,
+        source_id: inputs.source_id || null,
+        url: inputs.url || null,
+        field_name: inputs.field_name || null,
+        goal_text: inputs.goal_text || inputs.content || "",
+        use_llm: Boolean(df.el("orRunLlm")?.checked),
+      }),
+    });
+    df.toast(`已启动编排：${orchDraft.name}`);
+    switchView("workbench");
+    await refreshSessionsOnly();
+    await openSession(res.session_id);
+  } catch (err) {
+    df.toast("启动编排失败：" + err.message, true);
+  }
+}
+
+/* ---------------- VIEW 5: NODES (Paginated + Drawers) ---------------- */
+function setNodePage(p) { nodePage = p; renderNodes(); }
+function renderNodes() {
+  const nodes = stateCache?.nodes || [];
+  const singbox = stateCache?.singbox || {};
+  const enabledCnt = nodes.filter((n) => n.enabled).length;
+  const sbCnt = nodes.filter((n) => n.mode === "singbox").length;
+  const chCnt = nodes.filter((n) => n.mode === "chain").length;
+  const cdpCnt = nodes.filter((n) => n.mode === "cdp" || n.mode === "local_cdp").length;
+
+  df.el("nodeMetrics").innerHTML = df.metrics([
+    ["节点总数", nodes.length, "node"],
+    ["已启用", enabledCnt, "ok", "green"],
+    ["sing-box 节点", sbCnt, "server"],
+    ["链式组合", chCnt, "pair", "blue"],
+    ["浏览器 CDP", cdpCnt, "pulse"],
+  ]);
+
+  const sbBadge = df.el("singboxStatusBadge");
+  sbBadge.className = "pill " + (singbox.running ? "pill-ok" : singbox.binary ? "pill-accent" : "pill-warn");
+  sbBadge.textContent = singbox.running ? `sing-box 运行 (${(singbox.active_ports || []).join(",")})` : singbox.binary ? "sing-box 已就绪" : "未安装 sing-box";
+  const sbErr = df.el("singboxError");
+  sbErr.classList.toggle("hidden", !singbox.last_error);
+  if (singbox.last_error) sbErr.textContent = singbox.last_error;
+
+  const q = (df.el("nodeSearchInput")?.value || "").trim().toLowerCase();
+  const mode = df.el("nodeModeFilter")?.value || "";
+  const filtered = nodes.filter((n) => {
+    if (mode && n.mode !== mode) return false;
+    if (q && !`${n.node_id} ${n.name} ${n.endpoint || ""} ${n.server_hint || ""}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / NODE_PAGE_SIZE));
+  nodePage = Math.max(1, Math.min(nodePage, totalPages));
+  const slice = filtered.slice((nodePage - 1) * NODE_PAGE_SIZE, nodePage * NODE_PAGE_SIZE);
+
+  df.el("nodesTableBody").innerHTML = slice.length
+    ? slice
+        .map((n) => {
+          const avCls = n.mode === "chain" ? "chain" : n.mode === "singbox" ? "relay" : "";
+          const tag = n.mode === "chain" ? "CH" : n.mode === "singbox" ? "SB" : n.mode === "cdp" || n.mode === "local_cdp" ? "CR" : "ND";
+          const addr = n.mode === "chain" ? `${n.relay_node_id} → ${n.exit_node_id}` : n.endpoint || n.server_hint || "—";
+          return `<tr>
+            <td><div class="row-gap" style="flex-wrap:nowrap;"><span class="node-avatar ${avCls}">${tag}</span><div><strong>${df.esc(n.name)}</strong><code class="df-id">${df.esc(n.node_id)}</code></div></div></td>
+            <td>${df.tag(n.mode)}${n.role ? " " + df.tag(n.role, "blue") : ""}</td>
+            <td class="muted-xs">${df.esc(addr)}</td>
+            <td><div class="row-gap">${(n.capabilities || []).map((c) => `<span class="df-tag">${df.esc(c)}</span>`).join("")}</div></td>
+            <td class="num">${n.max_concurrency || 4}</td>
+            <td>${n.enabled ? df.status("已启用", "green") : df.status("已停用")}</td>
+            <td class="act">
+              <div class="row-gap" style="justify-content:flex-end;">
+                <button type="button" class="btn xs" onclick="toggleNode('${df.esc(n.node_id)}', ${!n.enabled})">${n.enabled ? "停用" : "启用"}</button>
+                ${n.mode === "singbox" || n.mode === "chain" ? `<button type="button" class="btn xs danger" onclick="deleteNode('${df.esc(n.node_id)}')">删除</button>` : ""}
+              </div>
+            </td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="7">${df.empty("无匹配节点", "调整筛选条件或导入 sing-box 节点。", "node")}</td></tr>`;
+
+  df.el("nodesPager").innerHTML = df.pager(filtered.length, nodePage, NODE_PAGE_SIZE, "setNodePage", "个节点");
+}
+
+function openImportNodeDrawer() {
+  df.drawer(
+    "importNodeDrawer",
+    "URL 导入 sing-box 节点",
+    `<label class="df-field">VLESS URL（支持多行，凭据隔离存储）
+      <textarea id="drImportUris" rows="5" placeholder="vless://...#Label"></textarea>
+    </label>
+    <label class="df-field">节点角色
+      <select id="drImportRole"><option value="relay">前置 / 直出节点 (relay)</option><option value="exit">落地节点 (exit)</option></select>
+    </label>
+    <button type="button" class="btn sm primary" onclick="submitImportNodes()">导入并重载</button>`
+  );
+}
+async function submitImportNodes() {
+  const uris = df.el("drImportUris")?.value.trim();
+  if (!uris) return df.toast("请输入 VLESS URL", true);
+  try {
+    await df.api("/api/nodes/import", { method: "POST", body: JSON.stringify({ uris, role: df.el("drImportRole").value }) });
+    df.el("importNodeDrawer")?.close();
+    df.toast("节点已导入");
+    await refreshAll();
+  } catch (err) {
+    df.toast("导入失败：" + err.message, true);
+  }
+}
+function openChainNodeDrawer() {
+  const sbNodes = (stateCache?.nodes || []).filter((n) => n.mode === "singbox");
+  const opts = sbNodes.map((n) => `<option value="${df.esc(n.node_id)}">${df.esc(n.name)} (${df.esc(n.role || "relay")})</option>`).join("");
+  df.drawer(
+    "chainNodeDrawer",
+    "新建链式代理 (detour)",
+    `<label class="df-field">前置节点 (relay)<select id="drChainRelay">${opts || '<option value="">请先导入 URL 节点</option>'}</select></label>
+     <label class="df-field">落地节点 (exit)<select id="drChainExit">${opts || '<option value="">请先导入 URL 节点</option>'}</select></label>
+     <label class="df-field">组合名称（可选）<input id="drChainName" type="text" placeholder="HK_Relay → TW_Exit" /></label>
+     <button type="button" class="btn sm primary" onclick="submitChainNode()">创建链式组合</button>`
+  );
+}
+async function submitChainNode() {
+  try {
+    await df.api("/api/nodes/chain", {
+      method: "POST",
+      body: JSON.stringify({ relay_node_id: df.el("drChainRelay").value, exit_node_id: df.el("drChainExit").value, name: df.el("drChainName").value }),
+    });
+    df.el("chainNodeDrawer")?.close();
+    df.toast("已创建链式代理");
+    await refreshAll();
+  } catch (err) {
+    df.toast("创建失败：" + err.message, true);
+  }
+}
+async function toggleNode(nodeId, enabled) {
+  try {
+    await df.api("/api/nodes", { method: "POST", body: JSON.stringify({ node_id: nodeId, enabled }) });
+    await refreshAll();
+  } catch (err) { df.toast(err.message, true); }
+}
+async function deleteNode(nodeId) {
+  if (!(await df.confirm("删除节点", `确定删除节点 ${nodeId}？`, "删除"))) return;
+  try {
+    await df.api("/api/nodes/delete", { method: "POST", body: JSON.stringify({ node_id: nodeId }) });
+    df.toast("节点已删除");
+    await refreshAll();
+  } catch (err) { df.toast("删除失败：" + err.message, true); }
+}
+async function reloadSingbox() {
+  try {
+    await df.api("/api/nodes/reload", { method: "POST", body: "{}" });
+    df.toast("已触发 sing-box 重载");
+    await refreshAll();
+  } catch (err) { df.toast("重载失败：" + err.message, true); }
+}
+
+/* ---------------- VIEW 5: SERVICES, POSTGRESQL & SCHEDULES ---------------- */
+function switchSvcTab(tab) {
+  document.querySelectorAll("[data-svctab]").forEach((b) => b.classList.toggle("active", b.dataset.svctab === tab));
+  for (const k of ["pg", "schedules", "history"]) df.el(`svc-tab-${k}`)?.classList.toggle("active", k === tab);
+  if (tab === "history") loadHistoryPage();
+  if (tab === "schedules") renderSchedules();
+}
+
+async function refreshDbStatus() {
+  try {
+    dbCache = await df.api("/api/db/status");
+    updateRailPgBadge(dbCache);
+    renderServicesView();
+  } catch (err) {
+    df.toast("读取数据库状态失败：" + err.message, true);
+  }
+}
+
+function renderServicesView() {
+  const db = dbCache || stateCache?.database || {};
+  const tables = db.tables || {};
+  const scheds = stateCache?.schedules || [];
+  const inFlight = (stateCache?.in_flight || []).length;
+  df.el("svcSchCount").textContent = scheds.length;
+
+  df.el("svcMetrics").innerHTML = df.metrics([
+    ["存储后端", db.connected ? "PGSQL" : "JSON", "db", db.connected ? "green" : "amber"],
+    ["PG 数据源", df.num(tables.pdl_sources ?? 0), "layers"],
+    ["PG 批次", df.num(tables.pdl_batches ?? 0), "clock"],
+    ["PG 清洗记录", df.num(tables.pdl_clean_records ?? 0), "file", "blue"],
+    ["定时任务", scheds.length, "cal"],
+    ["在途批次", inFlight, "pulse", inFlight > 0 ? "blue" : ""],
+  ]);
+
+  const badge = df.el("svcDbBackendBadge");
+  badge.className = "pill " + (db.connected ? "pill-ok" : "pill-warn");
+  badge.textContent = db.connected ? `PostgreSQL v${db.server_version || ""} · ${db.latency_ms ?? 0}ms` : "JSON 回退模式";
+
+  const sb = stateCache?.singbox || {};
+  df.el("svcStatusStrip").innerHTML = `
+    <div class="svc-cell"><div class="svc-cell-title">PostgreSQL ${db.connected ? df.status("已连接", "green") : df.status("离线", "amber")}</div><small>${df.esc(db.last_error || `源：${db.dsn_source || "—"}`)}</small></div>
+    <div class="svc-cell"><div class="svc-cell-title">Cron 调度器 ${df.status("运行中", "green")}</div><small>UTC+8 · ${scheds.filter((s) => s.enabled).length}/${scheds.length} 启用</small></div>
+    <div class="svc-cell"><div class="svc-cell-title">sing-box ${sb.running ? df.status("运行中", "green") : df.status(sb.binary ? "就绪" : "未安装")}</div><small>${(sb.active_ports || []).length} 个活动端口</small></div>
+    <div class="svc-cell"><div class="svc-cell-title">LLM 渠道 ${llmCache?.valid ? df.status("就绪", "green") : df.status("缺项", "amber")}</div><small>7 核心 + 可选 JS 逆向</small></div>`;
+
+  // Populate PG form values (do not overwrite password)
+  const cfg = db.config || {};
+  if (document.activeElement?.closest("#dbConfigForm") == null) {
+    df.el("pgHost").value = cfg.host || "127.0.0.1";
+    df.el("pgPort").value = cfg.port || 5432;
+    df.el("pgDbname").value = cfg.dbname || "plain_data_layer";
+    df.el("pgUser").value = cfg.user || "pdl";
+    df.el("pgSslmode").value = cfg.sslmode || "prefer";
+    df.el("pgEnabled").checked = cfg.enabled !== false;
+    df.el("pgPassword").placeholder = cfg.password_set ? "已设置密码（留空保持不变）" : "请输入密码";
+  }
+  df.el("dbCfgPath").textContent = db.config_file || "config/database.yaml";
+  const alertBox = df.el("dbAlertBox");
+  if (db.last_error) {
+    alertBox.className = "df-alert warn";
+    alertBox.textContent = `当前回退至本地 JSON：${db.last_error}`;
+  } else {
+    alertBox.className = "df-alert hidden";
+  }
+
+  // PG Table rows
+  df.el("pgTablesBody").innerHTML = Object.entries(PG_TABLE_DOCS)
+    .map(
+      ([tbl, desc]) => `<tr><td><code class="df-id">${df.esc(tbl)}</code></td><td class="muted-xs">${df.esc(desc)}</td><td class="num">${df.num(tables[tbl] ?? 0)}</td></tr>`
+    )
+    .join("");
+}
+
+async function testPgConnection() {
+  try {
+    const res = await df.api("/api/db/test", {
+      method: "POST",
+      body: JSON.stringify({
+        host: df.el("pgHost").value.trim(),
+        port: parseInt(df.el("pgPort").value || "5432", 10),
+        dbname: df.el("pgDbname").value.trim(),
+        user: df.el("pgUser").value.trim(),
+        password: df.el("pgPassword").value,
+        sslmode: df.el("pgSslmode").value,
+      }),
+    });
+    if (res.ok) df.toast(`连接成功：PostgreSQL ${res.server_version} (${res.latency_ms}ms)`);
+    else df.toast(`连接失败：${res.error}`, true);
+  } catch (err) {
+    df.toast("测试连接失败：" + err.message, true);
+  }
+}
+
+df.el("dbConfigForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const status = await df.api("/api/db/config", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled: df.el("pgEnabled").checked,
+        host: df.el("pgHost").value.trim(),
+        port: parseInt(df.el("pgPort").value || "5432", 10),
+        dbname: df.el("pgDbname").value.trim(),
+        user: df.el("pgUser").value.trim(),
+        password: df.el("pgPassword").value,
+        sslmode: df.el("pgSslmode").value,
+      }),
+    });
+    df.el("pgPassword").value = "";
+    dbCache = status;
+    updateRailPgBadge(status);
+    renderServicesView();
+    df.toast(status.connected ? "已保存并成功连接 PostgreSQL" : `配置已保存，但当前无法连接：${status.last_error || "已禁用"}`, !status.connected && status.enabled);
+  } catch (err) {
+    df.toast("保存失败：" + err.message, true);
+  }
+});
+
+async function syncLocalToPg() {
+  try {
+    const res = await df.api("/api/db/sync", { method: "POST", body: "{}" });
+    dbCache = res.database;
+    updateRailPgBadge(dbCache);
+    renderServicesView();
+    const s = res.synced || {};
+    df.toast(`同步完成：源 ${s.sources}，批次 ${s.batches}，记录 ${s.clean_records}`);
+  } catch (err) {
+    df.toast("同步失败：" + err.message, true);
+  }
+}
+
+// Schedules
+function setSchPage(p) { schPage = p; renderSchedules(); }
+function renderSchedules() {
+  const scheds = stateCache?.schedules || [];
+  const totalPages = Math.max(1, Math.ceil(scheds.length / SCH_PAGE_SIZE));
+  schPage = Math.max(1, Math.min(schPage, totalPages));
+  const slice = scheds.slice((schPage - 1) * SCH_PAGE_SIZE, schPage * SCH_PAGE_SIZE);
+
+  df.el("schedulesTableBody").innerHTML = slice.length
+    ? slice
+        .map(
+          (s) => `<tr>
+            <td><strong>${df.esc(s.name)}</strong><code class="df-id">${df.esc(s.schedule_id)}</code></td>
+            <td>${df.esc(s.source_id)}</td>
+            <td><span class="df-tag blue">${df.esc(s.cron)}</span></td>
+            <td class="muted-xs">${df.esc(df.time(s.next_run_at, true))}</td>
+            <td>${s.last_exit_code != null ? exitStatusHtml(s.last_exit_code) : df.status("待触发")}</td>
+            <td>${s.enabled ? df.status("启用中", "green") : df.status("已暂停")}</td>
+            <td class="act">
+              <div class="row-gap" style="justify-content:flex-end;">
+                <button type="button" class="btn xs" onclick="toggleSchedule('${df.esc(s.schedule_id)}', ${!s.enabled})">${s.enabled ? "暂停" : "启用"}</button>
+                <button type="button" class="btn xs danger" onclick="deleteSchedule('${df.esc(s.schedule_id)}')">删除</button>
+              </div>
+            </td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="7">${df.empty("暂无定时任务", "点击「新建定时任务」配置 5 字段 Cron。", "cal")}</td></tr>`;
+
+  df.el("schedulesPager").innerHTML = df.pager(scheds.length, schPage, SCH_PAGE_SIZE, "setSchPage", "个任务");
+}
+
+function openNewScheduleDrawer(domain = "") {
+  const sources = (stateCache?.domains || []).flatMap((d) => (!domain || d.domain === domain ? d.sources || [] : []));
+  const opts = sources.map((s) => `<option value="${df.esc(s.source_id)}">${df.esc(s.name || s.source_id)}</option>`).join("");
+  df.drawer(
+    "newSchDrawer",
+    "新建定时任务（Cron · UTC+8）",
+    `<label class="df-field">数据源<select id="drSchSource">${opts || '<option value="demo_jobs">demo_jobs</option>'}</select></label>
+     <label class="df-field">Cron 表达式<input id="drSchCron" type="text" value="0 9 * * *" /></label>
+     <div class="row-gap">
+       <button type="button" class="btn xs" onclick="df.el('drSchCron').value='0 9 * * *'">每天 09:00</button>
+       <button type="button" class="btn xs" onclick="df.el('drSchCron').value='0 9 * * 1-5'">工作日 09:00</button>
+       <button type="button" class="btn xs" onclick="df.el('drSchCron').value='0 */6 * * *'">每 6 小时</button>
+     </div>
+     <label class="df-field">名称（可选）<input id="drSchName" type="text" placeholder="每日例行采集" /></label>
+     <button type="button" class="btn sm primary" onclick="submitNewSchedule()">创建定时任务</button>`
+  );
+}
+async function submitNewSchedule() {
+  try {
+    await df.api("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify({ source_id: df.el("drSchSource").value, cron: df.el("drSchCron").value.trim(), name: df.el("drSchName").value.trim() }),
+    });
+    df.el("newSchDrawer")?.close();
+    df.toast("定时任务已创建");
+    await refreshAll();
+  } catch (err) {
+    df.toast("创建失败：" + err.message, true);
+  }
+}
+async function toggleSchedule(id, enabled) {
+  try {
+    await df.api(`/api/schedules/${encodeURIComponent(id)}/toggle`, { method: "POST", body: JSON.stringify({ enabled }) });
+    await refreshAll();
+  } catch (err) { df.toast(err.message, true); }
+}
+async function deleteSchedule(id) {
+  if (!(await df.confirm("删除定时任务", `确定删除定时任务 ${id}？`, "删除"))) return;
+  try {
+    await df.api(`/api/schedules/${encodeURIComponent(id)}`, { method: "DELETE" });
+    df.toast("已删除定时任务");
+    await refreshAll();
+  } catch (err) { df.toast(err.message, true); }
+}
+
+// Execution history (server-paginated)
+let _histTimer = null;
+function debounceHist() {
+  clearTimeout(_histTimer);
+  _histTimer = setTimeout(() => { histPage = 1; loadHistoryPage(); }, 220);
+}
+async function loadHistoryPage(page = histPage) {
+  histPage = page;
+  const qs = new URLSearchParams({ page: String(page), page_size: String(HIST_PAGE_SIZE) });
+  const src = df.el("histSourceFilter")?.value || "";
+  const mode = df.el("histModeFilter")?.value || "";
+  const ec = df.el("histExitFilter")?.value || "";
+  const q = df.el("histSearchInput")?.value.trim() || "";
+  if (src) qs.set("source_id", src);
+  if (mode) qs.set("mode", mode);
+  if (ec !== "") qs.set("exit_code", ec);
+  if (q) qs.set("q", q);
+  try {
+    const data = await df.api(`/api/batches?${qs.toString()}`);
+    const items = data.items || [];
+    df.el("historyTableBody").innerHTML = items.length
+      ? items
+          .map(
+            (b) => `<tr>
+              <td><code class="df-id">${df.esc(b.run_id)}</code></td>
+              <td>${df.esc(b.source_id)}</td>
+              <td>${df.tag(b.flow_version || "v1")}</td>
+              <td class="muted-xs">${df.esc(b.mode || "run")}</td>
+              <td class="num">${df.num((b.quality_summary || {}).unique_records ?? 0)}</td>
+              <td class="num">${df.duration(b.duration_ms)}</td>
+              <td>${exitStatusHtml(b.exit_code)}</td>
+              <td class="muted-xs">${df.esc(df.time(b.started_at, true))}</td>
+              <td class="act"><button type="button" class="btn xs" onclick="openBatchInInspector('${df.esc(b.run_id)}')">查看</button></td>
+            </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="9">${df.empty("暂无执行记录", "调整筛选条件或执行数据源。", "clock")}</td></tr>`;
+    df.el("historyPager").innerHTML = df.pager(data.total, data.page, data.page_size, "loadHistoryPage", "条记录");
+  } catch (err) {
+    df.toast("加载执行历史失败：" + err.message, true);
+  }
+}
+
+/* ---------------- VIEW 6: CONFIG, PROMPTS & TEMPLATES (Paginated) ---------------- */
+function captureLlmDrafts() {
   document.querySelectorAll(".llm-card").forEach((card) => {
     const role = card.dataset.role;
-    updates[role] = {};
+    const d = (llmDrafts[role] ??= {});
     card.querySelectorAll("input[data-field]").forEach((inp) => {
       const f = inp.dataset.field;
       if (f === "api_key" && !inp.value.trim()) return;
-      updates[role][f] = inp.value.trim();
+      d[f] = inp.value.trim();
     });
   });
-  const res = await api("/api/agent/config", { method: "POST", body: JSON.stringify({ agents: updates }) });
-  renderLlmConfig(res);
+}
+function setLlmPage(p) {
+  captureLlmDrafts();
+  llmPage = p;
+  if (llmCache) renderLlmConfig(llmCache);
+}
+function renderLlmConfig(llm) {
+  llmCache = llm;
+  const ctrlModel = llm?.roles?.controller?.model;
+  df.el("orchModelPill").textContent = ctrlModel ? `controller · ${ctrlModel}` : "controller";
+  const badge = df.el("llmBadge");
+  badge.className = "pill " + (llm.valid ? "pill-ok" : "pill-warn");
+  badge.innerHTML = `<span class="dot"></span>${llm.valid ? "模型就绪" : `缺 ${llm.errors.length} 项`}`;
+  df.el("llmFilePath").textContent = llm.config_file || "config/agents/llm.yaml";
+
+  const errEl = df.el("llmErrors");
+  errEl.classList.toggle("hidden", !(llm.errors || []).length);
+  if ((llm.errors || []).length) errEl.textContent = "配置校验未通过：" + llm.errors.map((e) => `${e.role}.${e.field}`).join("、");
+
+  const entries = Object.entries(llm.roles || {});
+  const totalPages = Math.max(1, Math.ceil(entries.length / LLM_PAGE_SIZE));
+  llmPage = Math.max(1, Math.min(llmPage, totalPages));
+  const slice = entries.slice((llmPage - 1) * LLM_PAGE_SIZE, llmPage * LLM_PAGE_SIZE);
+
+  df.el("llmGrid").innerHTML = slice
+    .map(([role, r]) => {
+      const d = llmDrafts[role] || {};
+      return `<div class="llm-card" data-role="${df.esc(role)}">
+        <div class="row-gap" style="justify-content:space-between;">
+          <strong>${df.esc(r.name)} <span class="muted-xs">(${df.esc(role)})</span></strong>
+          <span class="row-gap">
+            ${r.custom ? df.tag(r.inherited_from ? `自定义 · 继承 ${r.inherited_from}` : "自定义", "blue") : ""}
+            ${r.execution_mode === "local" ? df.tag("本地确定性 · 零 LLM", "blue") : ""}
+            ${r.execution_mode === "local" ? df.status("免配密钥", "green") : r.configured ? df.status(r.inherited_from ? "已继承" : "就绪", "green") : r.optional ? df.status("可选", "amber") : df.status("缺项", "red")}
+          </span>
+        </div>
+        <input type="text" data-field="base_url" value="${df.esc(d.base_url ?? r.base_url)}" placeholder="base_url" />
+        <input type="password" data-field="api_key" value="${df.esc(d.api_key || "")}" placeholder="api_key（当前：${df.esc(r.api_key_masked || "未填写")}）" />
+        <input type="text" data-field="model" value="${df.esc(d.model ?? r.model)}" placeholder="model" />
+        <input type="text" data-field="reasoning_effort" value="${df.esc(d.reasoning_effort ?? (r.reasoning_effort || ""))}" placeholder="reasoning_effort（可选）" />
+      </div>`;
+    })
+    .join("");
+  df.el("llmPager").innerHTML = df.pager(entries.length, llmPage, LLM_PAGE_SIZE, "setLlmPage", "个角色");
+}
+
+df.el("saveLlmBtn")?.addEventListener("click", async () => {
+  captureLlmDrafts();
+  try {
+    const res = await df.api("/api/agent/config", { method: "POST", body: JSON.stringify({ agents: llmDrafts }) });
+    llmDrafts = {};
+    renderLlmConfig(res);
+    df.toast(res.valid ? "模型配置已保存并通过校验" : `已保存，仍有 ${res.errors.length} 项缺失`, !res.valid);
+  } catch (err) { df.toast("保存失败：" + err.message, true); }
 });
 
+function setCustomAgentPage(p) { customAgentPage = p; renderCustomAgents(); }
+
+function renderCustomAgents() {
+  const tbody = df.el("customAgentsTableBody");
+  const pager = df.el("customAgentsPager");
+  if (!tbody || !pager) return;
+  const q = (df.el("customAgentSearch")?.value || "").trim().toLowerCase();
+  const filtered = customAgentsCache.filter((a) => !q || `${a.role_id} ${a.name} ${a.description || ""}`.toLowerCase().includes(q));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / CUSTOM_PAGE_SIZE));
+  customAgentPage = Math.max(1, Math.min(customAgentPage, totalPages));
+  const slice = filtered.slice((customAgentPage - 1) * CUSTOM_PAGE_SIZE, customAgentPage * CUSTOM_PAGE_SIZE);
+
+  tbody.innerHTML = slice.length
+    ? slice
+        .map((a) => {
+          const tpLabel = customToolProfiles[a.tool_profile]?.label || a.tool_profile;
+          const hkLabel = a.hook_stage === "post_inspect" ? "接入验收后" : "手动派发";
+          const modeTxt = a.execution_mode === "local" ? "本地 · 零 LLM" : `LLM · 继承 ${a.inherit_llm_from || "controller"}`;
+          return `<tr>
+            <td><strong>${df.esc(a.name)}</strong><code class="df-id">${df.esc(a.role_id)}</code></td>
+            <td><span class="role-badge" style="width:auto;padding:0 7px;">${df.esc(a.short_label || a.name.slice(0, 2))}</span></td>
+            <td class="muted-xs">${df.esc(tpLabel)}</td>
+            <td>${df.tag(hkLabel, a.hook_stage === "post_inspect" ? "blue" : "")}</td>
+            <td class="muted-xs">${df.esc(modeTxt)}</td>
+            <td>${a.enabled !== false ? df.status("启用中", "green") : df.status("已停用")}</td>
+            <td class="act">
+              <div class="row-gap" style="justify-content:flex-end;">
+                <button type="button" class="btn xs" onclick="dispatchCustomAgentShortcut('${df.esc(a.role_id)}')">派发</button>
+                <button type="button" class="btn xs" onclick="openCustomAgentDrawer('${df.esc(a.role_id)}')">编辑</button>
+                <button type="button" class="btn xs" onclick="toggleCustomAgent('${df.esc(a.role_id)}', ${a.enabled === false})">${a.enabled === false ? "启用" : "停用"}</button>
+                <button type="button" class="btn xs danger" onclick="deleteCustomAgent('${df.esc(a.role_id)}')">删除</button>
+              </div>
+            </td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="7">${df.empty("暂无个性化 Agent", "点击右上角「+ 新建个性化 Agent」可套用模板快速创建。", "bot")}</td></tr>`;
+  pager.innerHTML = df.pager(filtered.length, customAgentPage, CUSTOM_PAGE_SIZE, "setCustomAgentPage", "个");
+}
+
+function applyCustomPreset(presetId) {
+  const p = customPresetsCache.find((x) => x.preset_id === presetId);
+  if (!p) return;
+  if (df.el("caRoleId") && !df.el("caRoleId").disabled) df.el("caRoleId").value = p.role_id;
+  if (df.el("caName")) df.el("caName").value = p.name;
+  if (df.el("caShort")) df.el("caShort").value = p.short_label;
+  if (df.el("caDesc")) df.el("caDesc").value = p.description;
+  if (df.el("caToolProfile")) df.el("caToolProfile").value = p.tool_profile;
+  if (df.el("caHookStage")) df.el("caHookStage").value = p.hook_stage;
+  if (df.el("caExecMode")) df.el("caExecMode").value = p.execution_mode;
+  if (df.el("caPrompt")) df.el("caPrompt").value = p.system_prompt;
+}
+
+function openCustomAgentDrawer(roleId = "") {
+  const existing = roleId ? customAgentsCache.find((a) => a.role_id === roleId) : null;
+  const isEdit = Boolean(existing);
+  const promptText = existing ? (promptsCache[existing.role_id]?.content || "") : "";
+  const presetBtns = isEdit
+    ? ""
+    : `<div class="row-gap" style="margin-bottom:4px;"><span class="muted-xs" style="font-weight:600;">快捷预设：</span>${customPresetsCache.map((p) => `<button type="button" class="btn xs" onclick="applyCustomPreset('${df.esc(p.preset_id)}')">${df.esc(p.name)}</button>`).join("")}</div>`;
+  const tpOpts = Object.entries(customToolProfiles).map(([k, v]) => `<option value="${df.esc(k)}" ${(existing?.tool_profile || "readonly_data") === k ? "selected" : ""}>${df.esc(v.label)}</option>`).join("");
+  const hkOpts = Object.entries(customHookStages).map(([k, v]) => `<option value="${df.esc(k)}" ${(existing?.hook_stage || "manual") === k ? "selected" : ""}>${df.esc(v)}</option>`).join("");
+  const inheritOpts = ["controller", "probe", "build", "clean", "inspect", "repair"].map((r) => `<option value="${r}" ${(existing?.inherit_llm_from || "controller") === r ? "selected" : ""}>${r}</option>`).join("");
+
+  df.drawer(
+    "customAgentDrawer",
+    isEdit ? `编辑个性化 Agent · ${existing.role_id}` : "新建个性化 Agent",
+    `${presetBtns}
+     <div class="form-grid-2">
+       <label class="df-field">角色标识 (role_id)<input id="caRoleId" type="text" value="${df.esc(existing?.role_id || "")}" ${isEdit ? "disabled" : ""} placeholder="如 salary_insight" /></label>
+       <label class="df-field">简称（2-4字）<input id="caShort" type="text" value="${df.esc(existing?.short_label || "")}" placeholder="如 洞察" /></label>
+       <label class="df-field wide">显示名称<input id="caName" type="text" value="${df.esc(existing?.name || "")}" placeholder="如 薪资与技能洞察 Agent" /></label>
+       <label class="df-field">工具权限档位<select id="caToolProfile">${tpOpts}</select></label>
+       <label class="df-field">触发时机<select id="caHookStage">${hkOpts}</select></label>
+       <label class="df-field">执行模式<select id="caExecMode"><option value="llm" ${(existing?.execution_mode || "llm") === "llm" ? "selected" : ""}>LLM ReAct 工具循环</option><option value="local" ${existing?.execution_mode === "local" ? "selected" : ""}>本地确定性（零 LLM）</option></select></label>
+       <label class="df-field">默认继承模型渠道<select id="caInherit">${inheritOpts}</select></label>
+       <label class="df-field wide">职责简介<input id="caDesc" type="text" value="${df.esc(existing?.description || "")}" placeholder="简述用途与边界" /></label>
+       <label class="df-field wide">系统提示词 (system_prompt.md)<textarea id="caPrompt" rows="6" class="mono-area" placeholder="定义 Agent 目标、工具使用规则与输出格式...">${df.esc(promptText)}</textarea></label>
+     </div>
+     <div class="row-gap">
+       <button type="button" class="btn sm primary" onclick="submitCustomAgent(${isEdit})">${isEdit ? "保存修改（提示词生成新版）" : "创建个性化 Agent"}</button>
+       <button type="button" class="btn sm" onclick="df.el('customAgentDrawer').close()">取消</button>
+     </div>`,
+    "min(560px, 95vw)"
+  );
+}
+
+async function submitCustomAgent(isEdit) {
+  const role_id = (df.el("caRoleId")?.value || "").trim().toLowerCase();
+  const payload = {
+    role_id,
+    name: (df.el("caName")?.value || "").trim(),
+    short_label: (df.el("caShort")?.value || "").trim(),
+    description: (df.el("caDesc")?.value || "").trim(),
+    tool_profile: df.el("caToolProfile")?.value || "readonly_data",
+    hook_stage: df.el("caHookStage")?.value || "manual",
+    execution_mode: df.el("caExecMode")?.value || "llm",
+    inherit_llm_from: df.el("caInherit")?.value || "controller",
+    system_prompt: (df.el("caPrompt")?.value || "").trim(),
+  };
+  if (!role_id || !payload.name) return df.toast("请填写 role_id 与显示名称", true);
+  try {
+    if (isEdit) {
+      await df.api(`/api/agent/custom/${encodeURIComponent(role_id)}/update`, { method: "POST", body: JSON.stringify(payload) });
+      df.toast(`已更新个性化 Agent：${payload.name}`);
+    } else {
+      await df.api("/api/agent/custom", { method: "POST", body: JSON.stringify(payload) });
+      df.toast(`已创建个性化 Agent：${payload.name}`);
+    }
+    df.el("customAgentDrawer")?.close();
+    await refreshAll();
+  } catch (err) {
+    df.toast("保存失败：" + err.message, true);
+  }
+}
+
+async function toggleCustomAgent(roleId, enabled) {
+  try {
+    await df.api(`/api/agent/custom/${encodeURIComponent(roleId)}/update`, { method: "POST", body: JSON.stringify({ enabled }) });
+    await refreshAll();
+  } catch (err) {
+    df.toast("切换失败：" + err.message, true);
+  }
+}
+
+async function deleteCustomAgent(roleId) {
+  if (!(await df.confirm("删除个性化 Agent", `确定删除自定义 Agent「${roleId}」及其提示词目录？`, "删除"))) return;
+  try {
+    await df.api(`/api/agent/custom/${encodeURIComponent(roleId)}/delete`, { method: "POST", body: "{}" });
+    delete ROLE_NAMES[roleId];
+    delete ROLE_SHORT[roleId];
+    df.toast(`已删除 ${roleId}`);
+    await refreshAll();
+  } catch (err) {
+    df.toast("删除失败：" + err.message, true);
+  }
+}
+
+async function dispatchCustomAgentShortcut(roleId) {
+  switchView("workbench");
+  await createNewAgentSession();
+  selectedWbOrchId = "orch_custom_agent";
+  activeTaskKind = "custom";
+  renderWorkbenchOrchSelector();
+  renderTaskFields();
+  const sel = df.el("wb_role_id");
+  if (sel) sel.value = roleId;
+  renderExpectedFlow();
+}
+
 function renderPromptEditor() {
-  const sel = document.getElementById("promptRoleSelect");
+  const sel = df.el("promptRoleSelect");
   const cur = sel.value || "controller";
   if (!sel.options.length) {
     Object.keys(promptsCache).forEach((r) => {
       const opt = document.createElement("option");
-      opt.value = r; opt.textContent = ROLE_NAMES[r] || r;
-      sel.appendChild(opt);
+      opt.value = r; opt.textContent = ROLE_NAMES[r] || r; sel.appendChild(opt);
     });
     sel.onchange = renderPromptEditor;
   }
   sel.value = cur;
   const p = promptsCache[cur];
   if (!p) return;
-  document.getElementById("promptMeta").textContent = `生效 ${p.version} · 共 ${(p.versions || []).length} 版`;
-  document.getElementById("promptEditor").value = p.content || "";
+  df.el("promptMeta").textContent = `生效 ${p.version} · 共 ${(p.versions || []).length} 版`;
+  df.el("promptEditor").value = p.content || "";
 }
-
 async function savePrompt() {
-  const role = document.getElementById("promptRoleSelect").value;
-  const content = document.getElementById("promptEditor").value;
-  const note = document.getElementById("promptNote").value;
-  await api("/api/agent/prompts", {
-    method: "POST",
-    body: JSON.stringify({ role, content, note, actor_role: "designer", enable: true }),
-  });
-  await refreshAll();
-  alert(`已为 ${role} 启用新提示词版本（在途工单不受影响）。`);
+  try {
+    await df.api("/api/agent/prompts", {
+      method: "POST",
+      body: JSON.stringify({ role: df.el("promptRoleSelect").value, content: df.el("promptEditor").value, note: df.el("promptNote").value, actor_role: "designer", enable: true }),
+    });
+    df.toast("已启用新提示词版本（在途工单不受影响）");
+    await refreshAll();
+  } catch (err) { df.toast("保存提示词失败：" + err.message, true); }
 }
 
-async function renderTemplates() {
-  const sel = document.getElementById("templateRoleSelect");
-  const roles = ["probe", "js_reverse", "build", "schedule", "execute", "clean", "inspect"];
+function setTplPage(p) { tplPage = p; renderTemplates(true); }
+async function renderTemplates(useCache = false) {
+  const sel = df.el("templateRoleSelect");
   if (!sel.options.length) {
-    roles.forEach((r) => {
+    ["probe", "js_reverse", "build", "schedule", "execute", "clean", "inspect", "repair", "template_curator"].forEach((r) => {
       const opt = document.createElement("option");
-      opt.value = r; opt.textContent = ROLE_NAMES[r] || r;
-      sel.appendChild(opt);
+      opt.value = r; opt.textContent = ROLE_NAMES[r] || r; sel.appendChild(opt);
     });
-    sel.onchange = renderTemplates;
+    sel.onchange = () => { tplPage = 1; renderTemplates(false); };
   }
   const role = sel.value || "probe";
-  const data = await api(`/api/agent/templates?role=${encodeURIComponent(role)}`);
-  const renderKind = (title, items) => `
-    <div class="muted-xs" style="font-weight:600;margin-top:6px;">${title} (${(items || []).length})</div>
-    ${(items || []).map((t) => `
-      <div class="list-item" style="cursor:default;">
-        <div style="min-width:0;">
-          <strong>${esc(t.name)}</strong> <span class="pill pill-accent">${esc(t.latest_version)}</span>
-          <div class="muted-xs">${esc((t.versions[t.versions.length - 1] || {}).summary || "")}</div>
-        </div>
-        <span class="pill pill-ok">单测通过</span>
-      </div>`).join("")}`;
-  document.getElementById("templateList").innerHTML =
-    renderKind("基础模板 templates/basic/", data.basic) +
-    renderKind("组合模板 templates/composite/", data.composite);
+  if (!useCache || tplCache.role !== role) {
+    const data = await df.api(`/api/agent/templates?role=${encodeURIComponent(role)}`);
+    tplCache = {
+      role,
+      items: [
+        ...(data.basic || []).map((t) => ({ ...t, kind: "basic" })),
+        ...(data.composite || []).map((t) => ({ ...t, kind: "composite" })),
+      ],
+    };
+  }
+  const kind = df.el("templateKindFilter")?.value || "";
+  const q = (df.el("templateSearchInput")?.value || "").trim().toLowerCase();
+  const filtered = tplCache.items.filter((t) => {
+    if (kind && t.kind !== kind) return false;
+    const summary = (t.versions?.[t.versions.length - 1] || {}).summary || "";
+    if (q && !`${t.name} ${summary}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const totalPages = Math.max(1, Math.ceil(filtered.length / TPL_PAGE_SIZE));
+  tplPage = Math.max(1, Math.min(tplPage, totalPages));
+  const slice = filtered.slice((tplPage - 1) * TPL_PAGE_SIZE, tplPage * TPL_PAGE_SIZE);
+
+  df.el("templatesTableBody").innerHTML = slice.length
+    ? slice
+        .map((t) => {
+          const sum = (t.versions?.[t.versions.length - 1] || {}).summary || "—";
+          return `<tr>
+            <td><strong>${df.esc(t.name)}</strong></td>
+            <td>${df.tag(t.kind, t.kind === "composite" ? "blue" : "")}</td>
+            <td><code class="df-id">${df.esc(t.latest_version)}</code></td>
+            <td class="muted-xs">${df.esc(sum)}</td>
+            <td>${df.status("单测通过", "green")}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="5">${df.empty("无匹配模板", "调整角色或搜索关键词。", "layers")}</td></tr>`;
+  df.el("templatesPager").innerHTML = df.pager(filtered.length, tplPage, TPL_PAGE_SIZE, "setTplPage", "个模板");
 }
 
-/* ---------------- Nodes & sing-box ---------------- */
-function renderNodes(nodes, singbox = {}) {
-  const sbBadge = document.getElementById("singboxStatusBadge");
-  if (sbBadge) {
-    sbBadge.className = "pill " + (singbox.running ? "pill-ok" : (singbox.binary ? "pill-accent" : "pill-fail"));
-    sbBadge.textContent = singbox.running ? `运行中 (${(singbox.active_ports || []).join(",")})` : (singbox.binary ? "已就绪" : "未安装");
-  }
-  const sbErr = document.getElementById("singboxError");
-  if (sbErr) {
-    if (singbox.last_error) {
-      sbErr.classList.remove("hidden");
-      sbErr.textContent = singbox.last_error;
-    } else {
-      sbErr.classList.add("hidden");
-    }
-  }
-
-  const sbNodes = nodes.filter((n) => n.mode === "singbox");
-  const opts = sbNodes.map((n) => `<option value="${esc(n.node_id)}">${esc(n.name)} (${esc(n.role || "relay")})</option>`).join("");
-  const rSel = document.getElementById("chainRelaySelect");
-  const eSel = document.getElementById("chainExitSelect");
-  if (rSel) rSel.innerHTML = opts || '<option value="">请先导入 URL 节点</option>';
-  if (eSel) eSel.innerHTML = opts || '<option value="">请先导入 URL 节点</option>';
-
-  document.getElementById("nodesList").innerHTML = nodes.map((n) => {
-    const avCls = n.mode === "chain" ? "chain" : (n.mode === "singbox" ? "relay" : "");
-    const tag = n.mode === "chain" ? "CH" : (n.mode === "singbox" ? "SB" : (n.mode === "cdp" || n.mode === "local_cdp" ? "CR" : "ND"));
-    return `
-      <div class="source-row">
-        <div class="row-gap" style="flex-wrap:nowrap;min-width:0;">
-          <span class="avatar ${avCls}">${tag}</span>
-          <div style="min-width:0;">
-            <div class="row-gap">
-              <strong>${esc(n.name)}</strong>
-              <span class="pill">${esc(n.mode)}${n.role ? " · " + esc(n.role) : ""}</span>
-            </div>
-            <div class="muted-xs">${esc(n.node_id)}${n.endpoint ? " · " + esc(n.endpoint) : ""}${n.server_hint ? " · " + esc(n.server_hint) : ""}${n.mode === "chain" ? " · " + esc(n.relay_node_id) + " → " + esc(n.exit_node_id) : ""}</div>
-            <div class="row-gap" style="margin-top:4px;">${(n.capabilities || []).map((c) => `<span class="step-chip">${esc(c)}</span>`).join("")}</div>
-          </div>
-        </div>
-        <div class="muted-xs">并发 ${n.max_concurrency || 4}</div>
-        <div class="row-gap">
-          <button class="btn xs ${n.enabled ? "primary" : ""}" onclick="toggleNode('${esc(n.node_id)}', ${!n.enabled})">
-            ${n.enabled ? "已启用" : "已停用"}
-          </button>
-          ${(n.mode === "singbox" || n.mode === "chain") ? `<button class="btn xs" onclick="deleteNode('${esc(n.node_id)}')">删除</button>` : ""}
-        </div>
-      </div>`;
-  }).join("");
-}
-
-async function toggleNode(nodeId, enabled) {
-  await api("/api/nodes", { method: "POST", body: JSON.stringify({ node_id: nodeId, enabled }) });
-  await refreshAll();
-}
-
-async function deleteNode(nodeId) {
-  try {
-    await api("/api/nodes/delete", { method: "POST", body: JSON.stringify({ node_id: nodeId }) });
-    await refreshAll();
-  } catch (err) {
-    alert("删除失败：" + err.message);
-  }
-}
-
-async function reloadSingbox() {
-  await api("/api/nodes/reload", { method: "POST", body: "{}" });
-  await refreshAll();
-}
-
-document.getElementById("importNodeForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  try {
-    await api("/api/nodes/import", {
-      method: "POST",
-      body: JSON.stringify({
-        uris: document.getElementById("importNodeUris").value,
-        role: document.getElementById("importNodeRole").value,
-      }),
-    });
-    document.getElementById("importNodeUris").value = "";
-    await refreshAll();
-  } catch (err) {
-    alert("导入失败：" + err.message);
-  }
-});
-
-document.getElementById("chainNodeForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  try {
-    await api("/api/nodes/chain", {
-      method: "POST",
-      body: JSON.stringify({
-        relay_node_id: document.getElementById("chainRelaySelect").value,
-        exit_node_id: document.getElementById("chainExitSelect").value,
-        name: document.getElementById("chainNodeName").value,
-      }),
-    });
-    document.getElementById("chainNodeName").value = "";
-    await refreshAll();
-  } catch (err) {
-    alert("创建链式代理失败：" + err.message);
-  }
-});
-
+/* ---------------- Boot ---------------- */
+df.initTheme();
+renderTaskFields();
 refreshAll();

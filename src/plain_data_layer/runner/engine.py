@@ -97,6 +97,19 @@ def run(
     exit_code = int(quality["exit_code"])
     status = "ok" if exit_code == 0 else ("quality_failed" if exit_code == 2 else "execution_failed")
 
+    pag_decision = collect_summary.get("pagination_decision")
+    if isinstance(pag_decision, dict):
+        pag_decision = {
+            **pag_decision,
+            "run_id": run_id,
+            "collection_status": "success" if collect_summary.get("completed") else "failed",
+            "collection_ms": duration_ms,
+            "record_count": quality.get("unique_records"),
+            "details": sum(1 for t in (clean_summary.get("detail_count"),) if isinstance(t, int))
+            if clean_summary.get("detail_count") is None
+            else int(clean_summary.get("detail_count") or 0),
+        }
+
     run_record = {
         "run_id": run_id,
         "batch_label": batch_label or run_cfg.get("batch_label") or run_id,
@@ -110,6 +123,7 @@ def run(
         "platform_batch_id": platform_batch_id,
         "source_run_id": None,
         "actual_dispatch": collect_summary["actual_dispatch"],
+        "pagination_decision": pag_decision,
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_ms": duration_ms,

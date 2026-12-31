@@ -23,6 +23,13 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .crypto_decrypt import decrypt_aes_cbc_pkcs7, fetch_html_init_data
 from .diagnostics import classify_http_response
+from .utils import (
+    extract_html_table_rows,
+    extract_item_id,
+    extract_ssr_json_candidates,
+    is_jsonp_text,
+    parse_json_or_jsonp,
+)
 
 
 def find_google_chrome(explicit_path: str | None = None) -> str | None:
@@ -203,11 +210,12 @@ def _extract_list_candidates(payload: Any) -> tuple[list[dict[str, Any]], int | 
     total_keys = (
         "total", "Total", "totalCount", "TotalCount", "count", "Count",
         "jobTotal", "recordsTotal", "totalNum", "totalSize", "totalElements",
+        "tc", "total_count", "total_num", "totalRecord", "totalRows", "recordsFiltered",
     )
 
     def walk(obj: Any, prefix: str = "", depth: int = 0) -> None:
         nonlocal best_items, best_items_path
-        if depth > 4:
+        if depth > 6:
             return
         if isinstance(obj, dict):
             for tk in total_keys:
@@ -292,7 +300,7 @@ def _is_metadata_api_url(url: str) -> bool:
     return any(h in path_only for h in _METADATA_API_HINTS)
 
 
-def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int, int]:
+def _score_candidate_api(api: dict[str, Any], field_hints: dict[str, Any] | None = None) -> tuple[int, int, int, int]:
     low = str(api.get("url") or "").lower()
     path_only = low.split("?", 1)[0]
     is_meta = 1 if _is_metadata_api_url(low) else 0
@@ -313,13 +321,22 @@ def _score_candidate_api(api: dict[str, Any]) -> tuple[int, int, int, int]:
             )
         )
     ) else 0
+    hint_bonus = 0
+    raw_hints = (field_hints or {}).get("all_raw_key_hints") if isinstance(field_hints, dict) else None
+    if isinstance(raw_hints, list) and raw_hints and skeys:
+        hkeys = {str(h).lower().replace("_", "") for h in raw_hints if h}
+        hint_bonus = min(4, len(skeys & hkeys))
     has_items = 1 if item_cnt >= 2 else 0
-    primary = (is_paginated_total * 5) + (is_job * 4) + (has_job_schema * 2) - (is_meta * 8) + has_items
+    primary = (is_paginated_total * 5) + (is_job * 4) + (has_job_schema * 2) + hint_bonus - (is_meta * 8) + has_items
     size_score = min(item_cnt, 50) * 100 + int(api.get("body_length") or 0) // 500
     return (primary, 0 if api.get("is_encrypted") else 1, int(dec_total or 0), size_score)
 
 
-def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+def infer_job_mapping_from_sample(
+    sample: dict[str, Any] | None,
+    *,
+    field_hints: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Infer clean field mapping directly from a probed real item sample across common ATS & nested row schemas."""
     if not isinstance(sample, dict):
         return {
@@ -377,33 +394,50 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
                             return k
         return default
 
+    hint_specs = (field_hints or {}).get("field_specs") if isinstance(field_hints, dict) else None
+
+    def _with_hints(field_name: str, base: list[str]) -> list[str]:
+        if not isinstance(hint_specs, dict):
+            return base
+        h_aliases = (hint_specs.get(field_name) or {}).get("sniff_aliases") or []
+        if not h_aliases:
+            return base
+        merged: list[str] = []
+        seen_c: set[str] = set()
+        for cand in list(h_aliases) + base:
+            cs = str(cand or "").strip()
+            if cs and cs not in seen_c:
+                seen_c.add(cs)
+                merged.append(cs)
+        return merged
+
     id_key = pick(
-        ["id", "ID", "jobId", "PostId", "JobAdId", "jobUnionId", "atsPositionId", "positionId", "code", "Id"],
+        _with_hints("job_id", ["id", "ID", "jobId", "PostId", "JobAdId", "jobUnionId", "atsPositionId", "positionId", "code", "Id"]),
         "id",
     )
     title_key = pick(
-        [
+        _with_hints("title", [
             "title", "RecruitPostName", "JobAdName", "jobTitle", "positionShowName",
             "positionName", "RELEASENAME", "POSTNAME", "posting_name", "name", "postName",
-        ],
+        ]),
         "title",
     )
     loc_key = pick(
-        [
+        _with_hints("cities", [
             "locations", "cityInfos", "cityZhNames", "workPlaceNameList", "workPlaceList",
             "city_list", "cityList", "workLocations", "workLocation", "WORKADDR", "workAddr",
             "addressName", "LocNames", "LocationName", "cityName", "workCity", "city", "cities", "location",
-        ],
+        ]),
         "locations",
         substr_hints=("city", "loc", "place", "addr"),
         exclude=("id", "code", "count", "num", "type", "flexibility", "option"),
     )
     req_key = pick(
-        [
+        _with_hints("require", [
             "job_description", "jobDescription", "positionDescription", "requirement", "Requirement",
             "jobRequire", "jobRequirement", "Responsibility", "Require", "Duty", "jobDuty",
             "workContent", "qualification", "description", "jobDesc", "summary", "CONTENT", "content",
-        ],
+        ]),
         "jobDescription",
     )
     req_rule: dict[str, Any] = {"source": "list", "path": f"{path_prefix}{req_key}"}
@@ -418,6 +452,291 @@ def infer_job_mapping_from_sample(sample: dict[str, Any] | None) -> dict[str, di
         "title": {"source": "list", "path": f"{path_prefix}{title_key}"},
         "cities": {"source": "list", "path": f"{path_prefix}{loc_key}"},
         "require": req_rule,
+    }
+
+
+def _infer_scalar_type(val: Any) -> str:
+    if isinstance(val, bool):
+        return "bool"
+    if isinstance(val, int):
+        return "int"
+    if isinstance(val, float):
+        return "float"
+    return "string"
+
+
+def infer_generic_mapping_from_sample(
+    sample: dict[str, Any] | None,
+    items: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], str]:
+    """Infer generic field mapping, target_fields types, and unique single/composite id_spec."""
+    if not isinstance(sample, dict) or not sample:
+        return (
+            {
+                "item_id": {"source": "list", "path": "id"},
+                "title": {"source": "list", "path": "title"},
+            },
+            {"item_id": "string", "title": "string"},
+            "id",
+        )
+
+    pool = [x for x in (items or [sample]) if isinstance(x, dict)]
+    if not pool:
+        pool = [sample]
+
+    scalar_keys = [
+        k for k, v in sample.items()
+        if not isinstance(v, (dict, list)) and v is not None
+    ]
+
+    def _is_unique_spec(spec: str) -> tuple[bool, int, int]:
+        ids = [extract_item_id(it, spec) for it in pool]
+        non_empty = [x for x in ids if x is not None]
+        return (len(non_empty) == len(pool) and len(set(non_empty)) == len(pool)), len(set(non_empty)), len(non_empty)
+
+    id_cands = (
+        "id", "ID", "Id", "record_id", "item_id", "code", "Code", "c",
+        "symbol", "stockCode", "secid", "uid", "key", "uuid", "no", "sn",
+    )
+    tie_breakers = ("tm", "time", "timestamp", "dt", "date", "t", "type", "seq", "idx")
+
+    chosen_spec = ""
+    best_score: tuple[int, int, int] = (-1, -1, -1)
+
+    present_id_cands = [k for k in id_cands if k in scalar_keys]
+    # 1. Try single common ID key
+    for k in present_id_cands:
+        uniq, ucnt, ncnt = _is_unique_spec(k)
+        if uniq:
+            chosen_spec = k
+            break
+        if (ucnt, ncnt, 0) > best_score:
+            best_score = (ucnt, ncnt, 0)
+            chosen_spec = k
+
+    # 2. If single key had duplicates, combine with tie-breaker / remaining scalar keys
+    if chosen_spec and not _is_unique_spec(chosen_spec)[0]:
+        ordered_extra = [k for k in tie_breakers if k in scalar_keys and k != chosen_spec]
+        ordered_extra.extend([k for k in scalar_keys if k != chosen_spec and k not in ordered_extra])
+        parts = [chosen_spec]
+        for ek in ordered_extra:
+            cand = "+".join(parts + [ek])
+            uniq, ucnt, ncnt = _is_unique_spec(cand)
+            if ucnt > best_score[0] or (uniq and not _is_unique_spec("+".join(parts))[0]):
+                parts.append(ek)
+                best_score = (ucnt, ncnt, -len(parts))
+                chosen_spec = cand
+            if uniq or len(parts) >= 3:
+                break
+
+    # 3. No common ID key present: pick first 1..3 non-empty scalar keys
+    if not chosen_spec:
+        parts = []
+        for sk in scalar_keys[:4]:
+            cand = "+".join(parts + [sk]) if parts else sk
+            uniq, ucnt, ncnt = _is_unique_spec(cand)
+            parts.append(sk)
+            chosen_spec = cand
+            if uniq or len(parts) >= 3:
+                break
+        if not chosen_spec:
+            chosen_spec = next(iter(sample.keys()), "id")
+
+    mapping: dict[str, dict[str, Any]] = {"item_id": {"source": "list", "path": chosen_spec}}
+    target_fields: dict[str, str] = {"item_id": "string"}
+
+    title_cands = ("title", "name", "n", "headline", "subject", "stockName", "secName", "label")
+    title_key = next((k for k in title_cands if k in sample and not isinstance(sample[k], (dict, list))), None)
+    if title_key:
+        mapping["title"] = {"source": "list", "path": title_key}
+        target_fields["title"] = "string"
+
+    raw_added = 0
+    for k, v in sample.items():
+        if raw_added >= 16:
+            break
+        if k in ("item_id", "title") or isinstance(v, (dict, list)):
+            continue
+        mapping[k] = {"source": "list", "path": k}
+        target_fields[k] = _infer_scalar_type(v)
+        raw_added += 1
+
+    return mapping, target_fields, chosen_spec
+
+
+def _match_alias_in_sample(sample: dict[str, Any], aliases: list[str]) -> str | None:
+    """Match a single or composite ('a+b') alias against sample keys (exact first, then case/underscore-insensitive)."""
+    if not isinstance(sample, dict) or not aliases:
+        return None
+    norm_map = {k.lower().replace("_", ""): k for k in sample.keys()}
+    for al in aliases:
+        raw = str(al or "").strip()
+        if not raw:
+            continue
+        if "+" in raw:
+            parts = [p.strip() for p in raw.split("+") if p.strip()]
+            resolved: list[str] = []
+            ok_all = True
+            for p in parts:
+                if p in sample:
+                    resolved.append(p)
+                elif "." in p:
+                    found_v = _read_dotted(sample, p)
+                    if found_v is not None:
+                        resolved.append(p)
+                    else:
+                        ok_all = False
+                        break
+                elif p.lower().replace("_", "") in norm_map:
+                    resolved.append(norm_map[p.lower().replace("_", "")])
+                else:
+                    ok_all = False
+                    break
+            if ok_all and resolved:
+                return "+".join(resolved)
+        elif raw in sample:
+            return raw
+        elif "." in raw and _read_dotted(sample, raw) is not None:
+            return raw
+        else:
+            nr = raw.lower().replace("_", "")
+            if nr in norm_map:
+                return norm_map[nr]
+    return None
+
+
+def sniff_fields_with_domain_hints(
+    sample: dict[str, Any] | None,
+    items: list[dict[str, Any]] | None = None,
+    *,
+    domain: str = "general",
+    field_hints: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Use aggregated domain common fields & learned aliases to sniff fields from a live sample."""
+    hints = field_hints if isinstance(field_hints, dict) else {}
+    hint_specs = hints.get("field_specs") if isinstance(hints.get("field_specs"), dict) else {}
+    common_fields = [str(f) for f in (hints.get("common_fields") or []) if f]
+    hint_src_cnt = int(hints.get("source_count") or 0)
+
+    if not isinstance(sample, dict) or not sample:
+        return {
+            "mapping_hint": {},
+            "inferred_fields": None,
+            "id_field": "id",
+            "field_sniff_report": {
+                "domain": domain,
+                "hint_source_count": hint_src_cnt,
+                "matched_common_fields": [],
+                "unmatched_common_fields": list(common_fields),
+                "extra_raw_fields": [],
+                "matches": {},
+            },
+        }
+
+    if domain == "recruitment":
+        mapping = infer_job_mapping_from_sample(sample, field_hints=hints or None)
+        matches: dict[str, str] = {}
+        matched_common: list[str] = []
+        unmatched_common: list[str] = []
+        optional_candidates: dict[str, dict[str, Any]] = {}
+        core_keys = set(mapping.keys())
+        for cf in common_fields:
+            if cf in core_keys:
+                p = (mapping.get(cf) or {}).get("path", "")
+                if p and (p in sample or _read_dotted(sample, p) is not None):
+                    matches[cf] = p
+                    matched_common.append(cf)
+                else:
+                    unmatched_common.append(cf)
+            else:
+                aliases = list((hint_specs.get(cf) or {}).get("sniff_aliases") or [cf])
+                hit = _match_alias_in_sample(sample, aliases)
+                if hit:
+                    matches[cf] = hit
+                    matched_common.append(cf)
+                    optional_candidates[cf] = {"source": "list", "path": hit}
+                else:
+                    unmatched_common.append(cf)
+        used_raw = set(matches.values())
+        extra_raw = [k for k in sample.keys() if k not in used_raw][:16]
+        return {
+            "mapping_hint": mapping,
+            "inferred_fields": None,
+            "id_field": mapping["job_id"]["path"],
+            "field_sniff_report": {
+                "domain": domain,
+                "hint_source_count": hint_src_cnt,
+                "matched_common_fields": matched_common,
+                "unmatched_common_fields": unmatched_common,
+                "extra_raw_fields": extra_raw,
+                "matches": matches,
+                "optional_candidates": optional_candidates,
+            },
+        }
+
+    # Non-recruitment domains: prefer learned domain aliases first, fall back to generic auto-inference
+    base_map, base_fields, base_id = infer_generic_mapping_from_sample(sample, items)
+    pool = [x for x in (items or [sample]) if isinstance(x, dict)] or [sample]
+
+    final_map: dict[str, dict[str, Any]] = {}
+    final_fields: dict[str, str] = {}
+    matches = {}
+    matched_common = []
+    unmatched_common = []
+
+    # 1. Resolve item_id: check domain-learned alias uniqueness first
+    chosen_id = base_id
+    id_spec = hint_specs.get("item_id") or {}
+    if id_spec.get("sniff_aliases"):
+        id_hit = _match_alias_in_sample(sample, list(id_spec["sniff_aliases"]))
+        if id_hit:
+            ids_chk = [extract_item_id(it, id_hit) for it in pool]
+            if all(x is not None for x in ids_chk) and len(set(ids_chk)) == len(pool):
+                chosen_id = id_hit
+    final_map["item_id"] = {"source": "list", "path": chosen_id}
+    final_fields["item_id"] = "string"
+    if "item_id" in common_fields:
+        matches["item_id"] = chosen_id
+        matched_common.append("item_id")
+
+    # 2. Match remaining common fields from domain hints
+    for cf in common_fields:
+        if cf == "item_id":
+            continue
+        sp = hint_specs.get(cf) or {}
+        aliases = list(sp.get("sniff_aliases") or [cf])
+        hit = _match_alias_in_sample(sample, aliases)
+        if hit:
+            final_map[cf] = {"source": "list", "path": hit}
+            final_fields[cf] = str(sp.get("type") or _infer_scalar_type(_read_dotted(sample, hit)))
+            matches[cf] = hit
+            matched_common.append(cf)
+        else:
+            unmatched_common.append(cf)
+
+    # 3. Fill remaining fields from base generic inference (cap at 16 extra scalar fields total)
+    for k, mrule in base_map.items():
+        if k in final_map:
+            continue
+        if len(final_map) >= 18:
+            break
+        final_map[k] = mrule
+        final_fields[k] = base_fields.get(k, "string")
+
+    used_raw = {str((r or {}).get("path") or "") for r in final_map.values()}
+    extra_raw = [k for k in sample.keys() if k not in used_raw and k not in matched_common][:16]
+    return {
+        "mapping_hint": final_map,
+        "inferred_fields": final_fields,
+        "id_field": chosen_id,
+        "field_sniff_report": {
+            "domain": domain,
+            "hint_source_count": hint_src_cnt,
+            "matched_common_fields": matched_common,
+            "unmatched_common_fields": unmatched_common,
+            "extra_raw_fields": extra_raw,
+            "matches": matches,
+        },
     }
 
 
@@ -703,6 +1022,39 @@ def _mutate_page2_request(
         return None, None, None
 
     if m == "POST" and post_data:
+        stripped_pd = post_data.strip()
+        # Form-urlencoded POST body support (e.g. page=1&size=20)
+        if not stripped_pd.startswith("{") and "=" in stripped_pd:
+            pairs = parse_qsl(stripped_pd, keep_blank_values=True)
+            if pairs:
+                for idx, (k, v) in enumerate(pairs):
+                    kl = k.lower()
+                    if kl in _PAGE_KEYS and v.isdigit():
+                        new_pairs = list(pairs)
+                        new_pairs[idx] = (k, str(int(v) + 1))
+                        return url, urlencode(new_pairs), {
+                            "kind": "form_page",
+                            "param": k,
+                            "page_base": int(v),
+                            "base_body": dict(pairs),
+                            "body_format": "form",
+                        }
+                    if kl in ("offset", "start") and v.isdigit():
+                        step = 20
+                        for ok, ov in pairs:
+                            if ok.lower() in ("limit", "pagesize", "size", "count") and ov.isdigit():
+                                step = int(ov)
+                                break
+                        new_pairs = list(pairs)
+                        new_pairs[idx] = (k, str(int(v) + step))
+                        return url, urlencode(new_pairs), {
+                            "kind": "form_offset",
+                            "param": k,
+                            "step": step,
+                            "base_body": dict(pairs),
+                            "body_format": "form",
+                        }
+            return None, None, None
         try:
             obj = json.loads(post_data)
         except Exception:
@@ -727,10 +1079,13 @@ def _mutate_page2_request(
                     obj2 = copy.deepcopy(obj)
                     _set_dotted_key(obj2, full_k, v + step)
                     return url, json.dumps(obj2, ensure_ascii=False), {"kind": "body_offset", "param": full_k, "step": step, "base_body": obj}
-            if not prefix:
+            if prefix.count(".") < 2:
                 for k, v in d.items():
-                    if isinstance(v, dict) and k.lower() in ("page", "pagination", "pageinfo", "pager", "pageparam", "paging"):
-                        res = _find_body_pag(v, prefix=k)
+                    if isinstance(v, dict) and k.lower() in (
+                        "page", "pagination", "pageinfo", "pager", "pageparam", "paging",
+                        "variables", "params", "filter", "query", "search", "payload", "data",
+                    ):
+                        res = _find_body_pag(v, prefix=f"{prefix}.{k}" if prefix else k)
                         if res[0]:
                             return res
             return None, None, None
@@ -797,6 +1152,8 @@ def verify_http_api_downgrade(
     detail_candidates: list[dict[str, Any]] | None = None,
     csrf_hints: dict[str, Any] | None = None,
     proxy_url: str | None = None,
+    domain: str = "recruitment",
+    field_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Test whether a captured XHR/Fetch API (GET or POST JSON) can be replayed directly in isolated L0 or L1 CSRF HTTP."""
     url = str(api_info.get("url") or "")
@@ -818,7 +1175,7 @@ def verify_http_api_downgrade(
     need_csrf = st1 != 200
     if not need_csrf:
         try:
-            j_tmp = json.loads(text1)
+            j_tmp = parse_json_or_jsonp(text1)
             it_tmp, _, _, _ = _extract_list_candidates(j_tmp)
             is_enc_tmp, _ = _is_encrypted_json_envelope(j_tmp)
             if not it_tmp and not is_enc_tmp:
@@ -874,7 +1231,7 @@ def verify_http_api_downgrade(
             )
             if st_t == 200:
                 try:
-                    jt = json.loads(tx_t)
+                    jt = parse_json_or_jsonp(tx_t)
                     it_t, _, _, _ = _extract_list_candidates(jt)
                     if it_t:
                         st1, ctype1, text1 = st_t, ct_t, tx_t
@@ -908,14 +1265,15 @@ def verify_http_api_downgrade(
         }
 
     try:
-        j1 = json.loads(text1)
+        j1 = parse_json_or_jsonp(text1)
     except Exception:
         return {
             **base_rec,
             "ok": False,
             "result": "non_json",
-            "reason": f"纯 HTTP {method} 复放返回非 JSON 响应（Content-Type={ctype1}），无法降级到 {used_level}。",
+            "reason": f"纯 HTTP {method} 复放返回非 JSON/JSONP 响应（Content-Type={ctype1}），无法降级到 {used_level}。",
         }
+    is_jsonp1 = is_jsonp_text(text1)
 
     is_enc, enc_key = _is_encrypted_json_envelope(j1)
     items1, total1, items_path, total_path = _extract_list_candidates(j1)
@@ -937,9 +1295,19 @@ def verify_http_api_downgrade(
             "reason": f"纯 HTTP {method} 返回 JSON 中未提取到有效职位列表数组。",
         }
 
-    mapping_hint = infer_job_mapping_from_sample(items1[0])
-    id_field = mapping_hint["job_id"]["path"]
-    ids1 = [str(_read_dotted(it, id_field)) for it in items1 if isinstance(it, dict) and _read_dotted(it, id_field) is not None]
+    sniff_res = sniff_fields_with_domain_hints(items1[0], items1, domain=domain, field_hints=field_hints)
+    mapping_hint = sniff_res["mapping_hint"]
+    inferred_fields = sniff_res["inferred_fields"]
+    id_field = sniff_res["id_field"]
+    field_sniff_report = sniff_res["field_sniff_report"]
+    ids1 = [rid for it in items1 if (rid := extract_item_id(it, id_field))]
+    if domain == "recruitment" and not ids1:
+        fb_sniff = sniff_fields_with_domain_hints(items1[0], items1, domain="general", field_hints=field_hints)
+        mapping_hint = fb_sniff["mapping_hint"]
+        inferred_fields = fb_sniff["inferred_fields"]
+        id_field = fb_sniff["id_field"]
+        field_sniff_report = fb_sniff["field_sniff_report"]
+        ids1 = [rid for it in items1 if (rid := extract_item_id(it, id_field))]
 
     # Try page-2 replay using heuristic OR interactive page-2 click diff!
     url2, body2, pag_meta = _mutate_page2_request(url, method, post_data)
@@ -969,6 +1337,7 @@ def verify_http_api_downgrade(
             url2, body2 = url, json.dumps(b2, ensure_ascii=False)
 
     page2_verified = False
+    single_page_exhausted = False
     ids2: list[str] = []
     if url2:
         st2, _, text2 = _http_request_raw(
@@ -981,19 +1350,25 @@ def verify_http_api_downgrade(
         )
         if st2 == 200:
             try:
-                j2 = json.loads(text2)
+                j2 = parse_json_or_jsonp(text2)
                 items2, _, _, _ = _extract_list_candidates(j2)
-                ids2 = [str(_read_dotted(it, id_field)) for it in items2 if isinstance(it, dict) and _read_dotted(it, id_field) is not None]
-                page2_verified = bool(ids2) and not set(ids2).issubset(set(ids1))
+                ids2 = [rid for it in items2 if (rid := extract_item_id(it, id_field))]
+                if ids2 and not set(ids2).issubset(set(ids1)):
+                    page2_verified = True
+                elif not items2 and len(items1) >= 2:
+                    page2_verified = True
+                    single_page_exhausted = True
             except Exception:
                 pass
-    elif total1 is not None and len(items1) >= total1:
+    elif (total1 is not None and len(items1) >= total1) or len(items1) >= 2:
         page2_verified = True
+        if total1 is None or len(items1) >= total1:
+            single_page_exhausted = True
 
     # If sample_item lacks inline require AND detail capture(s) were caught -> verify detail API over L0/L1 HTTP!
     detail_cfg_verified: dict[str, Any] | None = None
-    req_key = mapping_hint["require"]["path"]
-    has_inline_req = bool(_read_dotted(items1[0], req_key))
+    req_key = (mapping_hint.get("require") or {}).get("path", "")
+    has_inline_req = bool(_read_dotted(items1[0], req_key)) if req_key else True
     det_pool: list[dict[str, Any]] = []
     if detail_capture:
         det_pool.append(detail_capture)
@@ -1080,10 +1455,12 @@ def verify_http_api_downgrade(
                 "pagination": {"mode": "offset_auto", "max_pages": 300},
                 "retry_timeout": 1,
             }
-        elif method == "POST" and pag_meta["kind"] in ("body_page", "body_offset"):
+        elif method == "POST" and pag_meta["kind"] in ("body_page", "body_offset", "form_page", "form_offset"):
             kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k not in strip_q_keys]
             ep = parsed_u.path + (f"?{urlencode(kept)}" if kept else "")
-            eff_step = int(pag_meta.get("step", len(items1) or 20)) if pag_meta["kind"] == "body_offset" else (len(items1) or int(pag_meta.get("step", 20)))
+            is_offset_k = pag_meta["kind"] in ("body_offset", "form_offset")
+            is_form_k = pag_meta["kind"] in ("form_page", "form_offset")
+            eff_step = int(pag_meta.get("step", len(items1) or 20)) if is_offset_k else (len(items1) or int(pag_meta.get("step", 20)))
             site_cfg = {
                 "base_url": base_url,
                 "http_method": "POST",
@@ -1091,17 +1468,19 @@ def verify_http_api_downgrade(
                 "page_endpoint": ep,
                 "request_headers": {k: v for k, v in safe_headers.items() if k.lower() not in ("x-csrf-token", "x-csrf", "x-xsrf-token")},
                 "request_body_template": pag_meta["base_body"],
-                "page_body_key": pag_meta["param"] if pag_meta["kind"] == "body_page" else None,
+                "page_body_key": pag_meta["param"] if not is_offset_k else None,
                 "page_base": int(pag_meta.get("page_base", 1)),
-                "offset_body_key": pag_meta["param"] if pag_meta["kind"] == "body_offset" else None,
+                "offset_body_key": pag_meta["param"] if is_offset_k else None,
                 "offset_step": eff_step,
                 "items_path": items_path or "items",
                 "total_path": total_path or "total",
                 "item_id_field": id_field,
                 "details_required": detail_cfg_verified is not None,
-                "pagination": {"mode": "offset_auto", "max_pages": 300},
+                "pagination": {"mode": "page", "pages": [1]} if single_page_exhausted else {"mode": "offset_auto", "max_pages": 300},
                 "retry_timeout": 1,
             }
+            if is_form_k:
+                site_cfg["body_format"] = "form"
         if site_cfg and active_csrf_cfg:
             site_cfg["csrf_handshake"] = active_csrf_cfg
         if site_cfg and detail_cfg_verified:
@@ -1109,7 +1488,7 @@ def verify_http_api_downgrade(
             site_cfg["detail_endpoint"] = detail_cfg_verified["detail_endpoint"]
             if detail_cfg_verified.get("detail_body_template"):
                 site_cfg["detail_body_template"] = detail_cfg_verified["detail_body_template"]
-    elif page2_verified and not pag_meta and total1 is not None and len(items1) >= total1:
+    elif page2_verified and not pag_meta and ((total1 is not None and len(items1) >= total1) or single_page_exhausted):
         base_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
         strip_q_keys = set(extra_q.keys())
         kept = [(k, v) for k, v in parse_qsl(parsed_u.query, keep_blank_values=True) if k not in strip_q_keys]
@@ -1140,10 +1519,14 @@ def verify_http_api_downgrade(
             if detail_cfg_verified.get("detail_body_template"):
                 site_cfg["detail_body_template"] = detail_cfg_verified["detail_body_template"]
 
+    if site_cfg and is_jsonp1:
+        site_cfg["first_page_format"] = "jsonp"
+
     return {
         **base_rec,
         "ok": bool(items1) and page2_verified and site_cfg is not None,
         "used_level": used_level,
+        "is_jsonp": is_jsonp1,
         "result": "plaintext_reproduced" if (items1 and page2_verified) else "plaintext_single_page_only",
         "page1_count": len(items1),
         "page2_count": len(ids2),
@@ -1155,6 +1538,9 @@ def verify_http_api_downgrade(
         "declared_total": total1,
         "items_path": items_path,
         "total_path": total_path,
+        "item_id_field": id_field,
+        "inferred_fields": inferred_fields,
+        "field_sniff_report": field_sniff_report,
         "sample_item": items1[0],
         "mapping_hint": mapping_hint,
         "site_config": site_cfg,
@@ -1186,6 +1572,8 @@ def probe_site_via_cdp(
     is_mokahr: bool = False,
     wait_sec: float = 12.0,
     source_label: str = "cloud_headed_chrome",
+    domain: str = "recruitment",
+    field_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach Playwright to real Google Chrome CDP, capture BOTH plaintext & encrypted XHRs, test JS-inject decrypt & page 2."""
     ver_info = verify_cdp_endpoint(cdp_url)
@@ -1202,6 +1590,11 @@ def probe_site_via_cdp(
 
     captured_apis: list[dict[str, Any]] = []
     encrypted_apis: list[dict[str, Any]] = []
+    observed_requests: list[dict[str, Any]] = []
+    ssr_candidates: list[dict[str, Any]] = []
+    html_table_candidate: dict[str, Any] | None = None
+    page_html_snippet = ""
+    full_html = ""
     csrf_events: list[dict[str, Any]] = []
     detail_candidates: list[dict[str, Any]] = []
     interactive_pag_meta: dict[str, Any] | None = None
@@ -1237,15 +1630,40 @@ def probe_site_via_cdp(
                 def on_response(resp: Any) -> None:
                     try:
                         req = resp.request
-                        if req.resource_type not in ("xhr", "fetch"):
+                        rtype = req.resource_type
+                        ctype = ((resp.headers or {}).get("content-type") or "").lower()
+                        if rtype not in ("image", "stylesheet", "font", "media") and len(observed_requests) < 40:
+                            observed_requests.append(
+                                {
+                                    "url": resp.url[:240],
+                                    "method": req.method.upper(),
+                                    "resource_type": rtype,
+                                    "status": resp.status,
+                                    "content_type": ctype[:80],
+                                    "post_data_preview": (req.post_data or "")[:240] if req.method.upper() == "POST" else "",
+                                }
+                            )
+                        if rtype not in ("xhr", "fetch", "script"):
                             return
-                        ctype = (resp.headers or {}).get("content-type", "")
-                        if "json" not in ctype.lower() and "text/plain" not in ctype.lower():
+                        if rtype == "script":
+                            if ctype and not any(k in ctype for k in ("javascript", "ecmascript", "json", "text/plain")):
+                                return
+                        elif ctype and "json" not in ctype and "text/plain" not in ctype and "javascript" not in ctype:
                             return
                         text = resp.text()
                         if not text or len(text) > 2_000_000:
                             return
-                        data = json.loads(text)
+                        stripped = text.strip()
+                        if not stripped:
+                            return
+                        if stripped[0] not in "{[":
+                            # Lightweight O(1) JSONP pre-check to skip regular JS bundles
+                            if "(" not in stripped[:120] or not (stripped.endswith(")") or stripped.endswith(");")):
+                                return
+                        elif rtype == "script":
+                            return
+                        data = parse_json_or_jsonp(stripped)
+                        is_jsonp_hit = is_jsonp_text(stripped)
                         req_hdrs = _filter_safe_replay_headers(req.headers, include_csrf=True)
                         post_data = req.post_data if req.method.upper() == "POST" else None
                         low_url = resp.url.lower()
@@ -1268,13 +1686,19 @@ def probe_site_via_cdp(
                                 )
                         items, total, items_path, total_path = _extract_list_candidates(data)
                         if items:
-                            mh_cap = infer_job_mapping_from_sample(items[0])
-                            cap_id_path = mh_cap["job_id"]["path"]
+                            if domain != "recruitment":
+                                _mh_cap, _inf_cap, cap_id_path = infer_generic_mapping_from_sample(items[0], items)
+                            else:
+                                mh_cap = infer_job_mapping_from_sample(items[0])
+                                cap_id_path = mh_cap["job_id"]["path"]
                             cap_ids = [
-                                str(_read_dotted(it, cap_id_path))
+                                rid
                                 for it in items[:30]
-                                if isinstance(it, dict) and _read_dotted(it, cap_id_path) is not None
+                                if (rid := extract_item_id(it, cap_id_path))
                             ]
+                            if domain == "recruitment" and not cap_ids:
+                                _mh_cap, _inf_cap, cap_id_path = infer_generic_mapping_from_sample(items[0], items)
+                                cap_ids = [rid for it in items[:30] if (rid := extract_item_id(it, cap_id_path))]
                             captured_apis.append(
                                 {
                                     "url": resp.url,
@@ -1290,6 +1714,7 @@ def probe_site_via_cdp(
                                     "sample_item": items[0],
                                     "item_ids": cap_ids,
                                     "is_encrypted": False,
+                                    "is_jsonp": is_jsonp_hit,
                                 }
                             )
                         else:
@@ -1388,7 +1813,7 @@ def probe_site_via_cdp(
                         # When landing page emits 0 job APIs (e.g. root career portal like CiticBank <div cursor:pointer>社会招聘</div>),
                         # actively inspect visible clickable DOM elements and click into job listings (up to 2 steps)!
                         active_page = page
-                        for nav_step in range(2):
+                        for nav_step in range(2 if domain == "recruitment" else 0):
                             if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
                                 break
                             try:
@@ -1498,11 +1923,17 @@ def probe_site_via_cdp(
                             ranked_p1 = sorted(captured_apis, key=_score_candidate_api, reverse=True)
                             top_list = ranked_p1[0]
                             top_path = urlsplit(top_list["url"]).path
-                            mh_p1 = infer_job_mapping_from_sample(top_list["sample_item"])
-                            p1_id_field = mh_p1["job_id"]["path"]
-                            p1_title_field = mh_p1["title"]["path"]
-                            p1_req_field = mh_p1["require"]["path"]
-                            has_inline_description = bool(_read_dotted(top_list["sample_item"], p1_req_field))
+                            if domain != "recruitment":
+                                mh_p1, _inf_p1, p1_id_field = infer_generic_mapping_from_sample(top_list["sample_item"])
+                                p1_title_field = (mh_p1.get("title") or {}).get("path", "")
+                                p1_req_field = ""
+                                has_inline_description = True
+                            else:
+                                mh_p1 = infer_job_mapping_from_sample(top_list["sample_item"])
+                                p1_id_field = mh_p1["job_id"]["path"]
+                                p1_title_field = mh_p1["title"]["path"]
+                                p1_req_field = mh_p1["require"]["path"]
+                                has_inline_description = bool(_read_dotted(top_list["sample_item"], p1_req_field))
                             spa_page1_ids = list(top_list.get("item_ids") or [])
 
                             # 1) Interactive Page-2 click -> diff (req1, req2) to discover arbitrary pagination params
@@ -1642,6 +2073,8 @@ def probe_site_via_cdp(
                         page_title = page.title()
                         body_text = page.inner_text("body")
                         body_text_len = len(body_text or "")
+                        full_html = page.content() or ""
+                        page_html_snippet = full_html[:4000]
                     except Exception:
                         body_text = ""
             finally:
@@ -1672,7 +2105,7 @@ def probe_site_via_cdp(
         first_ids = [str(j.get("id")) for j in page1_jobs if j.get("id")]
         second_ids = [str(j.get("id")) for j in page2_jobs if j.get("id")]
     elif captured_apis:
-        captured_apis.sort(key=_score_candidate_api, reverse=True)
+        captured_apis.sort(key=lambda a: _score_candidate_api(a, field_hints=field_hints), reverse=True)
         top = captured_apis[0]
         best_items_count = top["item_count"]
         declared_total = top["declared_total"]
@@ -1692,6 +2125,38 @@ def probe_site_via_cdp(
         top_hit = max(json_parse_hits, key=lambda h: h.get("count", 0))
         best_items_count = int(top_hit.get("count") or 0)
         sample_item = top_hit.get("sample")
+    elif full_html:
+        for cand in extract_ssr_json_candidates(full_html):
+            c_data = cand.get("data")
+            if isinstance(c_data, dict):
+                c_items, c_tot, c_ipath, c_tpath = _extract_list_candidates(c_data)
+                if len(c_items) >= 2:
+                    ssr_candidates.append(
+                        {
+                            "selector": cand["selector"],
+                            "item_count": len(c_items),
+                            "declared_total": c_tot,
+                            "items_path": c_ipath,
+                            "total_path": c_tpath,
+                            "sample_item": c_items[0],
+                        }
+                    )
+        if ssr_candidates:
+            ssr_candidates.sort(key=lambda x: x["item_count"], reverse=True)
+            top_ssr = ssr_candidates[0]
+            best_items_count = int(top_ssr["item_count"])
+            declared_total = top_ssr["declared_total"]
+            sample_item = top_ssr["sample_item"]
+        else:
+            t_rows = extract_html_table_rows(full_html)
+            if len(t_rows) >= 2:
+                html_table_candidate = {
+                    "item_count": len(t_rows),
+                    "sample_item": t_rows[0],
+                    "headers": list(t_rows[0].keys()),
+                }
+                best_items_count = len(t_rows)
+                sample_item = t_rows[0]
 
     unique_2pages = list(dict.fromkeys(first_ids + second_ids))
     blocked_signal = diag["category"] in (
@@ -1704,6 +2169,16 @@ def probe_site_via_cdp(
     )
     js_inject_decrypt_verified = bool(encrypted_apis) and bool(page1_jobs or json_parse_hits)
     ok = (not nav_error) and (not blocked_signal) and (page_status != 405) and (best_items_count > 0)
+    out_mapping_hint: dict[str, Any] = {}
+    out_inferred_fields: dict[str, str] | None = None
+    out_item_id_field: str | None = None
+    out_sniff_report: dict[str, Any] | None = None
+    if ok:
+        sn = sniff_fields_with_domain_hints(sample_item, None, domain=domain, field_hints=field_hints)
+        out_mapping_hint = sn["mapping_hint"]
+        out_inferred_fields = sn["inferred_fields"]
+        out_item_id_field = sn["id_field"]
+        out_sniff_report = sn["field_sniff_report"]
     return {
         "ok": ok,
         "source_label": source_label,
@@ -1720,6 +2195,10 @@ def probe_site_via_cdp(
         "explored_nav_steps": explored_nav_steps,
         "captured_apis": captured_apis[:8],
         "encrypted_apis": encrypted_apis[:5],
+        "observed_requests": observed_requests,
+        "ssr_candidates": ssr_candidates[:5],
+        "html_table_candidate": html_table_candidate,
+        "page_html_snippet": page_html_snippet,
         "interactive_pag_meta": interactive_pag_meta,
         "detail_capture": detail_capture,
         "detail_candidates": detail_candidates[:8],
@@ -1735,7 +2214,10 @@ def probe_site_via_cdp(
         "has_inline_description": has_inline_description,
         "detail_probe_ok": detail_probe_ok,
         "sample_item": sample_item,
-        "mapping_hint": infer_job_mapping_from_sample(sample_item) if ok else {},
+        "item_id_field": out_item_id_field,
+        "inferred_fields": out_inferred_fields,
+        "field_sniff_report": out_sniff_report,
+        "mapping_hint": out_mapping_hint,
         "needs_local_browser": not ok,
     }
 
@@ -1749,6 +2231,8 @@ def run_full_downgrade_probe(
     existing_cdp_url: str | None = None,
     source_label: str = "cloud_headed_chrome",
     progress_cb: Any = None,
+    domain: str = "recruitment",
+    field_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """High-capability probe followed by systematic downgrade tests: L0 HTTP (GET/POST) -> L2 Headless + JS inject -> L3 Headed."""
     def emit(msg: str) -> None:
@@ -1759,7 +2243,7 @@ def run_full_downgrade_probe(
                 pass
 
     # Step 1: High-capability headed Google Chrome CDP + JS injection observer
-    emit("正在通过有头 Google Chrome CDP 抓取 XHR 接口、验证翻页与字段结构...")
+    emit("正在通过有头 Google Chrome CDP 抓取 XHR/JSONP 接口、验证翻页与字段结构...")
     try:
         cm = contextlib.nullcontext(existing_cdp_url) if existing_cdp_url else launch_chrome(proxy_url=proxy_url, headless=False)
         with cm as cdp_url:
@@ -1769,6 +2253,8 @@ def run_full_downgrade_probe(
                 is_mokahr=is_mokahr,
                 wait_sec=wait_sec,
                 source_label=source_label,
+                domain=domain,
+                field_hints=field_hints,
             )
     except Exception as exc:
         return {
@@ -1792,7 +2278,7 @@ def run_full_downgrade_probe(
     enc_apis = headed_res.get("encrypted_apis") or []
     plain_apis = headed_res.get("captured_apis") or []
     all_cands = list(plain_apis) + list(enc_apis)
-    all_cands.sort(key=_score_candidate_api, reverse=True)
+    all_cands.sort(key=lambda a: _score_candidate_api(a, field_hints=field_hints), reverse=True)
     candidate_api = all_cands[0] if all_cands else None
 
     if candidate_api:
@@ -1805,11 +2291,84 @@ def run_full_downgrade_probe(
             detail_candidates=headed_res.get("detail_candidates"),
             csrf_hints=headed_res.get("csrf_hints"),
             proxy_url=proxy_url,
+            domain=domain,
+            field_hints=field_hints,
         )
         downgrade_attempts.append(l0_try)
         if l0_try.get("ok"):
             l0_success = l0_try
             chosen_level = l0_try.get("used_level", "L0")
+
+    # Step 2B: If no API captured, verify SSR embedded JSON or HTML <table> directly via L0 GET!
+    if l0_success is None and not candidate_api:
+        u_ent = urlsplit(entry_url)
+        base_ent = f"{u_ent.scheme}://{u_ent.netloc}"
+        ep_ent = u_ent.path + (f"?{u_ent.query}" if u_ent.query else "")
+        if headed_res.get("ssr_candidates"):
+            top_ssr = headed_res["ssr_candidates"][0]
+            sn_ssr = sniff_fields_with_domain_hints(top_ssr.get("sample_item"), None, domain=domain, field_hints=field_hints)
+            ssr_sc = {
+                "base_url": base_ent,
+                "http_method": "GET",
+                "first_page_format": "embedded_json",
+                "selector": top_ssr["selector"],
+                "page_endpoint": ep_ent or "/",
+                "items_path": top_ssr.get("items_path") or "items",
+                "total_path": top_ssr.get("total_path") or "total",
+                "item_id_field": sn_ssr["id_field"],
+                "details_required": False,
+                "pagination": {"mode": "page", "pages": [1]},
+                "retry_timeout": 1,
+            }
+            l0_success = {
+                "level": "L0_ssr_embedded_json",
+                "ok": True,
+                "used_level": "L0",
+                "page1_count": top_ssr["item_count"],
+                "page2_count": 0,
+                "declared_total": top_ssr.get("declared_total"),
+                "item_id_field": sn_ssr["id_field"],
+                "inferred_fields": sn_ssr["inferred_fields"],
+                "field_sniff_report": sn_ssr["field_sniff_report"],
+                "sample_item": top_ssr.get("sample_item"),
+                "mapping_hint": sn_ssr["mapping_hint"],
+                "site_config": ssr_sc,
+                "reason": f"从 SSR 内嵌状态 `{top_ssr['selector']}` 直接提取 {top_ssr['item_count']} 条记录，运行期零浏览器。",
+            }
+            downgrade_attempts.append(l0_success)
+            chosen_level = "L0"
+        elif headed_res.get("html_table_candidate"):
+            top_tbl = headed_res["html_table_candidate"]
+            sn_tbl = sniff_fields_with_domain_hints(top_tbl.get("sample_item"), None, domain=domain, field_hints=field_hints)
+            tbl_sc = {
+                "base_url": base_ent,
+                "http_method": "GET",
+                "first_page_format": "html_table",
+                "page_endpoint": ep_ent or "/",
+                "items_path": "items",
+                "total_path": "total",
+                "item_id_field": sn_tbl["id_field"],
+                "details_required": False,
+                "pagination": {"mode": "page", "pages": [1]},
+                "retry_timeout": 1,
+            }
+            l0_success = {
+                "level": "L0_html_table",
+                "ok": True,
+                "used_level": "L0",
+                "page1_count": top_tbl["item_count"],
+                "page2_count": 0,
+                "declared_total": None,
+                "item_id_field": sn_tbl["id_field"],
+                "inferred_fields": sn_tbl["inferred_fields"],
+                "field_sniff_report": sn_tbl["field_sniff_report"],
+                "sample_item": top_tbl.get("sample_item"),
+                "mapping_hint": sn_tbl["mapping_hint"],
+                "site_config": tbl_sc,
+                "reason": f"从 HTML `<table>` 直接提取 {top_tbl['item_count']} 行记录，运行期零浏览器。",
+            }
+            downgrade_attempts.append(l0_success)
+            chosen_level = "L0"
 
     # Step 3: If L0 failed (e.g., encrypted response or WAF), ALWAYS test L2 Headless Google Chrome (--headless=new) + JS injection!
     if l0_success is None and not existing_cdp_url:
@@ -1822,6 +2381,8 @@ def run_full_downgrade_probe(
                     is_mokahr=is_mokahr,
                     wait_sec=wait_sec,
                     source_label="cloud_headless_chrome_new",
+                    domain=domain,
+                    field_hints=field_hints,
                 )
         except Exception as exc:
             hl_res = {"ok": False, "error": str(exc), "page_status": None, "captured_item_count": 0, "page2_verified": False}

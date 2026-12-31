@@ -33,7 +33,8 @@ def _slugify_source(url: str, domain: str) -> str:
                 meaningful = [seg]
                 break
     prefix = re.sub(r"[^a-z0-9]+", "_", (meaningful[0] if meaningful else labels[0] if labels else "site")).strip("_")
-    suffix = "jobs" if domain == "recruitment" else ("news" if domain == "news" else "data")
+    suffix_map = {"recruitment": "jobs", "news": "news", "market": "market"}
+    suffix = suffix_map.get(domain, "data")
     return f"{prefix}_{suffix}"
 
 
@@ -41,11 +42,25 @@ def _detect_domain(url: str, text: str, structured: dict[str, Any] | None, expli
     if explicit_domain:
         return explicit_domain
     combined = (url + " " + text + " " + str(structured or {})).lower()
-    if any(k in combined for k in ("职位", "岗位", "招聘", "job_id", "jobs", "recruit", "任职要求")):
+    if any(
+        k in combined
+        for k in (
+            "职位", "岗位", "招聘", "job_id", "jobs", "recruit", "任职要求",
+            "社招", "校招", "实习", "career", "zhaopin", "mokahr", "zhiye", "feishu",
+        )
+    ):
         return "recruitment"
-    if any(k in combined for k in ("快讯", "新闻", "news_id", "news", "频道")):
+    if any(k in combined for k in ("快讯", "新闻", "news_id", "news", "频道", "资讯")):
         return "news"
-    return "recruitment"
+    if any(
+        k in combined
+        for k in (
+            "盘口", "异动", "行情", "股票", "股吧", "涨停", "跌停", "财经",
+            "基金", "期货", "quote.", "eastmoney", "stock", "kline", "market",
+        )
+    ):
+        return "market"
+    return "general"
 
 
 def normalize_target(
@@ -116,7 +131,7 @@ def normalize_target(
             target["sample_ref"] = constraints["sample_ref"]
         if constraints.get("name"):
             target["name"] = str(constraints["name"]).strip()
-    else:
+    elif dom == "news":
         pages_match = re.search(r"(\d+)\s*页", goal_text)
         pages = int(constraints.get("pages") or (pages_match.group(1) if pages_match else 2))
         channel = constraints.get("channel") or "demo"
@@ -134,6 +149,38 @@ def normalize_target(
         }
         if constraints.get("retry_invalid_response") is not None:
             target["retry_invalid_response"] = int(constraints["retry_invalid_response"])
+    elif dom == "market":
+        pages_match = re.search(r"(\d+)\s*页", goal_text)
+        pages = int(constraints.get("pages") or (pages_match.group(1) if pages_match else 5))
+        target = {
+            "source_id": sid,
+            "target_version": int(constraints.get("target_version", 1)),
+            "url": url.strip(),
+            "domain": "market",
+            "grain": constraints.get("grain") or domain_tpl.get("default_grain", "每条行情或异动事件一行"),
+            "key": constraints.get("record_key") or ["source_id", "item_id"],
+            "scope": constraints.get("scope") or {"mode": "window", "pages": pages},
+            "fields": {"item_id": "string", "title": "string"},
+            "max_missing": {"item_id": 0, "title": 0.05},
+            "coverage": {"basis": "pages", "required": pages},
+        }
+        if constraints.get("name"):
+            target["name"] = str(constraints["name"]).strip()
+    else:
+        target = {
+            "source_id": sid,
+            "target_version": int(constraints.get("target_version", 1)),
+            "url": url.strip(),
+            "domain": dom,
+            "grain": constraints.get("grain") or domain_tpl.get("default_grain", "每条列表记录一行"),
+            "key": constraints.get("record_key") or ["source_id", "item_id"],
+            "scope": constraints.get("scope") or {"mode": "snapshot", "filter": "全部"},
+            "fields": {"item_id": "string", "title": "string"},
+            "max_missing": {"item_id": 0, "title": 0.05},
+            "coverage": constraints.get("coverage") or {"basis": "declared_total", "min_ratio": 0.95},
+        }
+        if constraints.get("name"):
+            target["name"] = str(constraints["name"]).strip()
 
     return {
         "target": target,
