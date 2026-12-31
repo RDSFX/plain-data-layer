@@ -319,6 +319,64 @@ class TestMaintenanceFixes(unittest.TestCase):
             for sym in mod.__all__:
                 self.assertTrue(hasattr(mod, sym), f"{facade_name}.{sym} missing")
 
+    def test_runner_stage_helpers(self) -> None:
+        from plain_data_layer.runner.cdp_downgrade import _assemble_downgrade_site_config
+        from plain_data_layer.runner.collect import _resolve_dispatch_and_nodes
+        from plain_data_layer.runner.inspect import _compute_field_completeness
+
+        # collect._resolve_dispatch_and_nodes fallback
+        cfg = _resolve_dispatch_and_nodes(
+            {"scope": {"mode": "snapshot"}},
+            {"pagination": {"mode": "page"}, "retry_timeout": 2},
+            {"local_fallback": 3},
+            {},
+        )
+        self.assertTrue(cfg["actual_dispatch"]["fallback_to_local"])
+        self.assertEqual(cfg["actual_dispatch"]["details_parallelism"], 3)
+        self.assertEqual(cfg["timeout_retries"], 2)
+
+        # inspect._compute_field_completeness separates source_missing vs clean_missing
+        comp = _compute_field_completeness(
+            ["1", "2"],
+            {
+                "1": {"title": "Job A", "req": "", "anomalies": [{"field": "req", "reason": "source_empty", "configured_path": "r"}]},
+                "2": {"title": "", "req": "Py", "anomalies": [{"field": "title", "reason": "path_unmatched"}]},
+            },
+            {"title": "string", "req": "string"},
+            {"title": 0.0, "req": 1.0},
+            [],
+            [],
+            0,
+        )
+        self.assertEqual(comp["source_missing"], ["1.r"])
+        self.assertEqual(comp["clean_missing"], ["2.title"])
+        self.assertTrue(comp["field_stats"]["req"]["passed"])
+        self.assertFalse(comp["field_stats"]["title"]["passed"])
+
+        # cdp_downgrade._assemble_downgrade_site_config GET query_page
+        sc = _assemble_downgrade_site_config(
+            "https://example.com/api/jobs?page=1&lang=zh",
+            "GET",
+            None,
+            {"Accept": "application/json"},
+            {},
+            items1=[{"id": 1}] * 10,
+            total1=100,
+            items_path="data.list",
+            total_path="data.total",
+            id_field="id",
+            pag_meta={"kind": "query_page", "param": "page", "page_base": 1, "step": 10},
+            page2_verified=True,
+            single_page_exhausted=False,
+            active_csrf_cfg=None,
+            detail_cfg_verified=None,
+            is_jsonp1=False,
+        )
+        self.assertIsNotNone(sc)
+        self.assertEqual(sc["page_endpoint"], "/api/jobs?lang=zh")
+        self.assertEqual(sc["page_param"], "page")
+        self.assertEqual(sc["items_path"], "data.list")
+
 
 if __name__ == "__main__":
     unittest.main()

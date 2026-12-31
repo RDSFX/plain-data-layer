@@ -262,6 +262,466 @@ def _wait_moka_batch(page: Any, prev_len: int, timeout_sec: float = 15.0) -> dic
     return None
 
 
+def _new_cdp_probe_state(entry_url: str, domain: str) -> dict[str, Any]:
+    page_url_tpl, detail_url_tpl = build_mokahr_templates(entry_url)
+    return {
+        "domain": domain,
+        "entry_url": entry_url,
+        "page_url_tpl": page_url_tpl,
+        "detail_url_tpl": detail_url_tpl,
+        "captured_apis": [],
+        "encrypted_apis": [],
+        "observed_xhr": [],
+        "observed_other": [],
+        "ssr_candidates": [],
+        "html_table_candidate": None,
+        "page_html_snippet": "",
+        "full_html": "",
+        "csrf_events": [],
+        "detail_candidates": [],
+        "interactive_pag_meta": None,
+        "detail_capture": None,
+        "csrf_hints": {"endpoints": [], "cookies": []},
+        "explored_nav_steps": [],
+        "spa_page1_ids": [],
+        "spa_page2_ids": [],
+        "page_status": None,
+        "page_title": "",
+        "body_text_len": 0,
+        "body_text": "",
+        "nav_error": None,
+        "page1_jobs": [],
+        "page2_jobs": [],
+        "json_parse_hits": [],
+        "declared_total": None,
+        "page2_verified": False,
+        "has_inline_description": False,
+        "detail_probe_ok": False,
+        "popup_pages": [],
+    }
+
+
+def _install_cdp_listeners(ctx: Any, page: Any, state: dict[str, Any]) -> None:
+    """Attach Playwright response and popup listeners capturing plaintext/encrypted/CSRF/detail XHRs."""
+    obs_data_tokens = ("flash", "news", "newest", "api", "data", "list", "json", "feed", "quote", "stock", "job")
+    domain = state["domain"]
+
+    def on_response(resp: Any) -> None:
+        try:
+            req = resp.request
+            rtype = req.resource_type
+            ctype = ((resp.headers or {}).get("content-type") or "").lower()
+            if rtype in ("xhr", "fetch"):
+                if len(state["observed_xhr"]) < 80:
+                    state["observed_xhr"].append({
+                        "url": resp.url[:240], "method": req.method.upper(), "resource_type": rtype,
+                        "status": resp.status, "content_type": ctype[:80],
+                        "post_data_preview": (req.post_data or "")[:240] if req.method.upper() == "POST" else "",
+                    })
+            elif rtype in ("script", "document"):
+                low_u = resp.url.lower()
+                if len(state["observed_other"]) < 30 and (len(state["observed_other"]) < 15 or any(tok in low_u for tok in obs_data_tokens)):
+                    state["observed_other"].append({
+                        "url": resp.url[:240], "method": req.method.upper(), "resource_type": rtype,
+                        "status": resp.status, "content_type": ctype[:80], "post_data_preview": "",
+                    })
+            if rtype not in ("xhr", "fetch", "script"):
+                return
+            if rtype == "script":
+                if ctype and not any(k in ctype for k in ("javascript", "ecmascript", "json", "text/plain")):
+                    return
+            elif ctype and not any(k in ctype for k in ("json", "text/plain", "javascript")):
+                return
+            text = resp.text()
+            if not text or len(text) > 2_000_000:
+                return
+            stripped = text.strip()
+            if not stripped:
+                return
+            if stripped[0] not in "{[":
+                is_jsonp_pre = "(" in stripped[:120] and (stripped.endswith(")") or stripped.endswith(");"))
+                is_js_var_pre = bool(re.match(r"^(?:(?:var|let|const)\s+[A-Za-z_$][\w$]*|window\.[A-Za-z_$][\w$.]*)\s*=\s*[\[{]", stripped[:120])) and stripped.endswith(("]", "];", "}", "};"))
+                if not (is_jsonp_pre or is_js_var_pre):
+                    return
+            elif rtype == "script":
+                return
+
+            data = parse_json_or_jsonp(stripped)
+            is_jsonp_hit = is_jsonp_text(stripped)
+            req_hdrs = _filter_safe_replay_headers(req.headers, include_csrf=True)
+            post_data = req.post_data if req.method.upper() == "POST" else None
+            low_url = resp.url.lower()
+            if ("csrf" in low_url or "/auth/" in low_url) and isinstance(data, dict):
+                tok_path = None
+                if isinstance(data.get("data"), dict) and isinstance(data["data"].get("token"), str):
+                    tok_path = "data.token"
+                elif isinstance(data.get("data"), str) and 8 <= len(data["data"]) <= 256:
+                    tok_path = "data"
+                elif isinstance(data.get("token"), str):
+                    tok_path = "token"
+                if tok_path:
+                    state["csrf_events"].append({
+                        "endpoint": resp.url, "method": req.method.upper(), "token_path": tok_path,
+                        "headers": _filter_safe_replay_headers(req.headers, include_csrf=False),
+                    })
+            items, total, items_path, total_path = _extract_list_candidates(data)
+            if items:
+                if domain != "recruitment":
+                    _mh, _inf, cap_id_path = infer_generic_mapping_from_sample(items[0], items)
+                else:
+                    cap_id_path = infer_job_mapping_from_sample(items[0])["job_id"]["path"]
+                cap_ids = [rid for it in items[:30] if (rid := extract_item_id(it, cap_id_path))]
+                if domain == "recruitment" and not cap_ids:
+                    _mh, _inf, cap_id_path = infer_generic_mapping_from_sample(items[0], items)
+                    cap_ids = [rid for it in items[:30] if (rid := extract_item_id(it, cap_id_path))]
+                state["captured_apis"].append({
+                    "url": resp.url, "method": req.method.upper(), "status": resp.status,
+                    "req_headers": req_hdrs, "post_data": post_data, "item_count": len(items),
+                    "declared_total": total, "items_path": items_path, "total_path": total_path,
+                    "sample_keys": list(items[0].keys())[:16], "sample_item": items[0],
+                    "item_ids": cap_ids, "is_encrypted": False, "is_jsonp": is_jsonp_hit,
+                })
+            else:
+                is_enc, enc_key = _is_encrypted_json_envelope(data)
+                if is_enc:
+                    state["encrypted_apis"].append({
+                        "url": resp.url, "method": req.method.upper(), "status": resp.status,
+                        "req_headers": req_hdrs, "post_data": post_data, "encrypted_key": enc_key,
+                        "body_length": len(text), "resp_preview": text[:160], "is_encrypted": True,
+                    })
+            if isinstance(data, dict) and not _is_metadata_api_url(resp.url):
+                rp, rv = _find_detail_require_path(data)
+                if rp and rv and len(rv) >= 30:
+                    state["detail_candidates"].append({
+                        "url": resp.url, "method": req.method.upper(), "status": resp.status,
+                        "req_headers": req_hdrs, "post_data": post_data, "require_path": rp, "require_len": len(rv),
+                    })
+        except Exception:
+            logger.debug("cdp_runtime on_response best-effort skipped", exc_info=True)
+
+    page.on("response", on_response)
+
+    def _on_popup(new_p: Any) -> None:
+        state["popup_pages"].append(new_p)
+        try:
+            new_p.on("response", on_response)
+        except Exception:
+            logger.debug("cdp_runtime popup listener skipped", exc_info=True)
+
+    ctx.on("page", _on_popup)
+
+
+def _explore_mokahr_page(page: Any, state: dict[str, Any], wait_sec: float) -> None:
+    b1 = _wait_moka_batch(page, 0, timeout_sec=wait_sec)
+    if not b1:
+        return
+    state["page1_jobs"] = b1.get("jobs") or []
+    state["declared_total"] = b1.get("total")
+    if state["page1_jobs"]:
+        state["has_inline_description"] = bool(state["page1_jobs"][0].get("jobDescription") or state["page1_jobs"][0].get("requirement"))
+    if state["declared_total"] is None or state["declared_total"] > len(state["page1_jobs"]):
+        prev_n = page.evaluate("() => (window.__MOKA_LIST_BATCHES__ || []).length")
+        page.evaluate("(h) => { window.location.hash = h; }", "#/jobs?page=2&pageSize=30")
+        b2 = _wait_moka_batch(page, prev_n, timeout_sec=wait_sec)
+        if b2:
+            state["page2_jobs"] = b2.get("jobs") or []
+            ids1 = {str(j.get("id") or "") for j in state["page1_jobs"] if j.get("id")}
+            ids2 = {str(j.get("id") or "") for j in state["page2_jobs"] if j.get("id")}
+            state["page2_verified"] = bool(ids2) and not ids2.issubset(ids1)
+    else:
+        state["page2_verified"] = True
+    if state["page1_jobs"] and not state["has_inline_description"] and state["page1_jobs"][0].get("id"):
+        jid = str(state["page1_jobs"][0]["id"])
+        page.evaluate("(id) => { window.location.hash = '#/job/' + id; }", jid)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if page.evaluate("(id) => (window.__MOKA_DETAILS__ || {})[id] || null", jid):
+                state["detail_probe_ok"] = True
+                break
+            time.sleep(0.25)
+
+
+def _explore_portal_navigation(active_page: Any, state: dict[str, Any]) -> Any:
+    nav_priority = (
+        ("社会招聘", 100), ("社招", 95), ("在招职位", 92), ("全部职位", 90), ("热招职位", 88),
+        ("职位列表", 86), ("positions", 85), ("experienced hire", 84), ("social recruitment", 82),
+        ("jobs", 78), ("校园招聘", 70), ("校招", 68), ("职位搜索", 65), ("招聘岗位", 64), ("search", 50),
+    )
+    for nav_step in range(2 if state["domain"] == "recruitment" else 0):
+        if any(not _is_metadata_api_url(a["url"]) for a in (state["captured_apis"] + state["encrypted_apis"])):
+            break
+        try:
+            clickables = active_page.evaluate(
+                """() => {
+                    const out = []; const seen = new Set();
+                    for (const el of document.querySelectorAll('a,button,li,div,span,p,[role="button"],[role="menuitem"],[onclick]')) {
+                        const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+                        if (!txt || txt.length < 2 || txt.length > 26 || el.children.length > 2 || seen.has(txt)) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 10 || r.height < 10) continue;
+                        const cs = getComputedStyle(el);
+                        if (el.tagName === 'A' || el.tagName === 'BUTTON' || cs.cursor === 'pointer' || el.hasAttribute('onclick') || el.getAttribute('role') === 'button') {
+                            seen.add(txt); out.push({tag: el.tagName, text: txt, href: el.getAttribute('href') || ''});
+                        }
+                    }
+                    return out.slice(0, 60);
+                }"""
+            )
+        except Exception:
+            clickables = []
+        already_clicked = {st["text"] for st in state["explored_nav_steps"]}
+        scored = []
+        for item_el in clickables:
+            t_raw = str(item_el.get("text") or "").strip()
+            if not t_raw or t_raw in already_clicked:
+                continue
+            t_low = t_raw.lower()
+            best_sc = max(((pts + 20 if t_low == kw else pts) for kw, pts in nav_priority if kw in t_low), default=0)
+            if best_sc > 0:
+                scored.append((best_sc, item_el))
+        if not scored:
+            break
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        chosen_nav = scored[0][1]
+        nav_txt = str(chosen_nav["text"])
+        url_before = active_page.url
+        clicked_nav = False
+        for exact_flag in (True, False):
+            try:
+                nloc = active_page.get_by_text(nav_txt, exact=exact_flag).first
+                if nloc.count() > 0 and nloc.is_visible():
+                    nloc.click(timeout=3000)
+                    clicked_nav = True
+                    break
+            except Exception:
+                continue
+        if not clicked_nav:
+            break
+        nav_deadline = time.monotonic() + 7.5
+        while time.monotonic() < nav_deadline:
+            if any(not _is_metadata_api_url(a["url"]) for a in (state["captured_apis"] + state["encrypted_apis"])):
+                time.sleep(1.5)
+                break
+            time.sleep(0.4)
+        if state["popup_pages"]:
+            active_page = state["popup_pages"][-1]
+        state["explored_nav_steps"].append({
+            "step": nav_step + 1, "text": nav_txt, "tag": chosen_nav.get("tag"),
+            "url_before": url_before, "url_after": active_page.url,
+            "job_apis_found": sum(1 for a in (state["captured_apis"] + state["encrypted_apis"]) if not _is_metadata_api_url(a["url"])),
+        })
+    return active_page
+
+
+def _explore_spa_page2_and_detail(active_page: Any, state: dict[str, Any]) -> None:
+    if not state["captured_apis"]:
+        return
+    for csel in ("#onetrust-accept-btn-handler", "button:has-text('Accept all')", "button:has-text('Accept Cookies')", "button:has-text('Accept All')", "button:has-text('同意')", "button:has-text('接受')"):
+        try:
+            cloc = active_page.locator(csel).first
+            if cloc.count() > 0 and cloc.is_visible():
+                cloc.click(timeout=1500)
+                time.sleep(0.3)
+                break
+        except Exception:
+            continue
+
+    top_list = sorted(state["captured_apis"], key=_score_candidate_api, reverse=True)[0]
+    top_path = urlsplit(top_list["url"]).path
+    if state["domain"] != "recruitment":
+        mh_p1, _inf, p1_id_field = infer_generic_mapping_from_sample(top_list["sample_item"])
+        p1_title_field = (mh_p1.get("title") or {}).get("path", "")
+        state["has_inline_description"] = True
+    else:
+        mh_p1 = infer_job_mapping_from_sample(top_list["sample_item"])
+        p1_id_field, p1_title_field = mh_p1["job_id"]["path"], mh_p1["title"]["path"]
+        state["has_inline_description"] = bool(_read_dotted(top_list["sample_item"], mh_p1["require"]["path"]))
+    state["spa_page1_ids"] = list(top_list.get("item_ids") or [])
+
+    try:
+        active_page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+        time.sleep(0.5)
+    except Exception:
+        logger.debug("cdp_runtime scroll bottom skipped", exc_info=True)
+    prev_api_len = len(state["captured_apis"])
+    page2_selectors = [
+        "button:has-text('下一页'):not([disabled])", "a:has-text('下一页')",
+        "li.ant-pagination-next:not(.ant-pagination-disabled)", ".el-pagination .btn-next:not(:disabled)",
+        ".atsx-pagination-next:not(.atsx-pagination-disabled)", "[aria-label*='next' i]:not([disabled])",
+        "li.ant-pagination-item-2", ".el-pager li:text-is('2')", "button:text-is('2')", "a:text-is('2')",
+    ]
+    clicked_p2 = False
+    for sel in page2_selectors:
+        try:
+            loc = active_page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                loc.click(timeout=2500)
+                clicked_p2 = True
+                break
+        except Exception:
+            continue
+    if clicked_p2:
+        p2_deadline = time.monotonic() + 4.5
+        p2_xhr = None
+        while time.monotonic() < p2_deadline:
+            for cand in state["captured_apis"][prev_api_len:]:
+                if urlsplit(cand["url"]).path == top_path:
+                    p2_xhr = cand
+                    break
+            if p2_xhr:
+                break
+            time.sleep(0.25)
+        if p2_xhr:
+            state["interactive_pag_meta"] = diff_page_requests(top_list, p2_xhr)
+            state["spa_page2_ids"] = list(p2_xhr.get("item_ids") or [])
+            if state["spa_page2_ids"] and not set(state["spa_page2_ids"]).issubset(set(state["spa_page1_ids"])):
+                state["page2_verified"] = True
+            elif _read_dotted(top_list.get("sample_item") or {}, p1_id_field) != _read_dotted(p2_xhr.get("sample_item") or {}, p1_id_field):
+                state["page2_verified"] = True
+
+    if state["has_inline_description"]:
+        return
+    try:
+        active_page.evaluate("() => window.scrollTo(0, 0)")
+        time.sleep(0.3)
+    except Exception:
+        logger.debug("cdp_runtime scroll top skipped", exc_info=True)
+    prev_det_len = len(state["detail_candidates"])
+    first_title = str(_read_dotted(top_list["sample_item"], p1_title_field) or "").strip()
+    clicked_det = False
+    if first_title:
+        try:
+            tloc = active_page.get_by_text(first_title[:18], exact=False).first
+            if tloc.count() > 0 and tloc.is_visible():
+                tloc.click(timeout=2500)
+                clicked_det = True
+        except Exception:
+            logger.debug("cdp_runtime detail title click skipped", exc_info=True)
+    if not clicked_det:
+        for dsel in ("a[href*='jobDetail']", "a[href*='position']", "a[href*='detail']", "a[href*='job/']", "[class*='job-title']", "[class*='position-name']", "[class*='job-card']"):
+            try:
+                dloc = active_page.locator(dsel).first
+                if dloc.count() > 0 and dloc.is_visible():
+                    dloc.click(timeout=2500)
+                    clicked_det = True
+                    break
+            except Exception:
+                continue
+    if clicked_det:
+        det_deadline = time.monotonic() + 5.0
+        while time.monotonic() < det_deadline:
+            if len(state["detail_candidates"]) > prev_det_len:
+                time.sleep(0.5)
+                break
+            time.sleep(0.25)
+        new_dets = state["detail_candidates"][prev_det_len:] or state["detail_candidates"]
+        if new_dets:
+            sample_id = str(_read_dotted(top_list["sample_item"], p1_id_field) or "")
+            id_matched = [d for d in new_dets if sample_id and (sample_id in d["url"] or sample_id in str(d.get("post_data") or ""))]
+            state["detail_capture"] = max(id_matched or new_dets, key=lambda d: d.get("require_len", 0))
+            state["detail_probe_ok"] = True
+    elif state["detail_candidates"]:
+        state["detail_capture"] = max(state["detail_candidates"], key=lambda d: d.get("require_len", 0))
+        state["detail_probe_ok"] = True
+
+
+def _finalize_cdp_probe_result(
+    state: dict[str, Any],
+    ver_info: dict[str, Any],
+    *,
+    is_mokahr: bool,
+    source_label: str,
+) -> dict[str, Any]:
+    diag = classify_http_response(
+        state["page_status"],
+        state["body_text"][:16384] if not state["nav_error"] else (state["nav_error"] or ""),
+        content_type="text/html" if not state["nav_error"] else "",
+    )
+    sample_item = None
+    first_ids: list[str] = []
+    second_ids: list[str] = []
+    best_items_count = 0
+    declared_total = state["declared_total"]
+    page2_verified = state["page2_verified"]
+    captured_apis = state["captured_apis"]
+
+    if state["page1_jobs"]:
+        best_items_count = len(state["page1_jobs"])
+        sample_item = state["page1_jobs"][0]
+        first_ids = [str(j.get("id")) for j in state["page1_jobs"] if j.get("id")]
+        second_ids = [str(j.get("id")) for j in state["page2_jobs"] if j.get("id")]
+    elif captured_apis:
+        captured_apis.sort(key=_score_candidate_api, reverse=True)
+        top = captured_apis[0]
+        best_items_count, declared_total, sample_item = top["item_count"], top["declared_total"], top["sample_item"]
+        first_ids = state["spa_page1_ids"] or list(top.get("item_ids") or [])
+        second_ids = list(state["spa_page2_ids"])
+        if not second_ids:
+            top_p = urlsplit(top["url"]).path
+            for other in captured_apis[1:]:
+                if urlsplit(other["url"]).path == top_p:
+                    o_ids = list(other.get("item_ids") or [])
+                    if o_ids and not set(o_ids).issubset(set(first_ids)):
+                        second_ids, page2_verified = o_ids, True
+                        break
+    elif state["json_parse_hits"]:
+        top_hit = max(state["json_parse_hits"], key=lambda h: h.get("count", 0))
+        best_items_count, sample_item = int(top_hit.get("count") or 0), top_hit.get("sample")
+    elif state["full_html"]:
+        for cand in extract_ssr_json_candidates(state["full_html"]):
+            c_data = cand.get("data")
+            if isinstance(c_data, dict):
+                c_items, c_tot, c_ipath, c_tpath = _extract_list_candidates(c_data)
+                if len(c_items) >= 2:
+                    state["ssr_candidates"].append({
+                        "selector": cand["selector"], "item_count": len(c_items), "declared_total": c_tot,
+                        "items_path": c_ipath, "total_path": c_tpath, "sample_item": c_items[0],
+                    })
+        if state["ssr_candidates"]:
+            state["ssr_candidates"].sort(key=lambda x: x["item_count"], reverse=True)
+            top_ssr = state["ssr_candidates"][0]
+            best_items_count, declared_total, sample_item = int(top_ssr["item_count"]), top_ssr["declared_total"], top_ssr["sample_item"]
+        else:
+            t_rows = extract_html_table_rows(state["full_html"])
+            if len(t_rows) >= 2:
+                state["html_table_candidate"] = {"item_count": len(t_rows), "sample_item": t_rows[0], "headers": list(t_rows[0].keys())}
+                best_items_count, sample_item = len(t_rows), t_rows[0]
+
+    unique_2pages = list(dict.fromkeys(first_ids + second_ids))
+    blocked_signal = diag["category"] in ("human_verification", "risk_control", "access_denied", "ip_restricted", "authentication_required", "rate_limited")
+    ok = (not state["nav_error"]) and (not blocked_signal) and (state["page_status"] != 405) and (best_items_count > 0)
+    out_mapping_hint: dict[str, Any] = {}
+    out_inferred_fields: dict[str, str] | None = None
+    out_item_id_field: str | None = None
+    if ok:
+        inf = infer_mapping_from_sample(sample_item, None, domain=state["domain"])
+        out_mapping_hint, out_inferred_fields, out_item_id_field = inf["mapping_hint"], inf["inferred_fields"], inf["id_field"]
+    return {
+        "ok": ok, "source_label": source_label, "browser": ver_info["browser"],
+        "user_agent": ver_info.get("user_agent", ""), "entry_url": state["entry_url"],
+        "page_url_template": state["page_url_tpl"] if is_mokahr else state["entry_url"],
+        "detail_url_template": state["detail_url_tpl"] if is_mokahr else "",
+        "page_status": state["page_status"], "page_title": state["page_title"],
+        "body_text_len": state["body_text_len"], "nav_error": state["nav_error"], "diagnostic": diag,
+        "explored_nav_steps": state["explored_nav_steps"], "captured_apis": captured_apis[:8],
+        "encrypted_apis": state["encrypted_apis"][:5],
+        "observed_requests": (state["observed_xhr"] + state["observed_other"])[:100],
+        "ssr_candidates": state["ssr_candidates"][:5], "html_table_candidate": state["html_table_candidate"],
+        "page_html_snippet": state["page_html_snippet"], "interactive_pag_meta": state["interactive_pag_meta"],
+        "detail_capture": state["detail_capture"], "detail_candidates": state["detail_candidates"][:8],
+        "csrf_hints": state["csrf_hints"],
+        "js_inject_decrypt_verified": bool(state["encrypted_apis"]) and bool(state["page1_jobs"] or state["json_parse_hits"]),
+        "captured_item_count": best_items_count,
+        "page2_item_count": len(second_ids) if second_ids else len(state["page2_jobs"]),
+        "page2_verified": page2_verified, "first_ids": first_ids[:5], "second_ids": second_ids[:5],
+        "unique_2pages_count": len(unique_2pages), "declared_total": declared_total,
+        "has_inline_description": state["has_inline_description"], "detail_probe_ok": state["detail_probe_ok"],
+        "sample_item": sample_item, "item_id_field": out_item_id_field,
+        "inferred_fields": out_inferred_fields, "mapping_hint": out_mapping_hint,
+        "needs_local_browser": not ok,
+    }
+
+
 def probe_site_via_cdp(
     cdp_url: str,
     entry_url: str,
@@ -277,675 +737,75 @@ def probe_site_via_cdp(
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        return {
-            "ok": False,
-            "source_label": source_label,
-            "browser": ver_info["browser"],
-            "error": f"Playwright library not installed: {exc}",
-            "needs_local_browser": True,
-        }
+        return {"ok": False, "source_label": source_label, "browser": ver_info["browser"], "error": f"Playwright library not installed: {exc}", "needs_local_browser": True}
 
-    captured_apis: list[dict[str, Any]] = []
-    encrypted_apis: list[dict[str, Any]] = []
-    observed_xhr: list[dict[str, Any]] = []
-    observed_other: list[dict[str, Any]] = []
-    _obs_data_tokens = ("flash", "news", "newest", "api", "data", "list", "json", "feed", "quote", "stock", "job")
-    ssr_candidates: list[dict[str, Any]] = []
-    html_table_candidate: dict[str, Any] | None = None
-    page_html_snippet = ""
-    full_html = ""
-    csrf_events: list[dict[str, Any]] = []
-    detail_candidates: list[dict[str, Any]] = []
-    interactive_pag_meta: dict[str, Any] | None = None
-    detail_capture: dict[str, Any] | None = None
-    csrf_hints: dict[str, Any] = {"endpoints": [], "cookies": []}
-    explored_nav_steps: list[dict[str, Any]] = []
-    spa_page1_ids: list[str] = []
-    spa_page2_ids: list[str] = []
-    page_status: int | None = None
-    page_title = ""
-    body_text_len = 0
-    body_text = ""
-    nav_error: str | None = None
-    page1_jobs: list[dict[str, Any]] = []
-    page2_jobs: list[dict[str, Any]] = []
-    json_parse_hits: list[dict[str, Any]] = []
-    declared_total: int | None = None
-    page2_verified = False
-    has_inline_description = False
-    detail_probe_ok = False
-    page_url_tpl, detail_url_tpl = build_mokahr_templates(entry_url)
-    popup_pages: list[Any] = []
-
+    state = _new_cdp_probe_state(entry_url, domain)
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(cdp_url.strip().rstrip("/"), timeout=15000)
         try:
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
             page = ctx.new_page()
             try:
-                # Always inject read-only JSON.parse observer so even encrypted SPAs can be verified for JS-inject decryption!
                 page.add_init_script(MOKA_OBSERVER_JS)
-
-                def on_response(resp: Any) -> None:
-                    try:
-                        req = resp.request
-                        rtype = req.resource_type
-                        ctype = ((resp.headers or {}).get("content-type") or "").lower()
-                        if rtype in ("xhr", "fetch"):
-                            if len(observed_xhr) < 80:
-                                observed_xhr.append(
-                                    {
-                                        "url": resp.url[:240],
-                                        "method": req.method.upper(),
-                                        "resource_type": rtype,
-                                        "status": resp.status,
-                                        "content_type": ctype[:80],
-                                        "post_data_preview": (req.post_data or "")[:240] if req.method.upper() == "POST" else "",
-                                    }
-                                )
-                        elif rtype in ("script", "document"):
-                            low_u = resp.url.lower()
-                            is_data_like = any(tok in low_u for tok in _obs_data_tokens)
-                            if len(observed_other) < 30 and (len(observed_other) < 15 or is_data_like):
-                                observed_other.append(
-                                    {
-                                        "url": resp.url[:240],
-                                        "method": req.method.upper(),
-                                        "resource_type": rtype,
-                                        "status": resp.status,
-                                        "content_type": ctype[:80],
-                                        "post_data_preview": "",
-                                    }
-                                )
-                        if rtype not in ("xhr", "fetch", "script"):
-                            return
-                        if rtype == "script":
-                            if ctype and not any(k in ctype for k in ("javascript", "ecmascript", "json", "text/plain")):
-                                return
-                        elif ctype and "json" not in ctype and "text/plain" not in ctype and "javascript" not in ctype:
-                            return
-                        text = resp.text()
-                        if not text or len(text) > 2_000_000:
-                            return
-                        stripped = text.strip()
-                        if not stripped:
-                            return
-                        if stripped[0] not in "{[":
-                            is_jsonp_pre = "(" in stripped[:120] and (stripped.endswith(")") or stripped.endswith(");"))
-                            is_js_var_pre = bool(
-                                re.match(
-                                    r"^(?:(?:var|let|const)\s+[A-Za-z_$][\w$]*|window\.[A-Za-z_$][\w$.]*)\s*=\s*[\[{]",
-                                    stripped[:120],
-                                )
-                            ) and (
-                                stripped.endswith("]")
-                                or stripped.endswith("];")
-                                or stripped.endswith("}")
-                                or stripped.endswith("};")
-                            )
-                            if not (is_jsonp_pre or is_js_var_pre):
-                                return
-                        elif rtype == "script":
-                            return
-                        data = parse_json_or_jsonp(stripped)
-                        is_jsonp_hit = is_jsonp_text(stripped)
-                        req_hdrs = _filter_safe_replay_headers(req.headers, include_csrf=True)
-                        post_data = req.post_data if req.method.upper() == "POST" else None
-                        low_url = resp.url.lower()
-                        if ("csrf" in low_url or "/auth/" in low_url) and isinstance(data, dict):
-                            tok_path = None
-                            if isinstance(data.get("data"), dict) and isinstance(data["data"].get("token"), str):
-                                tok_path = "data.token"
-                            elif isinstance(data.get("data"), str) and 8 <= len(data["data"]) <= 256:
-                                tok_path = "data"
-                            elif isinstance(data.get("token"), str):
-                                tok_path = "token"
-                            if tok_path:
-                                csrf_events.append(
-                                    {
-                                        "endpoint": resp.url,
-                                        "method": req.method.upper(),
-                                        "token_path": tok_path,
-                                        "headers": _filter_safe_replay_headers(req.headers, include_csrf=False),
-                                    }
-                                )
-                        items, total, items_path, total_path = _extract_list_candidates(data)
-                        if items:
-                            if domain != "recruitment":
-                                _mh_cap, _inf_cap, cap_id_path = infer_generic_mapping_from_sample(items[0], items)
-                            else:
-                                mh_cap = infer_job_mapping_from_sample(items[0])
-                                cap_id_path = mh_cap["job_id"]["path"]
-                            cap_ids = [
-                                rid
-                                for it in items[:30]
-                                if (rid := extract_item_id(it, cap_id_path))
-                            ]
-                            if domain == "recruitment" and not cap_ids:
-                                _mh_cap, _inf_cap, cap_id_path = infer_generic_mapping_from_sample(items[0], items)
-                                cap_ids = [rid for it in items[:30] if (rid := extract_item_id(it, cap_id_path))]
-                            captured_apis.append(
-                                {
-                                    "url": resp.url,
-                                    "method": req.method.upper(),
-                                    "status": resp.status,
-                                    "req_headers": req_hdrs,
-                                    "post_data": post_data,
-                                    "item_count": len(items),
-                                    "declared_total": total,
-                                    "items_path": items_path,
-                                    "total_path": total_path,
-                                    "sample_keys": list(items[0].keys())[:16],
-                                    "sample_item": items[0],
-                                    "item_ids": cap_ids,
-                                    "is_encrypted": False,
-                                    "is_jsonp": is_jsonp_hit,
-                                }
-                            )
-                        else:
-                            is_enc, enc_key = _is_encrypted_json_envelope(data)
-                            if is_enc:
-                                encrypted_apis.append(
-                                    {
-                                        "url": resp.url,
-                                        "method": req.method.upper(),
-                                        "status": resp.status,
-                                        "req_headers": req_hdrs,
-                                        "post_data": post_data,
-                                        "encrypted_key": enc_key,
-                                        "body_length": len(text),
-                                        "resp_preview": text[:160],
-                                        "is_encrypted": True,
-                                    }
-                                )
-                        # Always inspect single-job detail JSON even if it also contains small nested metadata arrays (e.g. Eightfold/HSBC)
-                        if isinstance(data, dict) and not _is_metadata_api_url(resp.url):
-                            rp, rv = _find_detail_require_path(data)
-                            if rp and rv and len(rv) >= 30:
-                                detail_candidates.append(
-                                    {
-                                        "url": resp.url,
-                                        "method": req.method.upper(),
-                                        "status": resp.status,
-                                        "req_headers": req_hdrs,
-                                        "post_data": post_data,
-                                        "require_path": rp,
-                                        "require_len": len(rv),
-                                    }
-                                )
-                    except Exception:
-                        logger.debug("cdp_runtime best-effort skipped near: %s", ')', exc_info=True)
-
-                page.on("response", on_response)
-
-                def _on_popup(new_p: Any) -> None:
-                    popup_pages.append(new_p)
-                    try:
-                        new_p.on("response", on_response)
-                    except Exception:
-                        logger.debug("cdp_runtime best-effort skipped near: %s", 'new_p.on("response", on_response)', exc_info=True)
-
-                ctx.on("page", _on_popup)
-                target_p1 = page_url_tpl.format(page=1, page_size=30) if is_mokahr else entry_url
+                _install_cdp_listeners(ctx, page, state)
+                target_p1 = state["page_url_tpl"].format(page=1, page_size=30) if is_mokahr else entry_url
                 try:
                     resp = page.goto(target_p1, wait_until="domcontentloaded", timeout=25000)
-                    page_status = resp.status if resp else None
+                    state["page_status"] = resp.status if resp else None
                 except Exception as exc:
-                    nav_error = str(exc)
+                    state["nav_error"] = str(exc)
 
-                if not nav_error:
+                if not state["nav_error"]:
                     if is_mokahr:
-                        b1 = _wait_moka_batch(page, 0, timeout_sec=wait_sec)
-                        if b1:
-                            page1_jobs = b1.get("jobs") or []
-                            declared_total = b1.get("total")
-                            if page1_jobs:
-                                has_inline_description = bool(
-                                    page1_jobs[0].get("jobDescription") or page1_jobs[0].get("requirement")
-                                )
-                            if declared_total is None or declared_total > len(page1_jobs):
-                                prev_n = page.evaluate("() => (window.__MOKA_LIST_BATCHES__ || []).length")
-                                page.evaluate("(h) => { window.location.hash = h; }", "#/jobs?page=2&pageSize=30")
-                                b2 = _wait_moka_batch(page, prev_n, timeout_sec=wait_sec)
-                                if b2:
-                                    page2_jobs = b2.get("jobs") or []
-                                    ids1 = {str(j.get("id") or "") for j in page1_jobs if j.get("id")}
-                                    ids2 = {str(j.get("id") or "") for j in page2_jobs if j.get("id")}
-                                    page2_verified = bool(ids2) and not ids2.issubset(ids1)
-                            else:
-                                page2_verified = True
-
-                            if page1_jobs and not has_inline_description and page1_jobs[0].get("id"):
-                                jid = str(page1_jobs[0]["id"])
-                                page.evaluate("(id) => { window.location.hash = '#/job/' + id; }", jid)
-                                deadline = time.monotonic() + 8.0
-                                while time.monotonic() < deadline:
-                                    det = page.evaluate("(id) => (window.__MOKA_DETAILS__ || {})[id] || null", jid)
-                                    if det:
-                                        detail_probe_ok = True
-                                        break
-                                    time.sleep(0.25)
+                        _explore_mokahr_page(page, state, wait_sec)
                     else:
                         deadline = time.monotonic() + wait_sec
                         while time.monotonic() < deadline:
-                            has_job_api = any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis))
-                            if has_job_api:
+                            if any(not _is_metadata_api_url(a["url"]) for a in (state["captured_apis"] + state["encrypted_apis"])):
                                 time.sleep(1.5)
                                 break
                             time.sleep(0.4)
+                        active_page = _explore_portal_navigation(page, state)
+                        _explore_spa_page2_and_detail(active_page, state)
 
-                        # Active DOM-Aware Multi-Step Portal Navigation:
-                        # When landing page emits 0 job APIs (e.g. root career portal like CiticBank <div cursor:pointer>社会招聘</div>),
-                        # actively inspect visible clickable DOM elements and click into job listings (up to 2 steps)!
-                        active_page = page
-                        for nav_step in range(2 if domain == "recruitment" else 0):
-                            if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
-                                break
-                            try:
-                                clickables = active_page.evaluate(
-                                    """() => {
-                                        const out = [];
-                                        const seen = new Set();
-                                        for (const el of document.querySelectorAll('a,button,li,div,span,p,[role="button"],[role="menuitem"],[onclick]')) {
-                                            const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
-                                            if (!txt || txt.length < 2 || txt.length > 26 || el.children.length > 2) continue;
-                                            if (seen.has(txt)) continue;
-                                            const r = el.getBoundingClientRect();
-                                            if (r.width < 10 || r.height < 10) continue;
-                                            const cs = getComputedStyle(el);
-                                            const clickable = el.tagName === 'A' || el.tagName === 'BUTTON' || cs.cursor === 'pointer' || el.hasAttribute('onclick') || el.getAttribute('role') === 'button';
-                                            if (clickable) {
-                                                seen.add(txt);
-                                                out.push({tag: el.tagName, text: txt, href: el.getAttribute('href') || ''});
-                                            }
-                                        }
-                                        return out.slice(0, 60);
-                                    }"""
-                                )
-                            except Exception:
-                                clickables = []
-
-                            nav_priority = (
-                                ("社会招聘", 100), ("社招", 95), ("在招职位", 92), ("全部职位", 90),
-                                ("热招职位", 88), ("职位列表", 86), ("positions", 85), ("experienced hire", 84),
-                                ("social recruitment", 82), ("jobs", 78), ("校园招聘", 70), ("校招", 68),
-                                ("职位搜索", 65), ("招聘岗位", 64), ("search", 50),
-                            )
-                            already_clicked = {st["text"] for st in explored_nav_steps}
-                            scored_nav: list[tuple[int, dict[str, Any]]] = []
-                            for item_el in clickables:
-                                t_raw = str(item_el.get("text") or "").strip()
-                                if not t_raw or t_raw in already_clicked:
-                                    continue
-                                t_low = t_raw.lower()
-                                best_sc = 0
-                                for kw, pts in nav_priority:
-                                    if t_low == kw:
-                                        best_sc = max(best_sc, pts + 20)
-                                    elif kw in t_low:
-                                        best_sc = max(best_sc, pts)
-                                if best_sc > 0:
-                                    scored_nav.append((best_sc, item_el))
-                            if not scored_nav:
-                                break
-                            scored_nav.sort(key=lambda pair: pair[0], reverse=True)
-                            chosen_nav = scored_nav[0][1]
-                            nav_txt = str(chosen_nav["text"])
-                            url_before = active_page.url
-                            clicked_nav = False
-                            for exact_flag in (True, False):
-                                try:
-                                    nloc = active_page.get_by_text(nav_txt, exact=exact_flag).first
-                                    if nloc.count() > 0 and nloc.is_visible():
-                                        nloc.click(timeout=3000)
-                                        clicked_nav = True
-                                        break
-                                except Exception:
-                                    continue
-                            if not clicked_nav:
-                                break
-                            nav_deadline = time.monotonic() + 7.5
-                            while time.monotonic() < nav_deadline:
-                                if any(not _is_metadata_api_url(a["url"]) for a in (captured_apis + encrypted_apis)):
-                                    time.sleep(1.5)
-                                    break
-                                time.sleep(0.4)
-                            if popup_pages:
-                                active_page = popup_pages[-1]
-                            explored_nav_steps.append(
-                                {
-                                    "step": nav_step + 1,
-                                    "text": nav_txt,
-                                    "tag": chosen_nav.get("tag"),
-                                    "url_before": url_before,
-                                    "url_after": active_page.url,
-                                    "job_apis_found": sum(
-                                        1 for a in (captured_apis + encrypted_apis) if not _is_metadata_api_url(a["url"])
-                                    ),
-                                }
-                            )
-
-                        # Interactive Page-2 click + First-Detail click XHR capture for non-MokaHR SPAs!
-                        if captured_apis:
-                            # Dismiss common cookie consent banners so pagination/detail buttons aren't obstructed
-                            for csel in (
-                                "#onetrust-accept-btn-handler",
-                                "button:has-text('Accept all')",
-                                "button:has-text('Accept Cookies')",
-                                "button:has-text('Accept All')",
-                                "button:has-text('同意')",
-                                "button:has-text('接受')",
-                            ):
-                                try:
-                                    cloc = active_page.locator(csel).first
-                                    if cloc.count() > 0 and cloc.is_visible():
-                                        cloc.click(timeout=1500)
-                                        time.sleep(0.3)
-                                        break
-                                except Exception:
-                                    continue
-
-                            ranked_p1 = sorted(captured_apis, key=_score_candidate_api, reverse=True)
-                            top_list = ranked_p1[0]
-                            top_path = urlsplit(top_list["url"]).path
-                            if domain != "recruitment":
-                                mh_p1, _inf_p1, p1_id_field = infer_generic_mapping_from_sample(top_list["sample_item"])
-                                p1_title_field = (mh_p1.get("title") or {}).get("path", "")
-                                p1_req_field = ""
-                                has_inline_description = True
-                            else:
-                                mh_p1 = infer_job_mapping_from_sample(top_list["sample_item"])
-                                p1_id_field = mh_p1["job_id"]["path"]
-                                p1_title_field = mh_p1["title"]["path"]
-                                p1_req_field = mh_p1["require"]["path"]
-                                has_inline_description = bool(_read_dotted(top_list["sample_item"], p1_req_field))
-                            spa_page1_ids = list(top_list.get("item_ids") or [])
-
-                            # 1) Interactive Page-2 click -> diff (req1, req2) to discover arbitrary pagination params
-                            try:
-                                active_page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
-                                time.sleep(0.5)
-                            except Exception:
-                                logger.debug("cdp_runtime best-effort skipped near: %s", 'time.sleep(0.5)', exc_info=True)
-                            prev_api_len = len(captured_apis)
-                            page2_selectors = [
-                                "button:has-text('下一页'):not([disabled])",
-                                "a:has-text('下一页')",
-                                "li.ant-pagination-next:not(.ant-pagination-disabled)",
-                                ".el-pagination .btn-next:not(:disabled)",
-                                ".atsx-pagination-next:not(.atsx-pagination-disabled)",
-                                "[aria-label*='next' i]:not([disabled])",
-                                "li.ant-pagination-item-2",
-                                ".el-pager li:text-is('2')",
-                                "button:text-is('2')",
-                                "a:text-is('2')",
-                            ]
-                            clicked_p2 = False
-                            for sel in page2_selectors:
-                                try:
-                                    loc = active_page.locator(sel).first
-                                    if loc.count() > 0 and loc.is_visible():
-                                        loc.click(timeout=2500)
-                                        clicked_p2 = True
-                                        break
-                                except Exception:
-                                    continue
-                            if clicked_p2:
-                                p2_deadline = time.monotonic() + 4.5
-                                p2_xhr = None
-                                while time.monotonic() < p2_deadline:
-                                    for cand in captured_apis[prev_api_len:]:
-                                        if urlsplit(cand["url"]).path == top_path:
-                                            p2_xhr = cand
-                                            break
-                                    if p2_xhr:
-                                        break
-                                    time.sleep(0.25)
-                                if p2_xhr:
-                                    interactive_pag_meta = diff_page_requests(top_list, p2_xhr)
-                                    spa_page2_ids = list(p2_xhr.get("item_ids") or [])
-                                    if spa_page2_ids and not set(spa_page2_ids).issubset(set(spa_page1_ids)):
-                                        page2_verified = True
-                                    else:
-                                        p1_s = top_list.get("sample_item") or {}
-                                        p2_s = p2_xhr.get("sample_item") or {}
-                                        if _read_dotted(p1_s, p1_id_field) != _read_dotted(p2_s, p1_id_field):
-                                            page2_verified = True
-
-                            # 2) Interactive First-Detail click (same-tab OR popup tab) if list item omits require!
-                            if not has_inline_description:
-                                try:
-                                    active_page.evaluate("() => window.scrollTo(0, 0)")
-                                    time.sleep(0.3)
-                                except Exception:
-                                    logger.debug("cdp_runtime best-effort skipped near: %s", 'time.sleep(0.3)', exc_info=True)
-                                prev_det_len = len(detail_candidates)
-                                first_title = str(_read_dotted(top_list["sample_item"], p1_title_field) or "").strip()
-                                clicked_det = False
-                                if first_title:
-                                    try:
-                                        tloc = active_page.get_by_text(first_title[:18], exact=False).first
-                                        if tloc.count() > 0 and tloc.is_visible():
-                                            tloc.click(timeout=2500)
-                                            clicked_det = True
-                                    except Exception:
-                                        logger.debug("cdp_runtime best-effort skipped near: %s", 'clicked_det = True', exc_info=True)
-                                if not clicked_det:
-                                    for dsel in (
-                                        "a[href*='jobDetail']",
-                                        "a[href*='position']",
-                                        "a[href*='detail']",
-                                        "a[href*='job/']",
-                                        "[class*='job-title']",
-                                        "[class*='position-name']",
-                                        "[class*='job-card']",
-                                    ):
-                                        try:
-                                            dloc = active_page.locator(dsel).first
-                                            if dloc.count() > 0 and dloc.is_visible():
-                                                dloc.click(timeout=2500)
-                                                clicked_det = True
-                                                break
-                                        except Exception:
-                                            continue
-                                if clicked_det:
-                                    det_deadline = time.monotonic() + 5.0
-                                    while time.monotonic() < det_deadline:
-                                        if len(detail_candidates) > prev_det_len:
-                                            time.sleep(0.5)
-                                            break
-                                        time.sleep(0.25)
-                                    new_dets = detail_candidates[prev_det_len:] or detail_candidates
-                                    if new_dets:
-                                        sample_id = str(_read_dotted(top_list["sample_item"], p1_id_field) or "")
-                                        id_matched = [
-                                            d
-                                            for d in new_dets
-                                            if sample_id and (sample_id in d["url"] or sample_id in str(d.get("post_data") or ""))
-                                        ]
-                                        pool = id_matched or new_dets
-                                        detail_capture = max(pool, key=lambda d: d.get("require_len", 0))
-                                        detail_probe_ok = True
-                                elif detail_candidates:
-                                    # Even if click didn't fire a new XHR, Page 1 may already have loaded a detail endpoint (e.g. Eightfold)
-                                    detail_capture = max(detail_candidates, key=lambda d: d.get("require_len", 0))
-                                    detail_probe_ok = True
-
-                    # Capture CSRF cookies & header names observed on live XHRs
                     try:
-                        ck_list = ctx.cookies()
-                        ck_names = list(dict.fromkeys(c.get("name") for c in ck_list if c.get("name")))
-                        seen_csrf_hdr = None
-                        for api_rec in captured_apis:
-                            for hk in (api_rec.get("req_headers") or {}):
-                                if hk.lower() in ("x-csrf-token", "x-csrf", "x-xsrf-token"):
-                                    seen_csrf_hdr = hk
-                                    break
-                            if seen_csrf_hdr:
-                                break
-                        for ev in csrf_events:
+                        ck_names = list(dict.fromkeys(c.get("name") for c in ctx.cookies() if c.get("name")))
+                        seen_csrf_hdr = next((hk for api_rec in state["captured_apis"] for hk in (api_rec.get("req_headers") or {}) if hk.lower() in ("x-csrf-token", "x-csrf", "x-xsrf-token")), None)
+                        for ev in state["csrf_events"]:
                             if seen_csrf_hdr and not ev.get("header_name"):
                                 ev["header_name"] = seen_csrf_hdr
-                        csrf_hints = {"endpoints": csrf_events[:5], "cookies": ck_names[:30]}
+                        state["csrf_hints"] = {"endpoints": state["csrf_events"][:5], "cookies": ck_names[:30]}
                     except Exception:
-                        logger.debug("cdp_runtime best-effort skipped near: %s", 'csrf_hints = {"endpoints": csrf_events[:5], "cookies": ck_na', exc_info=True)
-
+                        logger.debug("cdp_runtime csrf hints collection skipped", exc_info=True)
                     try:
-                        json_parse_hits = page.evaluate("() => window.__JSON_PARSE_HITS__ || []")
+                        state["json_parse_hits"] = page.evaluate("() => window.__JSON_PARSE_HITS__ || []")
                     except Exception:
-                        json_parse_hits = []
+                        state["json_parse_hits"] = []
                     try:
-                        page_title = page.title()
-                        body_text = page.inner_text("body")
-                        body_text_len = len(body_text or "")
-                        full_html = page.content() or ""
-                        page_html_snippet = full_html[:4000]
+                        state["page_title"] = page.title()
+                        state["body_text"] = page.inner_text("body")
+                        state["body_text_len"] = len(state["body_text"] or "")
+                        state["full_html"] = page.content() or ""
+                        state["page_html_snippet"] = state["full_html"][:4000]
                     except Exception:
-                        body_text = ""
+                        state["body_text"] = ""
             finally:
-                for pp in popup_pages:
+                for pp in state["popup_pages"]:
                     try:
                         pp.close()
                     except Exception:
-                        logger.debug("cdp_runtime close skipped (%s)", "pp.close()")
+                        logger.debug("cdp_runtime close skipped (pp.close())")
                 try:
                     page.close()
                 except Exception:
-                    logger.debug("cdp_runtime close skipped (%s)", "page.close()")
+                    logger.debug("cdp_runtime close skipped (page.close())")
         finally:
             try:
                 browser.close()
             except Exception:
-                logger.debug("cdp_runtime close skipped (%s)", "browser.close()")
+                logger.debug("cdp_runtime close skipped (browser.close())")
 
-    diag = classify_http_response(
-        page_status,
-        body_text[:16384] if not nav_error else (nav_error or ""),
-        content_type="text/html" if not nav_error else "",
-    )
-    sample_item = None
-    first_ids: list[str] = []
-    second_ids: list[str] = []
-    best_items_count = 0
-
-    if page1_jobs:
-        best_items_count = len(page1_jobs)
-        sample_item = page1_jobs[0]
-        first_ids = [str(j.get("id")) for j in page1_jobs if j.get("id")]
-        second_ids = [str(j.get("id")) for j in page2_jobs if j.get("id")]
-    elif captured_apis:
-        captured_apis.sort(key=_score_candidate_api, reverse=True)
-        top = captured_apis[0]
-        best_items_count = top["item_count"]
-        declared_total = top["declared_total"]
-        sample_item = top["sample_item"]
-        first_ids = spa_page1_ids or list(top.get("item_ids") or [])
-        second_ids = list(spa_page2_ids)
-        if not second_ids:
-            top_p = urlsplit(top["url"]).path
-            for other in captured_apis[1:]:
-                if urlsplit(other["url"]).path == top_p:
-                    o_ids = list(other.get("item_ids") or [])
-                    if o_ids and not set(o_ids).issubset(set(first_ids)):
-                        second_ids = o_ids
-                        page2_verified = True
-                        break
-    elif json_parse_hits:
-        top_hit = max(json_parse_hits, key=lambda h: h.get("count", 0))
-        best_items_count = int(top_hit.get("count") or 0)
-        sample_item = top_hit.get("sample")
-    elif full_html:
-        for cand in extract_ssr_json_candidates(full_html):
-            c_data = cand.get("data")
-            if isinstance(c_data, dict):
-                c_items, c_tot, c_ipath, c_tpath = _extract_list_candidates(c_data)
-                if len(c_items) >= 2:
-                    ssr_candidates.append(
-                        {
-                            "selector": cand["selector"],
-                            "item_count": len(c_items),
-                            "declared_total": c_tot,
-                            "items_path": c_ipath,
-                            "total_path": c_tpath,
-                            "sample_item": c_items[0],
-                        }
-                    )
-        if ssr_candidates:
-            ssr_candidates.sort(key=lambda x: x["item_count"], reverse=True)
-            top_ssr = ssr_candidates[0]
-            best_items_count = int(top_ssr["item_count"])
-            declared_total = top_ssr["declared_total"]
-            sample_item = top_ssr["sample_item"]
-        else:
-            t_rows = extract_html_table_rows(full_html)
-            if len(t_rows) >= 2:
-                html_table_candidate = {
-                    "item_count": len(t_rows),
-                    "sample_item": t_rows[0],
-                    "headers": list(t_rows[0].keys()),
-                }
-                best_items_count = len(t_rows)
-                sample_item = t_rows[0]
-
-    unique_2pages = list(dict.fromkeys(first_ids + second_ids))
-    blocked_signal = diag["category"] in (
-        "human_verification",
-        "risk_control",
-        "access_denied",
-        "ip_restricted",
-        "authentication_required",
-        "rate_limited",
-    )
-    js_inject_decrypt_verified = bool(encrypted_apis) and bool(page1_jobs or json_parse_hits)
-    ok = (not nav_error) and (not blocked_signal) and (page_status != 405) and (best_items_count > 0)
-    out_mapping_hint: dict[str, Any] = {}
-    out_inferred_fields: dict[str, str] | None = None
-    out_item_id_field: str | None = None
-    if ok:
-        inf = infer_mapping_from_sample(sample_item, None, domain=domain)
-        out_mapping_hint = inf["mapping_hint"]
-        out_inferred_fields = inf["inferred_fields"]
-        out_item_id_field = inf["id_field"]
-    return {
-        "ok": ok,
-        "source_label": source_label,
-        "browser": ver_info["browser"],
-        "user_agent": ver_info.get("user_agent", ""),
-        "entry_url": entry_url,
-        "page_url_template": page_url_tpl if is_mokahr else entry_url,
-        "detail_url_template": detail_url_tpl if is_mokahr else "",
-        "page_status": page_status,
-        "page_title": page_title,
-        "body_text_len": body_text_len,
-        "nav_error": nav_error,
-        "diagnostic": diag,
-        "explored_nav_steps": explored_nav_steps,
-        "captured_apis": captured_apis[:8],
-        "encrypted_apis": encrypted_apis[:5],
-        "observed_requests": (observed_xhr + observed_other)[:100],
-        "ssr_candidates": ssr_candidates[:5],
-        "html_table_candidate": html_table_candidate,
-        "page_html_snippet": page_html_snippet,
-        "interactive_pag_meta": interactive_pag_meta,
-        "detail_capture": detail_capture,
-        "detail_candidates": detail_candidates[:8],
-        "csrf_hints": csrf_hints,
-        "js_inject_decrypt_verified": js_inject_decrypt_verified,
-        "captured_item_count": best_items_count,
-        "page2_item_count": len(second_ids) if second_ids else len(page2_jobs),
-        "page2_verified": page2_verified,
-        "first_ids": first_ids[:5],
-        "second_ids": second_ids[:5],
-        "unique_2pages_count": len(unique_2pages),
-        "declared_total": declared_total,
-        "has_inline_description": has_inline_description,
-        "detail_probe_ok": detail_probe_ok,
-        "sample_item": sample_item,
-        "item_id_field": out_item_id_field,
-        "inferred_fields": out_inferred_fields,
-        "mapping_hint": out_mapping_hint,
-        "needs_local_browser": not ok,
-    }
+    return _finalize_cdp_probe_result(state, ver_info, is_mokahr=is_mokahr, source_label=source_label)
 
 
 def run_full_downgrade_probe(
