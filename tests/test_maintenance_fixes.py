@@ -309,11 +309,29 @@ class TestMaintenanceFixes(unittest.TestCase):
             "plain_data_layer.runner.cdp_js_trace",
             "plain_data_layer.runner.collect",
             "plain_data_layer.runner.collect_http",
+            "plain_data_layer.platform.pg_schema",
+            "plain_data_layer.platform.pg_sync",
+            "plain_data_layer.platform.pg_queries",
+            "plain_data_layer.platform.pg_store",
+            "plain_data_layer.platform.service_execution",
+            "plain_data_layer.platform.service_queries",
+            "plain_data_layer.platform.service_ops",
+            "plain_data_layer.platform.service",
+            "plain_data_layer.platform.routes_common",
+            "plain_data_layer.platform.routes_platform",
+            "plain_data_layer.platform.routes_agents",
+            "plain_data_layer.platform.routes_sessions",
             "plain_data_layer.platform.routes",
             "plain_data_layer.platform.server",
         ]
         loaded = {name: importlib.import_module(name) for name in modules}
-        for facade_name in ("plain_data_layer.agents.runtime", "plain_data_layer.runner.cdp_runtime"):
+        for facade_name in (
+            "plain_data_layer.agents.runtime",
+            "plain_data_layer.runner.cdp_runtime",
+            "plain_data_layer.platform.pg_store",
+            "plain_data_layer.platform.service",
+            "plain_data_layer.platform.routes",
+        ):
             mod = loaded[facade_name]
             self.assertTrue(hasattr(mod, "__all__") and len(mod.__all__) > 0, facade_name)
             for sym in mod.__all__:
@@ -387,6 +405,7 @@ class TestMaintenanceFixes(unittest.TestCase):
             ("src/plain_data_layer/agents/runtime_intake.py", "_continue_from_verified_plan"),
             ("src/plain_data_layer/agents/runtime_repair.py", "run_repair_triage"),
             ("src/plain_data_layer/agents/runtime_orchestration.py", "run_orchestration"),
+            ("src/plain_data_layer/platform/pg_sync.py", "save_state_snapshot"),
         ]
         for rel, func_name in targets:
             path = ROOT / rel
