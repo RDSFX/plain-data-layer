@@ -1119,7 +1119,6 @@ def run_collection(
         # Fetch P1 (or V1_P1..Vk_P1 for multi-URL groups) to discover declared_total & page size, then fetch all remaining pages
         max_pages = int(site_cfg.get("pagination", {}).get("max_pages", 300))
         scope = target.get("scope", {})
-        list_workers = max(1, min(6, int(actual_dispatch.get("list_parallelism", 4))))
         total_sum = 0
         any_declared = False
 

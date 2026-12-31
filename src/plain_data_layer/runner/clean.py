@@ -158,7 +158,6 @@ def run_clean(
     src_dir = raw_source_dir or batch_dir
     raw_records = read_jsonl(src_dir / "records.jsonl")
     tasks = read_jsonl(src_dir / "tasks.jsonl")
-    task_map = {t["task_id"]: t for t in tasks}
 
     mapping_path = package_dir / "rules" / "mapping.json"
     mapping_cfg = read_json(mapping_path) if mapping_path.exists() else {}

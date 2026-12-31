@@ -90,7 +90,9 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             svc.delete_node(exit_id)
 
     def test_source_slug_and_async_sse_stream_no_mock_hijack(self) -> None:
-        import json, threading, urllib.request
+        import json
+        import threading
+        import urllib.request
         dji_t = normalize_target(url="https://apply.careers.dji.com/social-recruitment/dji/170070#/", goal_text="大疆社招")["target"]
         self.assertEqual(dji_t["source_id"], "dji_jobs")
         shopee_t = normalize_target(url="https://app.mokahr.com/apply/shopee/2963#/jobs", goal_text="Shopee招聘")["target"]
@@ -187,7 +189,8 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
         self.assertNotIn("<p>", req_text)
 
     def test_l0_post_json_downgrade_and_encrypted_detection(self) -> None:
-        import json, threading
+        import json
+        import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from plain_data_layer.runner.cdp_runtime import verify_http_api_downgrade
         from plain_data_layer.runner.collect import run_collection
@@ -302,7 +305,10 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
         self.assertEqual((caller["line"], caller["column"]), (2, 1024))
 
     def test_l1_aes_cbc_response_decrypt_and_offset_auto_runner(self) -> None:
-        import base64, html, json, threading
+        import base64
+        import html
+        import json
+        import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from plain_data_layer.runner.clean import run_clean
         from plain_data_layer.runner.collect import run_collection
@@ -432,7 +438,8 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             srv.server_close()
 
     def test_interactive_diff_detail_and_l1_csrf_query_downgrade(self) -> None:
-        import json, threading
+        import json
+        import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from urllib.parse import parse_qs, urlsplit
         from plain_data_layer.runner.cdp_runtime import (
@@ -586,7 +593,8 @@ class TestSelectiveSyncA1ToB2(unittest.TestCase):
             srv.server_close()
 
     def test_session_only_l1_and_eightfold_numeric_detail_and_node_failover_rank(self) -> None:
-        import json, threading
+        import json
+        import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from plain_data_layer.runner.cdp_runtime import (
             build_detail_config_from_capture,

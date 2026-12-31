@@ -132,19 +132,76 @@ const df = {
     }
   },
 
+  getApiToken() {
+    try {
+      return (localStorage.getItem("pdl-api-token") || "").trim();
+    } catch {
+      return "";
+    }
+  },
+
+  setApiToken(tok) {
+    const val = String(tok ?? "").trim();
+    try {
+      if (val) localStorage.setItem("pdl-api-token", val);
+      else localStorage.removeItem("pdl-api-token");
+    } catch {}
+  },
+
+  authUrl(url) {
+    const token = df.getApiToken();
+    if (!token) return url;
+    const sep = String(url).includes("?") ? "&" : "?";
+    return `${url}${sep}token=${encodeURIComponent(token)}`;
+  },
+
+  promptApiToken() {
+    if (df._tokenPromptPromise) return df._tokenPromptPromise;
+    df._tokenPromptPromise = new Promise((resolve) => {
+      const box = document.createElement("dialog");
+      box.className = "df-confirm";
+      box.innerHTML = `<form method="dialog">
+        <header><span class="df-symbol blue">${df.icon("info")}</span>
+        <h2>需要 API 访问令牌</h2></header>
+        <p>当前服务已启用 API Token 鉴权，请输入令牌以继续访问控制台。</p>
+        <div style="margin:10px 0;"><input type="password" name="api_token" class="df-input" placeholder="输入 PDL_API_TOKEN" autocomplete="off" style="width:100%;" autofocus></div>
+        <footer><button class="btn sm" value="cancel">取消</button>
+        <button class="btn sm primary" value="accept">保存并重试</button></footer></form>`;
+      document.body.append(box);
+      const inp = box.querySelector('input[name="api_token"]');
+      if (inp) inp.value = df.getApiToken();
+      box.onclose = () => {
+        const entered = box.returnValue === "accept" ? (inp?.value || "").trim() : "";
+        box.remove();
+        df._tokenPromptPromise = null;
+        if (entered) {
+          df.setApiToken(entered);
+          resolve(true);
+        } else {
+          resolve(false);
+        }
+      };
+      box.showModal();
+    });
+    return df._tokenPromptPromise;
+  },
+
   async api(path, opts = {}) {
     const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
     const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
     if (!hasAuth) {
-      try {
-        const token = (localStorage.getItem("pdl-api-token") || "").trim();
-        if (token) headers.Authorization = `Bearer ${token}`;
-      } catch {}
+      const token = df.getApiToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
     }
+    const { _retriedAuth, ...fetchOpts } = opts;
     const res = await fetch(path, {
-      ...opts,
+      ...fetchOpts,
       headers,
     });
+    if (res.status === 401 && !_retriedAuth) {
+      const entered = await df.promptApiToken();
+      if (entered) return df.api(path, { ...opts, _retriedAuth: true });
+    }
     const text = await res.text();
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch { data = { message: text }; }

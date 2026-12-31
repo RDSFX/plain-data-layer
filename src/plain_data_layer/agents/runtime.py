@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -30,6 +31,8 @@ from .local_scheduler import decide_dispatch_strategy
 from .target import normalize_target
 from .templates import TemplateLibrary
 from .tool_loop import run_agent_tool_loop
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..platform.service import PlatformService
@@ -207,10 +210,6 @@ class CollaborativeOrchestrator:
         is_xiaomi = "hr.xiaomi.com" in host
         script_json_blocks = re.findall(r'<script\b[^>]*type\s*=\s*["\']application/json["\'][^>]*>', body, flags=re.I)
 
-        nodes = self.service.list_nodes()
-        has_headed_node = any(n.get("enabled") and "headed_cdp" in (n.get("capabilities") or []) for n in nodes)
-        chrome_bin = _detect_chrome_available()
-
         # Case 1: Known L0 GET JSON site (Tencent) — verify real 2 pages!
         if is_tencent:
             st1, _, b1 = _safe_http_get(
@@ -268,7 +267,7 @@ class CollaborativeOrchestrator:
                 prompt_text,
                 plan,
                 f"腾讯招聘列表接口可在 L0 独立复现（声明总数 {total}，两页去重 {len(unique_ids)} 条）。",
-                f"通过 page_json_api/v1 验证第 1、2 页返回不重复 PostId，无需浏览器。",
+                "通过 page_json_api/v1 验证第 1、2 页返回不重复 PostId，无需浏览器。",
                 use_llm,
             )
             rec = self.wb.record_decision(
@@ -389,7 +388,7 @@ class CollaborativeOrchestrator:
                     )
                     return {"plan": plan, "decision": rec}
             except Exception:
-                pass
+                logger.debug("Failed loading cached probe plan for ticket=%s", ticket.get("ticket_id"), exc_info=True)
 
         # Case 2: MokaHR SPA OR any L0-unreadable SPA -> High-cap Chrome CDP + full L0/L2 downgrade ladder!
         if is_mokahr or status != 200 or len(script_json_blocks) == 0:
@@ -870,7 +869,7 @@ class CollaborativeOrchestrator:
                     summary = vers[-1].get("summary", "") if vers else ""
                     avail_tpls.append({"kind": k, "name": item.get("name"), "version": item.get("latest_version"), "summary": summary[:120]})
         except Exception:
-            pass
+            logger.debug("Failed listing probe templates for react fallback", exc_info=True)
         compact_apis = []
         for a in (partial_plan.get("captured_apis") or [])[:10]:
             if not isinstance(a, dict):
@@ -970,7 +969,7 @@ class CollaborativeOrchestrator:
                     loaded["react_steps"] = loop_res.get("steps")
                     return loaded
             except Exception:
-                pass
+                logger.debug("Failed reading react-recovered plan file %s", plan_file, exc_info=True)
         return None
 
     # ---------------- Optional JS Reverse Engineering Ticket (Opt-In Only!) ----------------
@@ -1070,7 +1069,7 @@ class CollaborativeOrchestrator:
                     proxy_url=proxy_url,
                 )
             except Exception:
-                pass
+                logger.debug("JS reverse tool loop fallback skipped for ticket=%s", ticket.get("ticket_id"), exc_info=True)
 
         dec, bas = self._call_llm_for_decision(
             "js_reverse",
@@ -1153,7 +1152,7 @@ class CollaborativeOrchestrator:
                     summary = vers[-1].get("summary", "") if vers else ""
                     avail_tpls.append({"kind": k, "name": item.get("name"), "version": item.get("latest_version"), "summary": summary[:120]})
         except Exception:
-            pass
+            logger.debug("Failed listing probe templates for js_reverse discovery", exc_info=True)
 
         obs_list = (probe_plan.get("observed_requests") or [])[:30]
         obs_lines = "\n".join(
@@ -1252,7 +1251,7 @@ class CollaborativeOrchestrator:
                     )
                     return {"plan": disc_plan, "decision": rec}
             except Exception:
-                pass
+                logger.debug("Failed loading discovered plan file %s", plan_file, exc_info=True)
 
         fin = (loop_res or {}).get("finish") or {}
         rec = self.wb.record_decision(
@@ -1295,7 +1294,7 @@ class CollaborativeOrchestrator:
                 p2_ids = [it["id"] for it in p2_data.get("items", [])]
                 false_page2_dup = bool(p2_ids) and set(p2_ids).issubset(set(first_ids))
             except Exception:
-                pass
+                logger.debug("Page 2 duplicate embedded JSON check failed", exc_info=True)
 
         # 3. Verify cursor follow-up in fresh L0 HTTP context
         st2, _, body2 = _safe_http_get(f"{base_url.rstrip('/')}/api/list?cursor={cursor}")
@@ -2297,7 +2296,7 @@ class CollaborativeOrchestrator:
                                     }
                                 )
                         except Exception:
-                            pass
+                            logger.debug("Failed probing extra URL variant %s", eu, exc_info=True)
                     if len(variants) > 1:
                         base_sc["list_variants"] = variants
                         plan["extra_urls_merged"] = len(variants) - 1
@@ -2442,7 +2441,7 @@ class CollaborativeOrchestrator:
                                     "total_path": sc.get("total_path"),
                                 }
                     except Exception:
-                        pass
+                        logger.debug("Failed reading latest plan artifact for followup context", exc_info=True)
             if probe_plan_summary and site_cfg_summary:
                 break
         if not site_cfg_summary:
@@ -2465,7 +2464,7 @@ class CollaborativeOrchestrator:
                                 "total_path": sc.get("total_path"),
                             }
                 except Exception:
-                    pass
+                    logger.debug("Failed reading manifest site config for followup context", exc_info=True)
         ctx = {
             "session": {
                 "session_id": (detail.get("session") or {}).get("session_id"),
@@ -2590,7 +2589,7 @@ class CollaborativeOrchestrator:
                         if ep and ep not in excl:
                             excl.append(ep)
                     except Exception:
-                        pass
+                        logger.debug("Failed extracting excluded endpoint from prior plan", exc_info=True)
             if excl:
                 constraints["exclude_endpoints"] = excl
             updated_target["constraints"] = constraints
@@ -2855,7 +2854,7 @@ class CollaborativeOrchestrator:
                 if isinstance(doc, dict) and isinstance(doc.get("reviews"), list):
                     return doc
             except Exception:
-                pass
+                logger.debug("Failed reading repair log %s", p, exc_info=True)
         return {"source_id": source_id, "reviews": []}
 
     def _append_repair_log(self, source_id: str, entry: dict[str, Any]) -> Path:

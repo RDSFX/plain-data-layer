@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -533,7 +531,6 @@ class AcceptanceA01ToA20Test(unittest.TestCase):
         reqs_before = self.srv.official_request_count
         pkg_fixed = self._build_jobs_pkg("jobs_a20_fixed", flow_version="v2", require_path="requirement")
         r_rep = replay(pkg_fixed, r_bad["batch_dir"], self.tmp / "out_a07")
-        q_rep = read_json(Path(r_rep["batch_dir"]) / "quality.json")
         c_rep = read_jsonl(Path(r_rep["batch_dir"]) / "clean.jsonl")
         j02 = next(x for x in c_rep if x["job_id"] == "J02")
 

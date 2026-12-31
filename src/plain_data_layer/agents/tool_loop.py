@@ -13,6 +13,7 @@ B-stage invariant intact:
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import urllib.error
 import urllib.request
@@ -39,6 +40,8 @@ from .cdp_helper import run_full_downgrade_probe, trace_js_decrypt_via_cdp
 from .llm_client import chat_completion
 from .sandbox import Sandbox, SandboxPermissionError
 from .templates import TemplateLibrary
+
+logger = logging.getLogger(__name__)
 
 
 def _tool_schema(_tool_name: str, _description: str, *, required: tuple[str, ...] = (), **properties: Any) -> dict[str, Any]:
@@ -690,7 +693,7 @@ class AgentToolExecutor:
                             _br.read(4096)
                         cookie_names = [ck.name for ck in cj_probe]
                     except Exception:
-                        pass
+                        logger.debug("Cookie bootstrap probe failed for url=%s", url, exc_info=True)
                 req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method)
                 try:
                     with opener.open(req, timeout=12.0) as resp:
@@ -712,7 +715,7 @@ class AgentToolExecutor:
                         elif isinstance(parsed, list):
                             top_keys = [f"[array:{len(parsed)}]"]
                     except Exception:
-                        pass
+                        logger.debug("Response body JSON parse skipped for url=%s", url, exc_info=True)
                 return {"ok": True, "method": method, "status": st, "content_type": ctype, "is_jsonp": is_jp, "cookie_names": cookie_names, "diagnostic": diag, "body_length": len(body), "json_top_keys": top_keys, "preview": body[:1800]}
 
             if name == "verify_two_pages" and self._has_tool_access("verify_two_pages"):
@@ -773,7 +776,7 @@ class AgentToolExecutor:
                     try:
                         tok = get_by_path(parse_json_or_jsonp(ctext), str(csrf.get("token_path") or "data.token"))
                     except Exception:
-                        pass
+                        logger.debug("CSRF JSON token parse failed for endpoint=%s", csrf.get("endpoint"), exc_info=True)
                     if not tok and csrf.get("cookie_name"):
                         for ck in cj:
                             if ck.name == csrf["cookie_name"]:
@@ -1059,7 +1062,7 @@ class AgentToolExecutor:
                         if isinstance(pj, dict):
                             top_keys = list(pj.keys())[:16]
                     except Exception:
-                        pass
+                        logger.debug("Decrypted plaintext is not JSON (algo=%s)", algo, exc_info=True)
                     return {"ok": True, "algorithm": algo, "is_json": is_json, "json_top_keys": top_keys, "plaintext_preview": pt[:1200]}
                 except Exception as exc:
                     return {"ok": False, "algorithm": algo, "error": str(exc)}

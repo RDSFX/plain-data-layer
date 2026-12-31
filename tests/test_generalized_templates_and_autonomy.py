@@ -16,7 +16,7 @@ from plain_data_layer.agents.blueprint import classify_probe_blueprint
 from plain_data_layer.agents.local_scheduler import decide_dispatch_strategy
 from plain_data_layer.agents.tool_loop import AgentToolExecutor
 from plain_data_layer.runner.clean import run_clean
-from plain_data_layer.runner.collect import parse_list_response, run_collection, seed_tasks
+from plain_data_layer.runner.collect import parse_list_response, seed_tasks
 from plain_data_layer.runner.utils import write_json, write_jsonl
 
 ROOT = Path(__file__).resolve().parents[1]

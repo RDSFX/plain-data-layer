@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import mimetypes
 import threading
 import time
@@ -20,6 +21,14 @@ from .service import PlatformService
 
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+logger = logging.getLogger(__name__)
+
+
+def _allow_query_token(path: str) -> bool:
+    return (
+        (path.startswith("/api/agent/sessions/") and path.endswith("/stream"))
+        or (path.startswith("/api/sources/") and path.endswith("/export"))
+    )
 
 
 def create_server(
@@ -87,7 +96,7 @@ def create_server(
                 candidate = auth_hdr[7:].strip()
             if not candidate:
                 candidate = (self.headers.get("X-API-Token") or "").strip()
-            if not candidate:
+            if not candidate and _allow_query_token(path):
                 candidate = (qs.get("token", [""])[0] or "").strip()
             if candidate and hmac.compare_digest(candidate, required_token):
                 return True
@@ -189,7 +198,7 @@ def create_server(
                         try:
                             data[rid] = service.prompts.get_active_prompt(rid)
                         except Exception:
-                            pass
+                            logger.debug("Failed loading active prompt for custom role=%s", rid, exc_info=True)
                     self._send_json(200, {"prompts": data})
                     return
 
@@ -274,8 +283,8 @@ def create_server(
                                 self.wfile.flush()
                                 break
                             time.sleep(0.35)
-                    except (BrokenPipeError, ConnectionResetError, OSError, FileNotFoundError):
-                        pass
+                    except (BrokenPipeError, ConnectionResetError, OSError, FileNotFoundError) as exc:
+                        logger.debug("SSE stream closed for session_id=%s: %s", sid, exc)
                     return
 
                 if path.startswith("/api/agent/custom/"):
@@ -1037,7 +1046,7 @@ def create_server(
                             )
                             res["pagination_session_id"] = pd_sess["session_id"]
                         except Exception:
-                            pass
+                            logger.warning("Failed recording pagination decision session for source_id=%s", source_id, exc_info=True)
                     self._send_json(200, res)
                     return
 

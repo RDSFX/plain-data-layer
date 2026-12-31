@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -198,15 +197,40 @@ class TestMaintenanceFixes(unittest.TestCase):
                     urllib.request.urlopen(preq, timeout=5)
                 self.assertEqual(ctx.exception.code, 401)
 
-                # Valid token accepted via Bearer header, X-API-Token header, and ?token= query param
+                # Valid token accepted via Bearer header and X-API-Token header
                 for url, hdrs in (
                     (base + "/api/state", {"Authorization": "Bearer tok-12345"}),
                     (base + "/api/state", {"X-API-Token": "tok-12345"}),
-                    (base + "/api/state?token=tok-12345", {}),
                 ):
                     req = urllib.request.Request(url, headers=hdrs)
                     with urllib.request.urlopen(req, timeout=5) as resp:
                         self.assertEqual(resp.status, 200)
+
+                # N1: query param ?token= is REJECTED on ordinary REST endpoints
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + "/api/state?token=tok-12345", timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+
+                # N1: query param ?token= IS allowed for SSE stream and package export
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + "/api/sources/nonexistent/export", timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + "/api/sources/nonexistent/export?token=tok-12345", timeout=5)
+                self.assertEqual(ctx.exception.code, 404)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + "/api/agent/sessions/nonexistent/stream", timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+                with urllib.request.urlopen(base + "/api/agent/sessions/nonexistent/stream?token=tok-12345", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # N2: frontend assets wire token helpers and authUrl for export/SSE
+                ui_js = urllib.request.urlopen(base + "/assets/ui.js", timeout=5).read().decode("utf-8")
+                self.assertIn("authUrl(", ui_js)
+                self.assertIn("promptApiToken(", ui_js)
+                app_js = urllib.request.urlopen(base + "/assets/app.js", timeout=5).read().decode("utf-8")
+                self.assertIn("df.authUrl(", app_js)
 
                 # B9: path traversal under /assets/ returns 404
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -233,6 +257,29 @@ class TestMaintenanceFixes(unittest.TestCase):
                         if kw.arg == "default" and isinstance(kw.value, ast.Constant):
                             found_default = kw.value.value
         self.assertEqual(found_default, "127.0.0.1")
+
+    def test_n4_cron_stop_does_not_block_on_running_worker(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        due = (datetime.now(BEIJING) - timedelta(seconds=5)).isoformat()
+        schedules = [{"schedule_id": "sch_slow", "enabled": True, "next_run_at": due}]
+
+        def slow_trigger(_sched: dict) -> None:
+            started.set()
+            release.wait(timeout=5)
+
+        scheduler = CronScheduler(lambda: schedules, slow_trigger, max_workers=1)
+        try:
+            futs = scheduler.tick_once()
+            self.assertEqual(len(futs), 1)
+            self.assertTrue(started.wait(timeout=2))
+            t0 = time.monotonic()
+            scheduler.stop()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5, "stop() must not block waiting for slow worker")
+            self.assertIsNone(scheduler._executor)
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":

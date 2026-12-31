@@ -14,8 +14,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
-
 from ..agents.config import load_llm_config, save_llm_config, validate_llm_config
 from ..agents.custom_agents import CustomAgentRegistry
 from ..agents.orchestrations import OrchestrationRegistry
@@ -30,6 +28,8 @@ from .cron import BEIJING, CronScheduler, next_cron
 from .pg_store import save_db_config
 from .singbox import SingBoxManager, make_node_id, next_free_port, parse_proxy_uris
 from .store import PlatformStore
+
+logger = logging.getLogger(__name__)
 
 
 def _strip_volatile_clean_fields(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

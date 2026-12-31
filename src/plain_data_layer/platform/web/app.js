@@ -867,7 +867,7 @@ function openPipeDrawer(domain, sid) {
     <div class="row-gap" style="margin-top:8px;">
       <button type="button" class="btn sm primary" onclick="df.el('pipeDrawer').close(); runSourceNow('${df.esc(sid)}')">${df.icon("play", true)}单跑采集</button>
       ${m.batch ? `<button type="button" class="btn sm" onclick="df.el('pipeDrawer').close(); openBatchInInspector('${df.esc(m.batch.run_id)}')">体检与溯源</button>` : ""}
-      <a class="btn sm" href="/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}" target="_blank">导出包 (.zip)</a>
+      <a class="btn sm" href="${df.esc(df.authUrl(`/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}`))}" target="_blank">导出包 (.zip)</a>
       ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" onclick="df.el('pipeDrawer').close(); initiateRevision('${df.esc(sid)}','${df.esc(m.batch.run_id)}')">人工修正</button>` : ""}
     </div>`
   );
@@ -1927,7 +1927,7 @@ async function openSession(sid, { keepStream = false } = {}) {
 
   if (!keepStream && isRunning) {
     df.el("sseStatusBadge").classList.remove("hidden");
-    const es = new EventSource(`/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${(detail.events || []).length}`);
+    const es = new EventSource(df.authUrl(`/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${(detail.events || []).length}`));
     activeEventSource = es;
     es.onmessage = (msg) => {
       const ev = JSON.parse(msg.data);

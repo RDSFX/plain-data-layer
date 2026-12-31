@@ -34,19 +34,15 @@ def _build_pagination_decision_receipt(
     # Map decision reason into PaginationScheduler's canonical reason codes
     if collection_mode == "mokahr_cdp" or pag_mode in ("cursor", "item_cursor") or has_csrf or scope_mode == "window" or not is_indep:
         code = "serial_only"
-        mode = "serial"
         win = 1
     elif list_par > 1 and node_count >= 2:
         code = "parallel"
-        mode = "parallel"
         win = list_par
     elif node_count < 2:
         code = "single_node"
-        mode = "serial"
         win = 1
     else:
         code = "serial_only"
-        mode = "serial"
         win = 1
 
     # Instantiate PaginationScheduler purely to keep single-source-of-truth metadata/contract
