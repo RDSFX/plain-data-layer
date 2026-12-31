@@ -249,7 +249,7 @@ class TestAgentWorkflowUpgrades(unittest.TestCase):
 
     def test_repair_approval_loop_and_b_class_reprobe_suggestion(self) -> None:
         pkg = self._build_jobs_pkg()
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
 
         # Case A -> awaiting_approval (0 live HTTP, active_version stays v1) -> approve_candidate_package activates v2
         bad_a = self.service.run_source(
@@ -283,7 +283,7 @@ class TestAgentWorkflowUpgrades(unittest.TestCase):
 
     def test_fields_offline_update_found_and_missing(self) -> None:
         pkg = self._build_jobs_pkg("fields_jobs_v1")
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
         ok_b = self.service.run_source("demo_jobs", run_cfg={"base_url_override": self.base_url, "reset_mock_server": True})
         self.assertEqual(ok_b["exit_code"], 0)
 

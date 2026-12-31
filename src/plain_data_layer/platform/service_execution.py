@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..runner.utils import read_json, read_jsonl, sha256_file, utc_now_iso
+from ..runner.utils import new_run_id, read_json, read_jsonl, sha256_file, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,12 @@ def _strip_volatile_clean_fields(rows: list[dict[str, Any]]) -> list[dict[str, A
     return out
 
 
+def _check_installed(package: Path, digest: str) -> None:
+    if (not _svc_mod().verify_package_manifest(package)["valid"]
+            or sha256_file(package / "manifest.json") != digest):
+        raise ValueError("Invalid or changed package. Register changed contents as a new version.")
+
+
 class _PlatformExecutionMixin:
     """Source version management, batch execution, replay, and dual-entry verification."""
 
@@ -42,10 +48,12 @@ class _PlatformExecutionMixin:
         package_dir: str | Path,
         *,
         activate: bool = False,
+        trusted_sample: bool = False,
         dual_verify_report: dict[str, Any] | None = None,
         note: str = "",
     ) -> dict[str, Any]:
-        src_pkg = Path(package_dir).resolve()
+        """Register verified content. Only local fixture setup may opt into trusted_sample."""
+        src_pkg = Path(package_dir)
         check = _svc_mod().verify_package_manifest(src_pkg)
         if not check["valid"]:
             raise ValueError(f"Package manifest invalid: {check}")
@@ -56,19 +64,22 @@ class _PlatformExecutionMixin:
         version = manifest["flow_version"]
 
         dst_pkg = self.store.packages_dir / source_id / version
-        if dst_pkg.exists():
-            shutil.rmtree(dst_pkg)
-        shutil.copytree(src_pkg, dst_pkg)
-
+        if dst_pkg.parent.is_symlink() or dst_pkg.parent.resolve().parent != self.store.packages_dir.resolve():
+            raise ValueError("Invalid package destination")
+        digest = sha256_file(src_pkg / "manifest.json")
+        accepted = (
+            trusted_sample if dual_verify_report is None else
+            dual_verify_report.get("passed") is True and dual_verify_report.get("package_checksum") == digest
+        )
         ver_entry = {
             "version": version,
             "target_version": target.get("target_version", 1),
             "package_dir": str(dst_pkg),
-            "manifest_sha256": sha256_file(dst_pkg / "manifest.json"),
+            "manifest_sha256": digest,
             "required_capabilities": manifest.get("required_capabilities", ["http"]),
             "template_versions": manifest.get("template_versions", {}),
             "dual_verify": dual_verify_report,
-            "status": "accepted" if (dual_verify_report is None or dual_verify_report.get("passed")) else "candidate",
+            "status": "accepted" if accepted else "candidate",
             "note": note,
             "registered_at": utc_now_iso(),
         }
@@ -87,12 +98,23 @@ class _PlatformExecutionMixin:
                     "version_history": [],
                 },
             )
-            if target.get("name"):
-                src["name"] = target["name"]
-            src["domain"] = target.get("domain", src["domain"])
-            src["url"] = target.get("url", src["url"])
-            src["versions"][version] = ver_entry
-            if activate or src["active_version"] is None:
+            # Serialize the final rename and registry update under the store lock.
+            # A failed commit may leave a complete, unreferenced package, safe to retry.
+            old = src["versions"].get(version)
+            if old and old.get("manifest_sha256") != digest:
+                raise ValueError("Version already registered with different contents")
+            if dst_pkg.exists():
+                _check_installed(dst_pkg, digest)
+            else:
+                staged.rename(dst_pkg)
+            if not old:
+                src["versions"][version] = ver_entry
+            elif accepted and old.get("status") != "accepted":
+                old.update(status="accepted", dual_verify=dual_verify_report, note=note)
+
+            if accepted and activate and src["active_version"] != version:
+                src.update(name=target.get("name") or source_id, domain=target.get("domain", src["domain"]),
+                           url=target.get("url", src["url"]))
                 prev = src["active_version"]
                 src["active_version"] = version
                 src["version_history"].append(
@@ -100,8 +122,14 @@ class _PlatformExecutionMixin:
                 )
             return src
 
-        reg_src = self.store.mutate(_mut)
-        return reg_src
+        dst_pkg.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dst_pkg.parent) as temp:
+            staged = Path(temp) / "package"
+            shutil.copytree(src_pkg, staged, symlinks=True)
+            _check_installed(staged, digest)
+            if read_json(staged / "target.json") != target or read_json(staged / "manifest.json") != manifest:
+                raise ValueError("Package changed during registration")
+            return self.store.mutate(_mut)
 
     def switch_version(self, source_id: str, target_version: str, *, note: str = "") -> dict[str, Any]:
         """Switch active version (or rollback to older version). Does NOT mutate in-flight batches (A10)."""
@@ -114,6 +142,11 @@ class _PlatformExecutionMixin:
             ver = src["versions"][target_version]
             if ver.get("status") != "accepted":
                 raise ValueError(f"Version '{target_version}' is not accepted and cannot be activated.")
+            package = Path(ver["package_dir"])
+            _check_installed(package, ver["manifest_sha256"])
+            target = read_json(package / "target.json")
+            src.update(name=target.get("name") or source_id, domain=target.get("domain", src["domain"]),
+                       url=target.get("url", src["url"]))
             prev = src["active_version"]
             src["active_version"] = target_version
             src["version_history"].append(
@@ -143,11 +176,12 @@ class _PlatformExecutionMixin:
             raise KeyError(f"Source not found: {source_id}")
         ver = version or src["active_version"]
         vinfo = src["versions"][ver]
+        _check_installed(Path(vinfo["package_dir"]), vinfo["manifest_sha256"])
         zip_path = self.store.exports_dir / f"{source_id}-{ver}.zip"
         return _svc_mod().export_package_zip(vinfo["package_dir"], zip_path)
 
     # ---------------- Execution & Replay (A01, A02, A08, A09, A10) ----------------
-    def start_batch_handle(self, source_id: str, version: str | None = None) -> dict[str, Any]:
+    def start_batch_handle(self, source_id: str, version: str | None = None, *, mode: str = "run") -> dict[str, Any]:
         """Pin version for an in-flight batch before execution begins (A10 isolation)."""
         def _mut(st: dict[str, Any]) -> dict[str, Any]:
             src = st["sources"].get(source_id)
@@ -156,12 +190,21 @@ class _PlatformExecutionMixin:
             pinned_ver = version or src["active_version"]
             if not pinned_ver or pinned_ver not in src["versions"]:
                 raise ValueError(f"No valid version for source '{source_id}'")
+            info = src["versions"][pinned_ver]
+            if mode not in ("run", "trial"):
+                raise ValueError("Expected run or trial")
+            if mode == "run" and (info.get("status") != "accepted" or pinned_ver != src["active_version"]):
+                raise ValueError("Formal runs require the active accepted version")
             pbid = f"pb_{uuid.uuid4().hex[:10]}"
             handle = {
                 "platform_batch_id": pbid,
                 "source_id": source_id,
                 "pinned_version": pinned_ver,
-                "package_dir": src["versions"][pinned_ver]["package_dir"],
+                "package_dir": info["package_dir"],
+                "manifest_sha256": info["manifest_sha256"],
+                "mode": mode,
+                "run_id": new_run_id("run"),
+                "activation_epoch": len(src["version_history"]),
                 "baseline_batch_id": src.get("active_batch_id"),
                 "started_at": utc_now_iso(),
             }
@@ -182,7 +225,26 @@ class _PlatformExecutionMixin:
     ) -> dict[str, Any]:
         """Execute a previously pinned batch handle via the unified runner. Zero automatic Agent triggers!"""
         st_snap = self.store.read()
+        pinned = st_snap["in_flight"].get(handle["platform_batch_id"])
+        if not pinned or pinned != handle or pinned.get("mode") != mode:
+            raise ValueError("Unknown, changed or completed batch handle")
+        try:
+            return self._execute_pinned(
+                st_snap, pinned, run_cfg, mode, batch_label, clean_overrides, check_expected
+            )
+        except Exception as exc:
+            try:
+                self.store.fail_batch(pinned, type(exc).__name__)
+            except Exception:
+                logger.exception("Batch failure pending recovery: %s", pinned["platform_batch_id"])
+            raise
+
+    def _execute_pinned(
+        self, st_snap: dict[str, Any], handle: dict[str, Any], run_cfg: dict[str, Any] | None,
+        mode: str, batch_label: str | None, clean_overrides: dict[str, Any] | None, check_expected: bool | None,
+    ) -> dict[str, Any]:
         source_id = handle["source_id"]
+        _check_installed(Path(handle["package_dir"]), handle["manifest_sha256"])
         baseline_dir = None
         if handle.get("baseline_batch_id"):
             bmeta = st_snap["batches"].get(handle["baseline_batch_id"])
@@ -230,6 +292,7 @@ class _PlatformExecutionMixin:
             output=out_dir,
             mode=mode,
             baseline_dir=baseline_dir,
+            run_id=handle["run_id"],
             platform_batch_id=handle["platform_batch_id"],
             batch_label=batch_label,
             clean_overrides=clean_overrides,
@@ -238,7 +301,11 @@ class _PlatformExecutionMixin:
         quality = read_json(Path(result["batch_dir"]) / "quality.json")
 
         def _commit(st: dict[str, Any]) -> dict[str, Any]:
-            st["in_flight"].pop(handle["platform_batch_id"], None)
+            if (st["in_flight"].pop(handle["platform_batch_id"], None) != handle
+                    or result["run_id"] != handle["run_id"] or result["source_id"] != source_id
+                    or result["flow_version"] != handle["pinned_version"]
+                    or result["package_checksum"] != handle["manifest_sha256"]):
+                raise ValueError("Batch result does not match the pinned package")
             batch_rec = {
                 **result,
                 "pinned_version": handle["pinned_version"],
@@ -260,8 +327,20 @@ class _PlatformExecutionMixin:
             st["batches"][result["run_id"]] = batch_rec
             # Release formal runs with exit_code == 0 (allow) OR exit_code == 2 (allow_with_warning, non-empty).
             # Execution failures (exit_code == 3) and hard blocks never overwrite active_batch_id.
-            if mode == "run" and (
-                result["exit_code"] == 0
+            src = st["sources"][source_id]
+            info = src["versions"][handle["pinned_version"]]
+            # First successful completion wins for a given baseline. Switching
+            # away and back also invalidates publication of older handles.
+            eligible = (
+                mode == "run" and info["status"] == "accepted"
+                and src["active_version"] == handle["pinned_version"]
+                and len(src["version_history"]) == handle["activation_epoch"]
+                and src.get("active_batch_id") == handle["baseline_batch_id"]
+                and info["manifest_sha256"] == handle["manifest_sha256"]
+                and quality["exit_code"] == result["exit_code"]
+            )
+            if eligible and (
+                (result["exit_code"] == 0 and quality["gate_decision"] == "allow")
                 or (
                     result["exit_code"] == 2
                     and quality.get("gate_decision") == "allow_with_warning"
@@ -272,14 +351,11 @@ class _PlatformExecutionMixin:
             # B-stage boundary: NEVER automatically invoke Agent on alert!
             return batch_rec
 
-        committed = self.store.mutate(_commit)
-        try:
-            clean_rows = read_jsonl(Path(result["batch_dir"]) / "clean.jsonl")
-            domain = str(st_snap.get("sources", {}).get(source_id, {}).get("domain") or "")
-            self.store.ingest_clean_records(result["run_id"], source_id, domain, clean_rows)
-        except Exception:
-            logger.warning("Failed ingesting clean records for replay run_id=%s source_id=%s", result.get("run_id"), source_id, exc_info=True)
-        return committed
+        clean_rows = read_jsonl(Path(result["batch_dir"]) / "clean.jsonl")
+        if len(clean_rows) != quality["clean_records"]:
+            raise ValueError("Batch record count does not match quality report")
+        domain = str(st_snap["sources"][source_id].get("domain") or "")
+        return self.store.mutate(_commit, clean_records=(result["run_id"], source_id, domain, clean_rows))
 
     def run_source(
         self,
@@ -292,7 +368,7 @@ class _PlatformExecutionMixin:
         clean_overrides: dict[str, Any] | None = None,
         check_expected: bool | None = None,
     ) -> dict[str, Any]:
-        handle = self.start_batch_handle(source_id, version=version)
+        handle = self.start_batch_handle(source_id, version=version, mode=mode)
         return self.finish_batch_handle(
             handle,
             run_cfg=run_cfg,
@@ -314,12 +390,13 @@ class _PlatformExecutionMixin:
     ) -> dict[str, Any]:
         st = self.store.read()
         src_batch = st["batches"].get(source_run_id)
-        if not src_batch:
+        if not src_batch or src_batch["source_id"] != source_id:
             raise KeyError(f"Batch not found: {source_run_id}")
         if package_dir is None:
             src = st["sources"][source_id]
             ver = version or src["active_version"]
             package_dir = src["versions"][ver]["package_dir"]
+            _check_installed(Path(package_dir), src["versions"][ver]["manifest_sha256"])
 
         out_dir = self.store.runs_dir / source_id
         result = _svc_mod().replay(
@@ -347,14 +424,11 @@ class _PlatformExecutionMixin:
             st_m["batches"][result["run_id"]] = rec
             return rec
 
-        committed = self.store.mutate(_commit)
-        try:
-            clean_rows = read_jsonl(Path(result["batch_dir"]) / "clean.jsonl")
-            domain = str(st.get("sources", {}).get(source_id, {}).get("domain") or "")
-            self.store.ingest_clean_records(result["run_id"], source_id, domain, clean_rows)
-        except Exception:
-            logger.warning("Failed ingesting clean records for run_id=%s source_id=%s", result.get("run_id"), source_id, exc_info=True)
-        return committed
+        clean_rows = read_jsonl(Path(result["batch_dir"]) / "clean.jsonl")
+        if len(clean_rows) != quality["clean_records"]:
+            raise ValueError("Batch record count does not match quality report")
+        domain = str(st["sources"][source_id].get("domain") or "")
+        return self.store.mutate(_commit, clean_records=(result["run_id"], source_id, domain, clean_rows))
 
     # ---------------- Dual-Entry Verification (A01, A02, B5) ----------------
     def dual_entry_verify(
@@ -367,8 +441,10 @@ class _PlatformExecutionMixin:
         allow_quality_advisory: bool = False,
     ) -> dict[str, Any]:
         """Verify the exact same package via BOTH platform runner and isolated standalone CLI (model & controller OFF)."""
+        manifest_check = _svc_mod().verify_package_manifest(package_dir)
+        if not manifest_check["valid"]:
+            raise ValueError("Invalid package manifest")
         pkg = Path(package_dir).resolve()
-        manifest_check = _svc_mod().verify_package_manifest(pkg)
         pkg_checksum = sha256_file(pkg / "manifest.json")
 
         platform_runs: list[dict[str, Any]] = []
@@ -381,6 +457,8 @@ class _PlatformExecutionMixin:
 
             cli_bin = pkg / "bin" / ("flow.cmd" if os.name == "nt" else "flow")
             clean_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "OPENAI_API_KEY")}
+
+            clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
             for i in range(repeat):
                 # Platform runner path

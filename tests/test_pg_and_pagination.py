@@ -118,7 +118,7 @@ class TestPostgresAndPagination(unittest.TestCase):
             )
             pkg = tmp_path / "demo_jobs_v1"
             build_demo_jobs_package(pkg, base_url=mock_srv.base_url)
-            svc.register_package_version(pkg, activate=True)
+            svc.register_package_version(pkg, trusted_sample=True, activate=True)
             b1 = svc.run_source("demo_jobs", run_cfg={"base_url_override": mock_srv.base_url, "reset_mock_server": True})
             b2 = svc.run_source("demo_jobs", run_cfg={"base_url_override": mock_srv.base_url, "reset_mock_server": True})
             self.assertEqual(b1["exit_code"], 0)

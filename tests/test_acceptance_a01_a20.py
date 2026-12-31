@@ -88,7 +88,7 @@ class AcceptanceA01ToA20Test(unittest.TestCase):
 
         # Verify exact assertions.json match
         assertions = read_json(FIXTURES_ROOT / "jobs" / "assertions.json")
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, dual_verify_report=report, activate=True)
         b = self.service.run_source(
             "demo_jobs",
             run_cfg={"base_url_override": self.base_url, "reset_mock_server": True, "details_parallelism": 2},
@@ -166,7 +166,7 @@ class AcceptanceA01ToA20Test(unittest.TestCase):
 
         # Published package still runs cleanly despite missing LLM config!
         pkg = self._build_jobs_pkg()
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
         run_res = self.service.run_source(
             "demo_jobs",
             run_cfg={"base_url_override": self.base_url, "reset_mock_server": True},
@@ -208,7 +208,7 @@ class AcceptanceA01ToA20Test(unittest.TestCase):
 
     def test_A11_evidence_based_triage(self) -> None:
         pkg = self._build_jobs_pkg()
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
 
         # Case A: raw value exists ("熟悉 SQL"), clean mapping wrong -> clean + inspect only (not all 6)
         b_a = self.service.run_source(
@@ -552,7 +552,7 @@ class AcceptanceA01ToA20Test(unittest.TestCase):
 
     def test_A08_and_A19_news_window_sliding_and_malformed_page2(self) -> None:
         pkg = self._build_news_pkg()
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
         expected_list = read_json(FIXTURES_ROOT / "news" / "assertions.json")
 
         for idx, batch_name in enumerate(["N01", "N02", "N03"]):

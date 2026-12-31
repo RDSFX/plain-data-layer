@@ -96,7 +96,7 @@ class TestOrchestrations(unittest.TestCase):
     def test_run_builtin_and_custom_orchestration_with_custom_agent_and_gate(self) -> None:
         pkg = self.tmp / "jobs_v1"
         build_demo_jobs_package(pkg, base_url=self.base_url, fixtures_root=FIXTURES_ROOT)
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
         b = self.service.run_source("demo_jobs", run_cfg={"base_url_override": self.base_url, "reset_mock_server": True})
         self.assertEqual(b["exit_code"], 0)
 
@@ -162,7 +162,7 @@ class TestOrchestrations(unittest.TestCase):
             base = f"http://127.0.0.1:{port}"
             pkg = self.tmp / "http_jobs_v1"
             build_demo_jobs_package(pkg, base_url=self.base_url, fixtures_root=FIXTURES_ROOT)
-            svc.register_package_version(pkg, activate=True)
+            svc.register_package_version(pkg, trusted_sample=True, activate=True)
 
             listed = json.loads(urllib.request.urlopen(base + "/api/agent/orchestrations", timeout=10).read().decode("utf-8"))
             self.assertEqual(len(listed["orchestrations"]), 7)

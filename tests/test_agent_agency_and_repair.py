@@ -149,7 +149,7 @@ class TestAgentAgencyAndRepair(unittest.TestCase):
 
     def test_anomalies_bundle_and_repair_triage_ABCD_and_dedup(self) -> None:
         pkg = self._build_jobs_pkg()
-        self.service.register_package_version(pkg, activate=True)
+        self.service.register_package_version(pkg, trusted_sample=True, activate=True)
 
         # Case A: clean mapping wrong (qualifications instead of requirement) -> offline replay fixes it with 0 HTTP requests
         b_a = self.service.run_source(
@@ -286,7 +286,7 @@ class TestAgentAgencyAndRepair(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{port}"
             pkg = self._build_jobs_pkg("http_jobs_v1")
-            svc.register_package_version(pkg, activate=True)
+            svc.register_package_version(pkg, trusted_sample=True, activate=True)
             bad_b = svc.run_source(
                 "demo_jobs",
                 run_cfg={"base_url_override": self.base_url, "reset_mock_server": True},

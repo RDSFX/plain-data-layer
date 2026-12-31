@@ -167,7 +167,7 @@ class TestPaginationDecision(unittest.TestCase):
 
                 # 2. HTTP platform API: preview & config update
                 srv, svc = create_server(ROOT, host="127.0.0.1", port=0, data_dir=tmp_path / "pdata", enable_pg=False)
-                svc.register_package_version(pkg, activate=True)
+                svc.register_package_version(pkg, trusted_sample=True, activate=True)
                 p_port = srv.server_address[1]
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 try:
