@@ -28,6 +28,7 @@ STEP_CONDITIONS: dict[str, str] = {
     "on_prev_ok": "上一步通过时",
     "on_prev_blocked": "上一步阻断时",
     "on_encrypted_api": "检测到加密接口时",
+    "on_encrypted_or_no_api": "遇密文或未找到目标接口时",
 }
 
 FAILURE_POLICIES: dict[str, str] = {
@@ -98,14 +99,14 @@ BUILTIN_ORCHESTRATIONS: list[dict[str, Any]] = [
     {
         "orch_id": "orch_intake_full",
         "name": "新源接入标准编排",
-        "description": "完整的新数据源接入流程：探测 → 自动 JS 逆向（遇密文触发）→ 开发 → 分页决策 → 清洗 → 双端复验 → 体检与重合度门禁。",
+        "description": "完整的新数据源接入流程：探测 → 自动 JS 逆向（遇密文或未找到目标接口时触发）→ 开发 → 分页决策 → 清洗 → 双端复验交付（质量情况仅作反馈，体检独立编排）。",
         "category": "intake",
         "builtin": True,
         "base_template": "intake",
         "enabled": True,
         "input_hint": "url",
         "prompt_template": {
-            "hint": "接入新数据源并完成探测 → 自动 JS 逆向（遇密文触发）→ 开发 → 分页决策 → 清洗 → 双端验收交付。",
+            "hint": "接入新数据源并完成探测 → 自动 JS 逆向（遇密文或未找到目标接口时触发）→ 开发 → 分页决策 → 清洗 → 双端验收交付（字段空缺仅反馈不拦截）。",
             "submit_label": "提交接入",
             "show_target_preview": True,
             "fields": [
@@ -118,12 +119,11 @@ BUILTIN_ORCHESTRATIONS: list[dict[str, Any]] = [
         },
         "steps": [
             _step("s_probe", "probe", "站点探测", "实测入口、分页参数与最小依赖（L0 → CDP 降级 → ReAct 兜底）"),
-            _step("s_js", "js_reverse", "JS 逆向（遇密文自动）", "检测到加密响应时自动追踪解密调用栈并评估离线复现", condition="on_encrypted_api", on_failure="continue", enabled=True),
+            _step("s_js", "js_reverse", "JS 逆向（遇密文/未找到接口）", "遇密文或探测未找到目标接口时，自动从 JS 代码检索接口或追踪解密调用栈", condition="on_encrypted_or_no_api", on_failure="continue", enabled=True),
             _step("s_build", "build", "采集开发", "命中标准蓝图零 LLM 编译 site.json，非标则按探测结果构建"),
             _step("s_sched", "schedule", "分页决策", "本地确定性 PaginationScheduler 生成串并策略与回执"),
             _step("s_clean", "clean", "清洗规范", "生成字段映射 mapping.json 与词表规则 keywords.json"),
-            _step("s_exec", "execute", "双端实施", "平台 + 独立 CLI 零 LLM 双端复验"),
-            _step("s_insp", "inspect", "体检与重合门禁", "校验覆盖率、字段缺失率及同域跨频道 ID 重合度"),
+            _step("s_exec", "execute", "双端实施", "平台 + 独立 CLI 零 LLM 双端复验并反馈字段质量情况"),
         ],
     },
     {
@@ -148,33 +148,33 @@ BUILTIN_ORCHESTRATIONS: list[dict[str, Any]] = [
         },
         "steps": [
             _step("s_probe", "probe", "站点探测", "实测入口、分页规则与样本结构，输出 plan.json"),
-            _step("s_js", "js_reverse", "JS 逆向（遇密文自动）", "检测到加密响应时自动追踪解密调用栈", condition="on_encrypted_api", on_failure="continue", enabled=True),
+            _step("s_js", "js_reverse", "JS 逆向（遇密文/未找到接口）", "遇密文或探测未找到目标接口时，自动从 JS 代码检索接口或追踪解密调用栈", condition="on_encrypted_or_no_api", on_failure="continue", enabled=True),
         ],
     },
     {
         "orch_id": "orch_repair_abcd",
-        "name": "异常质检修复编排",
-        "description": "针对告警或失败批次执行 A/B/C/D 四分类离线归因与修复，经人工审批门禁后才双端复验发布新版本。",
+        "name": "数据体检与质检修复编排",
+        "description": "独立的数据体检与质检序列：先对最新或指定批次做覆盖率/字段缺失/同域重合度体检，再执行 A/B/C/D 四分类离线归因与修复，经人工审批门禁后双端复验发布新版本。",
         "category": "maintenance",
         "builtin": True,
         "base_template": "repair",
         "enabled": True,
         "input_hint": "source_id",
         "prompt_template": {
-            "hint": "人工针对已有数据源发起告警排查与 A/B/C/D 四分类离线修复（0 实时请求）。",
-            "submit_label": "提交复核修复",
+            "hint": "对已有数据源先执行数据体检，再进行 A/B/C/D 四分类离线质检归因与修复（0 实时请求）。",
+            "submit_label": "开始体检与修复",
             "show_target_preview": False,
             "fields": [
                 _field("source_id", "数据源", "source_select", required=True),
-                _field("focus_field", "关注字段（可选）", "text", placeholder="如 require, cities"),
-                _field("content", "异常说明", "textarea", required=True, wide=True, placeholder="描述缺失、阻断或异常现象..."),
+                _field("focus_field", "关注字段（可选）", "text", placeholder="如 require, cities, title"),
+                _field("content", "补充说明（可选）", "textarea", required=False, wide=True, placeholder="可选：描述缺失、阻断或异常现象..."),
             ],
         },
         "steps": [
+            _step("s_insp", "inspect", "数据体检", "核验最新批次字段覆盖率、异常分布与同域跨频道重合度"),
             _step("s_repair", "repair", "四分类质检修复", "离线执行 A/B/C/D 归因与 ≤2 轮 replay 修复（0 实时请求）"),
             _step("s_gate", "approval_gate", "人工审批门禁", "暂停在 awaiting_approval，等待人工确认候选修订包"),
             _step("s_exec", "execute", "双端复验", "审批后执行平台 + 独立 CLI 零 LLM 双端复验"),
-            _step("s_insp", "inspect", "上线验收", "复核退出码与覆盖率后正式启用新版本"),
         ],
     },
     {

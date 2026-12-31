@@ -1,6 +1,6 @@
 {
   "role": "controller",
-  "active_version": "v2",
+  "active_version": "v4",
   "versions": [
     {
       "version": "v1",
@@ -17,6 +17,22 @@
       "updated_by": "designer",
       "updated_at": "2026-12-31T00:39:02.787Z",
       "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
+    },
+    {
+      "version": "v3",
+      "file": "v3.md",
+      "sha256": "ed7a068c00c17d562e54f7fedcb22559998ca31e5e769cab059f4c0d646c4317",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T08:00:46.413Z",
+      "note": "Enforce probe reject/blocked, follow-up reprobe exclusion, automatic js_reverse"
+    },
+    {
+      "version": "v4",
+      "file": "v4.md",
+      "sha256": "08055ac17e8ccf50f3dcbcd269b65d19c23060fb6d471640a00479834001d7ca",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T08:22:02.798Z",
+      "note": "Decouple inspect into repair orchestration, non-blocking quality feedback, auto js_reverse on no-api"
     }
   ]
 }

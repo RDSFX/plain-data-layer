@@ -5,7 +5,10 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import os
 import re
+import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
@@ -41,10 +44,48 @@ def read_json(path: str | Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def write_json(path: str | Path, data: Any) -> None:
+def _atomic_write_text(path: str | Path, text: str) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_err: PermissionError | None = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, p)
+                tmp_path = None
+                return
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 3:
+                    time.sleep(0.01)
+        if last_err is not None:
+            raise last_err
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def write_json(path: str | Path, data: Any) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    _atomic_write_text(path, payload)
 
 
 def _jsonl_dump_line(row: dict[str, Any]) -> str:
@@ -69,10 +110,8 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
 
 
 def write_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
     lines = [_jsonl_dump_line(r) for r in rows]
-    p.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8", newline="\n")
+    _atomic_write_text(path, ("\n".join(lines) + "\n") if lines else "")
 
 
 def append_jsonl(path: str | Path, row: dict[str, Any]) -> None:
@@ -352,14 +391,17 @@ def read_dotted_path(obj: Any, path: str, default: Any = None) -> tuple[bool, An
 
 
 _JSONP_RE = re.compile(r"^[A-Za-z_$][\w$.]*\s*\(([\s\S]*)\)\s*;?\s*$")
+_JS_VAR_ASSIGN_RE = re.compile(
+    r"^(?:(?:var|let|const)\s+[A-Za-z_$][\w$]*|window\.[A-Za-z_$][\w$.]*)\s*=\s*([\s\S]*?)\s*;?\s*$"
+)
 
 
 def is_jsonp_text(text: str) -> bool:
-    """Return True if text looks like a JSONP callback wrapper around a JSON object/array."""
+    """Return True if text looks like a JSONP callback or JS variable assignment wrapping JSON."""
     s = (text or "").strip()
     if not s or s[0] in "{[":
         return False
-    m = _JSONP_RE.match(s)
+    m = _JSONP_RE.match(s) or _JS_VAR_ASSIGN_RE.match(s)
     if not m:
         return False
     inner = m.group(1).strip()
@@ -367,13 +409,13 @@ def is_jsonp_text(text: str) -> bool:
 
 
 def parse_json_or_jsonp(text: str) -> Any:
-    """Parse raw JSON or a JSONP-wrapped payload (pure stdlib)."""
+    """Parse raw JSON, JSONP-wrapped payload, or JS variable assignment (pure stdlib)."""
     s = (text or "").strip()
     if not s:
         raise ValueError("Empty response body")
     if s[0] in "{[":
         return json.loads(s)
-    m = _JSONP_RE.match(s)
+    m = _JSONP_RE.match(s) or _JS_VAR_ASSIGN_RE.match(s)
     if m:
         return json.loads(m.group(1).strip())
     return json.loads(s)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -15,8 +16,9 @@ from plain_data_layer.testkit import FixtureMockServer, build_demo_jobs_package,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Start plain-data-layer platform server")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+    parser.add_argument("--auth-token", default=os.environ.get("PDL_API_TOKEN"), help="Optional API bearer token (or set PDL_API_TOKEN env var)")
     parser.add_argument("--with-mock", action="store_true", help="Also start built-in fixture mock server & register sample sources")
     parser.add_argument("--pg-dsn", default=None, help="Override PostgreSQL DSN (e.g. postgresql://user:pass@host:5432/db)")
     parser.add_argument("--no-pg", action="store_true", help="Disable PostgreSQL backend and use local JSON fallback only")
@@ -36,7 +38,16 @@ def main() -> None:
         default_mock_base_url=mock_url,
         pg_dsn=args.pg_dsn,
         enable_pg=False if args.no_pg else None,
+        auth_token=args.auth_token,
     )
+    has_auth = bool((args.auth_token or "").strip())
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not has_auth:
+        print(
+            f"[SECURITY WARNING] Server bound to non-loopback address {args.host}:{args.port} "
+            "without --auth-token / PDL_API_TOKEN!"
+        )
+    elif has_auth:
+        print("API token authentication enabled for REST endpoints.")
     db_st = service.get_db_status()
     if db_st.get("connected"):
         print(f"PostgreSQL connected ({db_st.get('dsn_source')}, v{db_st.get('server_version')}, {db_st.get('latency_ms')}ms)")

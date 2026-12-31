@@ -1,6 +1,6 @@
 {
   "role": "build",
-  "active_version": "v2",
+  "active_version": "v3",
   "versions": [
     {
       "version": "v1",
@@ -17,6 +17,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-31T00:39:02.789Z",
       "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
+    },
+    {
+      "version": "v3",
+      "file": "v3.md",
+      "sha256": "fd70577053f871b1d0684dd59b78936806b80dabb1f1f0258515a4ef37c90797",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T08:00:46.414Z",
+      "note": "Parameter-first runner modes (item_cursor/offset_query/js var) and template recipes"
     }
   ]
 }

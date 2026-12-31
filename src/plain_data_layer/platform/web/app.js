@@ -8,7 +8,6 @@ let customPresetsCache = [];
 let customToolProfiles = {};
 let customHookStages = {};
 let customAgentPage = 1;
-const CUSTOM_PAGE_SIZE = 6;
 
 // Orchestrations designer state
 let orchsCache = [];
@@ -19,14 +18,12 @@ let orchFailurePolicies = {};
 let orchPromptFieldTypes = {};
 let sessionsCache = [];
 let orchPage = 1;
-const ORCH_PAGE_SIZE = 7;
 let selectedOrchId = "";
 let orchDraft = null;
 let selectedOrchStepIdx = 0;
 let orchDirty = false;
 let selectedWbOrchId = "orch_intake_full";
 let wbSessionPage = 1;
-const WB_SESS_PAGE_SIZE = 8;
 
 function openWorkbenchComposerModal() {
   renderWorkbenchOrchSelector();
@@ -164,16 +161,92 @@ let activeTaskKind = "onboard";
 let activeEventSource = null;
 let sseRefreshTimer = null;
 
-// Pagination states
-const PIPE_PAGE_SIZE = 6;
-const INS_BATCH_PAGE_SIZE = 10;
-const INS_REC_PAGE_SIZE = 10;
-const AGG_PAGE_SIZE = 10;
-const NODE_PAGE_SIZE = 8;
-const SCH_PAGE_SIZE = 8;
-const HIST_PAGE_SIZE = 10;
-const LLM_PAGE_SIZE = 6;
-const TPL_PAGE_SIZE = 8;
+// Adaptive pagination states (dynamically computed from visible container height)
+const adaptivePageSizes = {
+  nodes: 12,
+  pipe: 8,
+  agg: 12,
+  insBatch: 10,
+  insRec: 14,
+  wbSess: 10,
+  orch: 10,
+  sch: 12,
+  hist: 14,
+  custom: 12,
+  tpl: 12,
+  llm: 9,
+};
+let llmLastPageSize = adaptivePageSizes.llm;
+
+function calcTablePageSize(tbodyId, defaultRowH, minRows, key) {
+  const tbody = df.el(tbodyId);
+  const wrap = tbody?.closest(".df-table-wrap");
+  if (!wrap || wrap.clientHeight < 100) return adaptivePageSizes[key] || minRows;
+  const thead = wrap.querySelector("thead");
+  const headH = thead && thead.offsetHeight > 0 ? thead.offsetHeight : 34;
+  const availH = Math.max(0, wrap.clientHeight - headH - 2);
+  const realRows = Array.from(tbody.rows || []).filter((r) => !r.querySelector(".df-empty") && r.offsetHeight >= 22 && r.offsetHeight <= 120);
+  const rowH = realRows.length
+    ? Math.max(24, Math.min(defaultRowH + 8, Math.round(realRows.reduce((s, r) => s + r.offsetHeight, 0) / realRows.length)))
+    : defaultRowH;
+  const count = Math.max(minRows, Math.min(100, Math.floor(availH / rowH)));
+  adaptivePageSizes[key] = count;
+  return count;
+}
+
+function calcListPageSize(listId, itemSelector, defaultItemH, minItems, key) {
+  const listEl = df.el(listId);
+  if (!listEl || listEl.clientHeight < 100) return adaptivePageSizes[key] || minItems;
+  const cs = getComputedStyle(listEl);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const gap = parseFloat(cs.rowGap) || 0;
+  const availH = Math.max(0, listEl.clientHeight - padY - 2);
+  const samples = Array.from(listEl.querySelectorAll(itemSelector)).filter((el) => el.offsetHeight >= 24 && el.offsetHeight <= 140);
+  const itemH = samples.length
+    ? Math.max(24, Math.round(samples.reduce((s, el) => s + el.offsetHeight, 0) / samples.length))
+    : defaultItemH;
+  const count = Math.max(minItems, Math.min(100, Math.floor((availH + gap) / (itemH + gap))));
+  adaptivePageSizes[key] = count;
+  return count;
+}
+
+function getPipePageSize(expandedCount = 1) {
+  const listEl = df.el("domainList");
+  if (!listEl || listEl.clientHeight < 120) return adaptivePageSizes.pipe || 8;
+  const realRows = Array.from(listEl.querySelectorAll(".pipe-group tbody tr")).filter((r) => !r.querySelector(".df-empty") && r.offsetHeight >= 24 && r.offsetHeight <= 110);
+  const rowH = realRows.length
+    ? Math.max(28, Math.round(realRows.reduce((s, r) => s + r.offsetHeight, 0) / realRows.length))
+    : 48;
+  const avail = listEl.clientHeight;
+  const chrome = 134; // pipe-head (~52) + thead (~34) + pager (~42) + borders/padding
+  let count;
+  if (expandedCount <= 1) {
+    count = Math.max(5, Math.min(100, Math.floor((avail - chrome) / rowH)));
+  } else {
+    const share = Math.floor((avail - 12) / Math.min(expandedCount, 2));
+    count = Math.max(4, Math.min(100, Math.floor((share - chrome) / rowH)));
+  }
+  adaptivePageSizes.pipe = count;
+  return count;
+}
+
+function getAggPageSize() {
+  const body = df.el("drawerBody");
+  const wrap = body?.querySelector(".df-table-wrap");
+  if (wrap && wrap.clientHeight >= 100) {
+    const thead = wrap.querySelector("thead");
+    const headH = thead && thead.offsetHeight > 0 ? thead.offsetHeight : 34;
+    const realRows = Array.from(wrap.querySelectorAll("tbody tr")).filter((r) => !r.querySelector(".df-empty") && r.offsetHeight >= 22 && r.offsetHeight <= 100);
+    const rowH = realRows.length ? Math.round(realRows.reduce((s, r) => s + r.offsetHeight, 0) / realRows.length) : 38;
+    const count = Math.max(6, Math.min(100, Math.floor((wrap.clientHeight - headH - 2) / rowH)));
+    adaptivePageSizes.agg = count;
+    return count;
+  }
+  const estAvail = Math.max(220, (window.innerHeight || 900) - 340);
+  const count = Math.max(6, Math.min(100, Math.floor(estAvail / 38)));
+  adaptivePageSizes.agg = count;
+  return count;
+}
 
 let insBatchPage = 1;
 let insRecPage = 1;
@@ -249,10 +322,17 @@ const PG_TABLE_DOCS = {
 };
 
 function exitStatusHtml(code) {
-  if (code === 0) return df.status("通过 (0)", "green");
-  if (code === 2) return df.status("阻断 (2)", "amber");
-  if (code === 3) return df.status("失败 (3)", "red");
+  if (code === 0) return df.status("正常放行 (0)", "green");
+  if (code === 2) return df.status("带告警放行 (2)", "amber");
+  if (code === 3) return df.status("执行失败 (3)", "red");
   return df.status("未运行");
+}
+
+function gateDecisionTag(dec) {
+  if (dec === "allow") return df.tag("门禁：放行", "green");
+  if (dec === "allow_with_warning") return df.tag("门禁：带告警放行", "amber");
+  if (dec === "block") return df.tag("门禁：阻断", "red");
+  return dec ? df.tag("门禁：" + dec) : "";
 }
 
 function sessionStatusHtml(status, activeRole = "") {
@@ -280,19 +360,33 @@ function switchView(view) {
   df.el("orchControlsBar")?.classList.toggle("hidden", view !== "orchestrations");
   df.el("refreshBtn")?.classList.toggle("hidden", view === "workbench");
 
-  if (view === "inspector") {
-    loadBatchesPage();
+  if (view === "pipelines") {
+    requestAnimationFrame(() => { if (stateCache) renderPipelines(stateCache); });
+  } else if (view === "inspector") {
+    requestAnimationFrame(() => loadBatchesPage(insBatchPage));
   } else if (view === "workbench") {
     if (!selectedSession) initWorkbenchSession();
     else { renderWorkbenchOrchSelector(); renderTaskFields(); }
+    requestAnimationFrame(() => renderSessions(sessionsCache));
   } else if (view === "orchestrations") {
     renderOrchView();
+    requestAnimationFrame(() => renderOrchList());
+  } else if (view === "nodes") {
+    requestAnimationFrame(() => { if (stateCache) renderNodes(); });
   } else if (view === "services") {
     refreshDbStatus();
-    renderSchedules();
-    loadHistoryPage();
+    requestAnimationFrame(() => {
+      renderSchedules();
+      loadHistoryPage();
+    });
   } else if (view === "config") {
     renderTemplates();
+    if (llmCache) {
+      requestAnimationFrame(() => {
+        if (document.querySelector(".llm-card")) captureLlmDrafts();
+        renderLlmConfig(llmCache);
+      });
+    }
   }
 }
 
@@ -302,6 +396,16 @@ document.querySelectorAll("#view-config [data-subtab]").forEach((btn) => {
     const target = btn.dataset.subtab;
     document.querySelectorAll("#view-config [data-subtab]").forEach((x) => x.classList.toggle("active", x.dataset.subtab === target));
     document.querySelectorAll("#view-config .subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${target}`));
+    if (target === "cfg-llm" && llmCache) {
+      requestAnimationFrame(() => {
+        if (document.querySelector(".llm-card")) captureLlmDrafts();
+        renderLlmConfig(llmCache);
+      });
+    } else if (target === "cfg-custom") {
+      requestAnimationFrame(() => renderCustomAgents());
+    } else if (target === "cfg-templates") {
+      requestAnimationFrame(() => renderTemplates(true));
+    }
   });
 });
 
@@ -608,7 +712,7 @@ function renderPipelines(st) {
   if (!visibleDomains.length) {
     pane.innerHTML = `<div class="df-card pane">${df.empty(
       pipeState.attentionOnly ? "没有需要关注的数据源" : "暂无数据源",
-      pipeState.attentionOnly ? "当前未发现质量阻断或执行失败的渠道。" : "前往 Agent 协作台接入新数据源即可在流水线查看。",
+      pipeState.attentionOnly ? "当前未发现带告警或执行失败的渠道。" : "前往 Agent 协作台接入新数据源即可在流水线查看。",
       pipeState.attentionOnly ? "ok" : "db",
       pipeState.attentionOnly
         ? '<button type="button" class="btn sm" onclick="togglePipeAttention()">清除筛选</button>'
@@ -619,8 +723,11 @@ function renderPipelines(st) {
 
   const schList = st.schedules || [];
   const attnBar = pipeState.attentionOnly
-    ? `<div class="df-notice attention-bar"><span>仅显示质量阻断与执行失败的数据源</span><button type="button" class="btn xs" onclick="togglePipeAttention()">清除筛选</button></div>`
+    ? `<div class="df-notice attention-bar"><span>仅显示带告警与执行失败的数据源</span><button type="button" class="btn xs" onclick="togglePipeAttention()">清除筛选</button></div>`
     : "";
+
+  const expandedPipeCount = visibleDomains.filter((d) => !(overview && pipeState.foldedDomains.has(d.domain))).length || 1;
+  const pipePageSize = getPipePageSize(expandedPipeCount);
 
   pane.innerHTML =
     attnBar +
@@ -633,9 +740,9 @@ function renderPipelines(st) {
 
         const selected = getPipeSelectedSet(domId);
         const checkedInView = visibleSrcs.filter((s) => selected.has(s.source_id)).length;
-        const totalPages = Math.max(1, Math.ceil(visibleSrcs.length / PIPE_PAGE_SIZE));
+        const totalPages = Math.max(1, Math.ceil(visibleSrcs.length / pipePageSize));
         const page = Math.max(1, Math.min(pipeState.pages[domId] || 1, totalPages));
-        const pageItems = visibleSrcs.slice((page - 1) * PIPE_PAGE_SIZE, page * PIPE_PAGE_SIZE);
+        const pageItems = visibleSrcs.slice((page - 1) * pipePageSize, page * pipePageSize);
         const releasedRecords = allDomSources.reduce((acc, s) => acc + (s.active_batch?.quality_summary?.unique_records || 0), 0);
         const domSchedules = schList.filter((sc) => allDomSources.some((s) => s.source_id === sc.source_id)).length;
         const prog = pipeState.batchProgress[domId];
@@ -689,7 +796,6 @@ function renderPipelines(st) {
               </button>
               <span class="muted-xs">${df.num(releasedRecords)} 条已放行 · ${domSchedules} 个定时</span>
               <button type="button" class="df-link-btn" onclick="openAggDrawer('${df.esc(domId)}')">聚合看板 ${df.icon("up", true)}</button>
-              <button type="button" class="df-link-btn" onclick="openDomainSchemaDrawer('${df.esc(domId)}')">公共字段 (${d.common_fields_count ?? 0})</button>
             </div>
             <div class="row-gap">
               <button type="button" class="btn sm" onclick="openNewScheduleDrawer('${df.esc(domId)}')">${df.icon("cal", true)}定时</button>
@@ -716,7 +822,7 @@ function renderPipelines(st) {
               <tbody>${rowsHtml}</tbody>
             </table>
           </div>
-          ${df.pager(visibleSrcs.length, page, PIPE_PAGE_SIZE, `setPipePage('${df.esc(domId)}',`, "个数据源")}
+          ${df.pager(visibleSrcs.length, page, pipePageSize, `setPipePage('${df.esc(domId)}',`, "个数据源")}
         </section>`;
       })
       .join("");
@@ -739,7 +845,7 @@ function openPipeDrawer(domain, sid) {
     <div class="row-gap">
       <code class="df-id">${df.esc(sid)}</code>
       ${m.running ? df.status("运行中", "blue") : exitStatusHtml(m.exitCode)}
-      ${m.batch?.gate_decision ? df.tag("门禁：" + m.batch.gate_decision, m.batch.gate_decision === "allow" ? "green" : "amber") : ""}
+      ${gateDecisionTag(m.batch?.gate_decision)}
     </div>
     ${reasonsHtml}
     <div class="drawer-kv"><small>数据大类</small><span>${df.esc(dom.name)} (${df.esc(domain)})</span></div>
@@ -822,72 +928,6 @@ async function saveSourcePaginationConfig(sid) {
   }
 }
 
-async function openDomainSchemaDrawer(domain) {
-  try {
-    const prof = await df.api(`/api/domains/${encodeURIComponent(domain)}/schema`);
-    renderDomainSchemaDrawer(prof);
-  } catch (err) {
-    df.toast("读取公共字段失败：" + err.message, true);
-  }
-}
-
-async function rebuildDomainSchema(domain) {
-  try {
-    const prof = await df.api("/api/domains/schemas/rebuild", {
-      method: "POST",
-      body: JSON.stringify({ domain }),
-    });
-    renderDomainSchemaDrawer(prof);
-    df.toast(`已重新聚合 ${prof.domain_name || domain} 公共字段`);
-    await refreshAll();
-  } catch (err) {
-    df.toast("重聚公共字段失败：" + err.message, true);
-  }
-}
-
-function renderDomainSchemaDrawer(prof) {
-  const dom = prof.domain || "";
-  const fields = Object.values(prof.fields || {});
-  fields.sort((a, b) => Number(Boolean(b.is_common)) - Number(Boolean(a.is_common)) || (b.seen_count || 0) - (a.seen_count || 0));
-  const rowsHtml = fields.length
-    ? fields
-        .map((f) => {
-          const covPct = prof.source_count > 0 ? `${f.seen_count}/${prof.source_count} (${Math.round((f.coverage_ratio || 0) * 100)}%)` : "模板种子";
-          const learned = (f.learned_paths || []).map((p) => `<span class="df-tag blue">${df.esc(p)}</span>`).join(" ");
-          const statics = (f.static_aliases || []).filter((p) => !(f.learned_paths || []).includes(p)).slice(0, 6).map((p) => `<span class="df-tag">${df.esc(p)}</span>`).join(" ");
-          return `<tr>
-            <td><code>${df.esc(f.field)}</code></td>
-            <td>${f.is_common ? df.tag("公共", "green") : df.tag("扩展")}</td>
-            <td class="muted-xs">${df.esc(f.type || "string")}</td>
-            <td class="muted-xs">${df.esc(covPct)}</td>
-            <td><div class="row-gap" style="gap:4px;">${learned}${statics || (!learned ? '<span class="muted-xs">—</span>' : "")}</div></td>
-          </tr>`;
-        })
-        .join("")
-    : `<tr><td colspan="5">${df.empty("暂无字段沉淀", "接入同大类数据源后自动聚合。", "layers")}</td></tr>`;
-
-  const srcs = (prof.contributing_sources || []).map((s) => `<span class="df-tag">${df.esc(s)}</span>`).join(" ");
-  df.drawer(
-    "domainSchemaDrawer",
-    `公共字段与嗅探别名 · ${prof.domain_name || dom} (${dom})`,
-    `
-    <div class="row-gap" style="justify-content:space-between;">
-      <div class="muted-sm">参与聚合：<strong>${prof.source_count || 0}</strong> 个源 · 公共字段：<strong>${(prof.common_fields || []).length}</strong> 个 · 更新：${df.esc(df.time(prof.updated_at, true))}</div>
-      <button type="button" class="btn xs primary" onclick="rebuildDomainSchema('${df.esc(dom)}')">重新聚合沉淀</button>
-    </div>
-    ${srcs ? `<div class="row-gap" style="gap:4px;"><span class="muted-xs">贡献源：</span>${srcs}</div>` : ""}
-    <div class="df-card pane" style="flex:1;min-height:0;">
-      <div class="df-table-wrap">
-        <table class="df-table">
-          <thead><tr><th>规范字段</th><th>级别</th><th>类型</th><th>源覆盖</th><th>实测路径(蓝) / 静态别名(灰)</th></tr></thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      </div>
-    </div>`,
-    "min(780px, 92vw)"
-  );
-}
-
 async function openAggDrawer(domain) {
   aggState = { domain, page: 1, sourceId: "", q: "" };
   await loadAggDrawerPage(1);
@@ -896,9 +936,10 @@ async function openAggDrawer(domain) {
 async function loadAggDrawerPage(page = 1) {
   aggState.page = page;
   try {
+    const aggPageSize = getAggPageSize();
     const qs = new URLSearchParams({
       page: String(page),
-      page_size: String(AGG_PAGE_SIZE),
+      page_size: String(aggPageSize),
     });
     if (aggState.sourceId) qs.set("source_id", aggState.sourceId);
     if (aggState.q) qs.set("q", aggState.q);
@@ -926,7 +967,7 @@ async function loadAggDrawerPage(page = 1) {
             </tr>`
           )
           .join("")
-      : `<tr><td colspan="4">${df.empty("暂无已放行聚合记录", "仅 exit_code=0 的正式批次纳入聚合。", "layers")}</td></tr>`;
+      : `<tr><td colspan="4">${df.empty("暂无已放行聚合记录", "正常放行与带告警放行的正式批次均纳入聚合。", "layers")}</td></tr>`;
 
     df.drawer(
       "aggDrawer",
@@ -949,7 +990,7 @@ async function loadAggDrawerPage(page = 1) {
             <tbody>${rowsHtml}</tbody>
           </table>
         </div>
-        ${df.pager(data.total ?? data.total_records, data.page || 1, data.page_size || AGG_PAGE_SIZE, "loadAggDrawerPage", "条记录")}
+        ${df.pager(data.total ?? data.total_records, data.page || 1, data.page_size || aggPageSize, "loadAggDrawerPage", "条记录")}
       </div>`,
       "var(--df-size-report)"
     );
@@ -1015,7 +1056,12 @@ async function runSourceNow(sourceId) {
       method: "POST",
       body: JSON.stringify({ record_pagination_session: true }),
     });
-    df.toast(`${sourceId} 运行完成（退出码 ${res.exit_code}）`, res.exit_code !== 0);
+    df.toast(
+      res.exit_code === 2
+        ? `${sourceId} 采集完成（带告警放行，退出码 2）`
+        : `${sourceId} 运行完成（退出码 ${res.exit_code}）`,
+      res.exit_code === 3
+    );
     await refreshAll();
     selectedBatchId = res.run_id;
     switchView("inspector");
@@ -1072,7 +1118,8 @@ async function openBatchInInspector(runId) {
 
 async function loadBatchesPage(page = insBatchPage) {
   insBatchPage = page;
-  const qs = new URLSearchParams({ page: String(page), page_size: String(INS_BATCH_PAGE_SIZE) });
+  const batchPageSize = calcListPageSize("batchList", ".batch-item", 74, 5, "insBatch");
+  const qs = new URLSearchParams({ page: String(page), page_size: String(batchPageSize) });
   const src = df.el("insFilterSource")?.value || "";
   const ec = df.el("insFilterExit")?.value || "";
   if (src) qs.set("source_id", src);
@@ -1088,7 +1135,7 @@ async function loadBatchesPage(page = insBatchPage) {
     df.el("inspectorMetrics").innerHTML = df.metrics([
       ["总批次数", df.num(st.total_batches), "layers"],
       ["通过 (0)", df.num(st.ok_batches), "ok", "green"],
-      ["质量阻断 (2)", df.num(st.warn_batches), "warn", "amber"],
+      ["带告警放行 (2)", df.num(st.warn_batches), "warn", "amber"],
       ["执行失败 (3)", df.num(st.fail_batches), "warn", "red"],
       ["累计记录", df.num(st.total_records), "db", "blue"],
     ]);
@@ -1183,9 +1230,10 @@ async function loadBatchDetail(runId) {
 async function loadBatchRecordsPage(page = insRecPage) {
   if (!selectedBatchId) return;
   insRecPage = page;
+  const recPageSize = calcTablePageSize("insRecordsBody", 34, 6, "insRec");
   const qs = new URLSearchParams({
     page: String(page),
-    page_size: String(INS_REC_PAGE_SIZE),
+    page_size: String(recPageSize),
     anomalies_only: df.el("insRecAnomOnly")?.checked ? "1" : "0",
   });
   const q = df.el("insRecSearch")?.value.trim();
@@ -1260,7 +1308,12 @@ async function replayBatch(sourceId, runId) {
       method: "POST",
       body: JSON.stringify({ source_run_id: runId }),
     });
-    df.toast(`重放完成：${res.run_id} (退出码 ${res.exit_code})`, res.exit_code !== 0);
+    df.toast(
+      res.exit_code === 2
+        ? `重放完成：${res.run_id}（带告警放行，退出码 2）`
+        : `重放完成：${res.run_id} (退出码 ${res.exit_code})`,
+      res.exit_code === 3
+    );
     await loadBatchesPage(1);
     await loadBatchDetail(res.run_id);
   } catch (err) {
@@ -1470,9 +1523,10 @@ function renderSessions(sessions) {
   const countPill = df.el("wbSessCountPill");
   if (countPill) countPill.textContent = String(sessionsCache.length);
   if (!listEl || !pagerEl) return;
-  const totalPages = Math.max(1, Math.ceil(sessionsCache.length / WB_SESS_PAGE_SIZE));
+  const wbPageSize = calcListPageSize("wbSessionList", ".wb-sess-item", 56, 4, "wbSess");
+  const totalPages = Math.max(1, Math.ceil(sessionsCache.length / wbPageSize));
   wbSessionPage = Math.max(1, Math.min(wbSessionPage, totalPages));
-  const slice = sessionsCache.slice((wbSessionPage - 1) * WB_SESS_PAGE_SIZE, wbSessionPage * WB_SESS_PAGE_SIZE);
+  const slice = sessionsCache.slice((wbSessionPage - 1) * wbPageSize, wbSessionPage * wbPageSize);
   listEl.innerHTML = slice.length
     ? slice
         .map((s) => {
@@ -1489,7 +1543,7 @@ function renderSessions(sessions) {
         })
         .join("")
     : df.empty("暂无会话", "点击上方「新建会话」开始。", "bot");
-  pagerEl.innerHTML = df.pager(sessionsCache.length, wbSessionPage, WB_SESS_PAGE_SIZE, "setWbSessionPage", "个", true);
+  pagerEl.innerHTML = df.pager(sessionsCache.length, wbSessionPage, wbPageSize, "setWbSessionPage", "个", true);
 }
 function closeEventStream() {
   if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
@@ -1858,7 +1912,8 @@ async function openSession(sid, { keepStream = false } = {}) {
   }
   renderWorkbenchOrchSelector();
   renderTaskFields();
-  df.el("timelineProgress").textContent = s.progress_message || detail.target?.url || "";
+  const isLiveProg = s.status === "running" || s.status === "active" || s.status === "waiting_local_browser" || s.status === "awaiting_approval";
+  df.el("timelineProgress").textContent = (isLiveProg && s.progress_message) ? s.progress_message : (detail.target?.url || "");
   const tp = df.el("agentTargetPill");
   tp.classList.toggle("hidden", !s.source_id);
   if (s.source_id) tp.textContent = `${s.domain || "—"} / ${s.source_id}`;
@@ -1952,9 +2007,10 @@ function renderOrchList() {
     return true;
   });
   df.el("orchTotalPill").textContent = String(filtered.length);
-  const totalPages = Math.max(1, Math.ceil(filtered.length / ORCH_PAGE_SIZE));
+  const orchPageSize = calcListPageSize("orchList", ".orch-item", 62, 5, "orch");
+  const totalPages = Math.max(1, Math.ceil(filtered.length / orchPageSize));
   orchPage = Math.max(1, Math.min(orchPage, totalPages));
-  const slice = filtered.slice((orchPage - 1) * ORCH_PAGE_SIZE, orchPage * ORCH_PAGE_SIZE);
+  const slice = filtered.slice((orchPage - 1) * orchPageSize, orchPage * orchPageSize);
 
   listEl.innerHTML = slice.length
     ? slice
@@ -1969,7 +2025,7 @@ function renderOrchList() {
         )
         .join("")
     : df.empty("无匹配编排", "调整筛选或点击右上角「新建编排」。", "pair");
-  pagerEl.innerHTML = df.pager(filtered.length, orchPage, ORCH_PAGE_SIZE, "setOrchPage", "个", true);
+  pagerEl.innerHTML = df.pager(filtered.length, orchPage, orchPageSize, "setOrchPage", "个", true);
 }
 
 function selectOrch(orchId) {
@@ -2399,9 +2455,10 @@ function renderNodes() {
     return true;
   });
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / NODE_PAGE_SIZE));
+  const nodePageSize = calcTablePageSize("nodesTableBody", 50, 5, "nodes");
+  const totalPages = Math.max(1, Math.ceil(filtered.length / nodePageSize));
   nodePage = Math.max(1, Math.min(nodePage, totalPages));
-  const slice = filtered.slice((nodePage - 1) * NODE_PAGE_SIZE, nodePage * NODE_PAGE_SIZE);
+  const slice = filtered.slice((nodePage - 1) * nodePageSize, nodePage * nodePageSize);
 
   df.el("nodesTableBody").innerHTML = slice.length
     ? slice
@@ -2409,11 +2466,14 @@ function renderNodes() {
           const avCls = n.mode === "chain" ? "chain" : n.mode === "singbox" ? "relay" : "";
           const tag = n.mode === "chain" ? "CH" : n.mode === "singbox" ? "SB" : n.mode === "cdp" || n.mode === "local_cdp" ? "CR" : "ND";
           const addr = n.mode === "chain" ? `${n.relay_node_id} → ${n.exit_node_id}` : n.endpoint || n.server_hint || "—";
+          const caps = n.capabilities || [];
+          const capsHtml = caps.slice(0, 2).map((c) => `<span class="df-tag">${df.esc(c)}</span>`).join("")
+            + (caps.length > 2 ? `<span class="df-tag" title="${df.esc(caps.join(", "))}">+${caps.length - 2}</span>` : "");
           return `<tr>
-            <td><div class="row-gap" style="flex-wrap:nowrap;"><span class="node-avatar ${avCls}">${tag}</span><div><strong>${df.esc(n.name)}</strong><code class="df-id">${df.esc(n.node_id)}</code></div></div></td>
-            <td>${df.tag(n.mode)}${n.role ? " " + df.tag(n.role, "blue") : ""}</td>
-            <td class="muted-xs">${df.esc(addr)}</td>
-            <td><div class="row-gap">${(n.capabilities || []).map((c) => `<span class="df-tag">${df.esc(c)}</span>`).join("")}</div></td>
+            <td title="${df.esc(`${n.name} (${n.node_id})`)}"><div class="node-cell-main"><span class="node-avatar ${avCls}">${tag}</span><div class="node-cell-text"><strong>${df.esc(n.name)}</strong><code class="df-id">${df.esc(n.node_id)}</code></div></div></td>
+            <td><div class="node-mode-cell">${df.tag(n.mode)}${n.role ? df.tag(n.role, "blue") : ""}</div></td>
+            <td class="muted-xs" title="${df.esc(addr)}">${df.esc(addr)}</td>
+            <td title="${df.esc(caps.join(", "))}"><div class="node-caps-cell">${capsHtml}</div></td>
             <td class="num">${n.max_concurrency || 4}</td>
             <td>${n.enabled ? df.status("已启用", "green") : df.status("已停用")}</td>
             <td class="act">
@@ -2427,7 +2487,7 @@ function renderNodes() {
         .join("")
     : `<tr><td colspan="7">${df.empty("无匹配节点", "调整筛选条件或导入 sing-box 节点。", "node")}</td></tr>`;
 
-  df.el("nodesPager").innerHTML = df.pager(filtered.length, nodePage, NODE_PAGE_SIZE, "setNodePage", "个节点");
+  df.el("nodesPager").innerHTML = df.pager(filtered.length, nodePage, nodePageSize, "setNodePage", "个节点");
 }
 
 function openImportNodeDrawer() {
@@ -2506,8 +2566,8 @@ async function reloadSingbox() {
 function switchSvcTab(tab) {
   document.querySelectorAll("[data-svctab]").forEach((b) => b.classList.toggle("active", b.dataset.svctab === tab));
   for (const k of ["pg", "schedules", "history"]) df.el(`svc-tab-${k}`)?.classList.toggle("active", k === tab);
-  if (tab === "history") loadHistoryPage();
-  if (tab === "schedules") renderSchedules();
+  if (tab === "history") requestAnimationFrame(() => loadHistoryPage());
+  if (tab === "schedules") requestAnimationFrame(() => renderSchedules());
 }
 
 async function refreshDbStatus() {
@@ -2637,9 +2697,10 @@ async function syncLocalToPg() {
 function setSchPage(p) { schPage = p; renderSchedules(); }
 function renderSchedules() {
   const scheds = stateCache?.schedules || [];
-  const totalPages = Math.max(1, Math.ceil(scheds.length / SCH_PAGE_SIZE));
+  const schPageSize = calcTablePageSize("schedulesTableBody", 46, 5, "sch");
+  const totalPages = Math.max(1, Math.ceil(scheds.length / schPageSize));
   schPage = Math.max(1, Math.min(schPage, totalPages));
-  const slice = scheds.slice((schPage - 1) * SCH_PAGE_SIZE, schPage * SCH_PAGE_SIZE);
+  const slice = scheds.slice((schPage - 1) * schPageSize, schPage * schPageSize);
 
   df.el("schedulesTableBody").innerHTML = slice.length
     ? slice
@@ -2662,7 +2723,7 @@ function renderSchedules() {
         .join("")
     : `<tr><td colspan="7">${df.empty("暂无定时任务", "点击「新建定时任务」配置 5 字段 Cron。", "cal")}</td></tr>`;
 
-  df.el("schedulesPager").innerHTML = df.pager(scheds.length, schPage, SCH_PAGE_SIZE, "setSchPage", "个任务");
+  df.el("schedulesPager").innerHTML = df.pager(scheds.length, schPage, schPageSize, "setSchPage", "个任务");
 }
 
 function openNewScheduleDrawer(domain = "") {
@@ -2718,7 +2779,8 @@ function debounceHist() {
 }
 async function loadHistoryPage(page = histPage) {
   histPage = page;
-  const qs = new URLSearchParams({ page: String(page), page_size: String(HIST_PAGE_SIZE) });
+  const histPageSize = calcTablePageSize("historyTableBody", 39, 6, "hist");
+  const qs = new URLSearchParams({ page: String(page), page_size: String(histPageSize) });
   const src = df.el("histSourceFilter")?.value || "";
   const mode = df.el("histModeFilter")?.value || "";
   const ec = df.el("histExitFilter")?.value || "";
@@ -2770,6 +2832,40 @@ function setLlmPage(p) {
   llmPage = p;
   if (llmCache) renderLlmConfig(llmCache);
 }
+function getLlmPageSize() {
+  const grid = df.el("llmGrid");
+  if (!grid || grid.clientHeight < 120 || grid.clientWidth < 200) return llmLastPageSize || 9;
+  const cs = getComputedStyle(grid);
+  const colTracks = (cs.gridTemplateColumns || "").split(" ").filter((t) => t && t !== "none");
+  const cols = Math.max(1, colTracks.length || Math.floor((grid.clientWidth + 10) / 320));
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const gap = parseFloat(cs.rowGap) || 10;
+  const availH = Math.max(0, grid.clientHeight - padY);
+  const firstCard = grid.querySelector(".llm-card");
+  const cardH = firstCard && firstCard.offsetHeight > 80 ? firstCard.offsetHeight : 172;
+  const rows = Math.max(2, Math.floor((availH + gap) / (cardH + gap)));
+  return Math.max(cols * 2, cols * rows);
+}
+
+if (typeof ResizeObserver !== "undefined") {
+  const llmGridEl = df.el("llmGrid");
+  if (llmGridEl) {
+    let llmResizeRaf = 0;
+    new ResizeObserver(() => {
+      if (!llmCache || llmGridEl.clientHeight < 120) return;
+      if (llmResizeRaf) cancelAnimationFrame(llmResizeRaf);
+      llmResizeRaf = requestAnimationFrame(() => {
+        llmResizeRaf = 0;
+        const nextSize = getLlmPageSize();
+        if (nextSize !== llmLastPageSize) {
+          if (document.querySelector(".llm-card")) captureLlmDrafts();
+          renderLlmConfig(llmCache);
+        }
+      });
+    }).observe(llmGridEl);
+  }
+}
+
 function renderLlmConfig(llm) {
   llmCache = llm;
   const ctrlModel = llm?.roles?.controller?.model;
@@ -2784,30 +2880,40 @@ function renderLlmConfig(llm) {
   if ((llm.errors || []).length) errEl.textContent = "配置校验未通过：" + llm.errors.map((e) => `${e.role}.${e.field}`).join("、");
 
   const entries = Object.entries(llm.roles || {});
-  const totalPages = Math.max(1, Math.ceil(entries.length / LLM_PAGE_SIZE));
+  const pageSize = getLlmPageSize();
+  llmLastPageSize = pageSize;
+  adaptivePageSizes.llm = pageSize;
+  const totalPages = Math.max(1, Math.ceil(entries.length / pageSize));
   llmPage = Math.max(1, Math.min(llmPage, totalPages));
-  const slice = entries.slice((llmPage - 1) * LLM_PAGE_SIZE, llmPage * LLM_PAGE_SIZE);
+  const slice = entries.slice((llmPage - 1) * pageSize, llmPage * pageSize);
 
   df.el("llmGrid").innerHTML = slice
     .map(([role, r]) => {
       const d = llmDrafts[role] || {};
+      const titleTip = `${r.name} (${role})`;
+      const badgeTip = r.execution_mode === "local"
+        ? "本地确定性执行 · 零 LLM · 免配密钥"
+        : r.inherited_from
+          ? `自定义角色 · 继承 ${r.inherited_from}`
+          : "";
       return `<div class="llm-card" data-role="${df.esc(role)}">
-        <div class="row-gap" style="justify-content:space-between;">
-          <strong>${df.esc(r.name)} <span class="muted-xs">(${df.esc(role)})</span></strong>
-          <span class="row-gap">
-            ${r.custom ? df.tag(r.inherited_from ? `自定义 · 继承 ${r.inherited_from}` : "自定义", "blue") : ""}
-            ${r.execution_mode === "local" ? df.tag("本地确定性 · 零 LLM", "blue") : ""}
-            ${r.execution_mode === "local" ? df.status("免配密钥", "green") : r.configured ? df.status(r.inherited_from ? "已继承" : "就绪", "green") : r.optional ? df.status("可选", "amber") : df.status("缺项", "red")}
+        <div class="llm-card-head">
+          <strong class="llm-card-title" title="${df.esc(titleTip)}">${df.esc(r.name)} <span class="muted-xs">(${df.esc(role)})</span></strong>
+          <span class="llm-card-badges" ${badgeTip ? `title="${df.esc(badgeTip)}"` : ""}>
+            ${r.custom ? df.tag("自定义", "blue") : ""}
+            ${r.execution_mode === "local" ? df.status("本地 · 零 LLM", "green") : r.configured ? df.status(r.inherited_from ? "已继承" : "就绪", "green") : r.optional ? df.status("可选", "amber") : df.status("缺项", "red")}
           </span>
         </div>
-        <input type="text" data-field="base_url" value="${df.esc(d.base_url ?? r.base_url)}" placeholder="base_url" />
-        <input type="password" data-field="api_key" value="${df.esc(d.api_key || "")}" placeholder="api_key（当前：${df.esc(r.api_key_masked || "未填写")}）" />
-        <input type="text" data-field="model" value="${df.esc(d.model ?? r.model)}" placeholder="model" />
-        <input type="text" data-field="reasoning_effort" value="${df.esc(d.reasoning_effort ?? (r.reasoning_effort || ""))}" placeholder="reasoning_effort（可选）" />
+        <div class="llm-card-fields">
+          <input type="text" data-field="base_url" value="${df.esc(d.base_url ?? r.base_url)}" placeholder="base_url" />
+          <input type="password" data-field="api_key" value="${df.esc(d.api_key || "")}" placeholder="api_key（当前：${df.esc(r.api_key_masked || "未填写")}）" />
+          <input type="text" data-field="model" value="${df.esc(d.model ?? r.model)}" placeholder="model" />
+          <input type="text" data-field="reasoning_effort" value="${df.esc(d.reasoning_effort ?? (r.reasoning_effort || ""))}" placeholder="reasoning_effort（可选）" />
+        </div>
       </div>`;
     })
     .join("");
-  df.el("llmPager").innerHTML = df.pager(entries.length, llmPage, LLM_PAGE_SIZE, "setLlmPage", "个角色");
+  df.el("llmPager").innerHTML = df.pager(entries.length, llmPage, pageSize, "setLlmPage", "个角色");
 }
 
 df.el("saveLlmBtn")?.addEventListener("click", async () => {
@@ -2828,9 +2934,10 @@ function renderCustomAgents() {
   if (!tbody || !pager) return;
   const q = (df.el("customAgentSearch")?.value || "").trim().toLowerCase();
   const filtered = customAgentsCache.filter((a) => !q || `${a.role_id} ${a.name} ${a.description || ""}`.toLowerCase().includes(q));
-  const totalPages = Math.max(1, Math.ceil(filtered.length / CUSTOM_PAGE_SIZE));
+  const customPageSize = calcTablePageSize("customAgentsTableBody", 46, 5, "custom");
+  const totalPages = Math.max(1, Math.ceil(filtered.length / customPageSize));
   customAgentPage = Math.max(1, Math.min(customAgentPage, totalPages));
-  const slice = filtered.slice((customAgentPage - 1) * CUSTOM_PAGE_SIZE, customAgentPage * CUSTOM_PAGE_SIZE);
+  const slice = filtered.slice((customAgentPage - 1) * customPageSize, customAgentPage * customPageSize);
 
   tbody.innerHTML = slice.length
     ? slice
@@ -2857,7 +2964,7 @@ function renderCustomAgents() {
         })
         .join("")
     : `<tr><td colspan="7">${df.empty("暂无个性化 Agent", "点击右上角「+ 新建个性化 Agent」可套用模板快速创建。", "bot")}</td></tr>`;
-  pager.innerHTML = df.pager(filtered.length, customAgentPage, CUSTOM_PAGE_SIZE, "setCustomAgentPage", "个");
+  pager.innerHTML = df.pager(filtered.length, customAgentPage, customPageSize, "setCustomAgentPage", "个");
 }
 
 function applyCustomPreset(presetId) {
@@ -3026,9 +3133,10 @@ async function renderTemplates(useCache = false) {
     if (q && !`${t.name} ${summary}`.toLowerCase().includes(q)) return false;
     return true;
   });
-  const totalPages = Math.max(1, Math.ceil(filtered.length / TPL_PAGE_SIZE));
+  const tplPageSize = calcTablePageSize("templatesTableBody", 42, 5, "tpl");
+  const totalPages = Math.max(1, Math.ceil(filtered.length / tplPageSize));
   tplPage = Math.max(1, Math.min(tplPage, totalPages));
-  const slice = filtered.slice((tplPage - 1) * TPL_PAGE_SIZE, tplPage * TPL_PAGE_SIZE);
+  const slice = filtered.slice((tplPage - 1) * tplPageSize, tplPage * tplPageSize);
 
   df.el("templatesTableBody").innerHTML = slice.length
     ? slice
@@ -3044,10 +3152,47 @@ async function renderTemplates(useCache = false) {
         })
         .join("")
     : `<tr><td colspan="5">${df.empty("无匹配模板", "调整角色或搜索关键词。", "layers")}</td></tr>`;
-  df.el("templatesPager").innerHTML = df.pager(filtered.length, tplPage, TPL_PAGE_SIZE, "setTplPage", "个模板");
+  df.el("templatesPager").innerHTML = df.pager(filtered.length, tplPage, tplPageSize, "setTplPage", "个模板");
+}
+
+function initAdaptivePaginationObservers() {
+  if (typeof ResizeObserver === "undefined") return;
+  const observe = (el, key, computeFn, onChange, debounceMs = 0) => {
+    if (!el) return;
+    let rafId = 0;
+    let timer = null;
+    new ResizeObserver(() => {
+      if (el.clientHeight < 100) return;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const prev = adaptivePageSizes[key];
+        const next = computeFn();
+        if (next !== prev) {
+          if (debounceMs > 0) {
+            clearTimeout(timer);
+            timer = setTimeout(onChange, debounceMs);
+          } else {
+            onChange();
+          }
+        }
+      });
+    }).observe(el);
+  };
+  observe(df.el("nodesTableBody")?.closest(".df-table-wrap"), "nodes", () => calcTablePageSize("nodesTableBody", 50, 5, "nodes"), () => { if (stateCache) renderNodes(); });
+  observe(df.el("domainList"), "pipe", () => getPipePageSize(Math.max(1, df.el("domainList")?.querySelectorAll(".pipe-group:not(.folded)").length || 1)), () => { if (stateCache) renderPipelines(stateCache); });
+  observe(df.el("batchList"), "insBatch", () => calcListPageSize("batchList", ".batch-item", 74, 5, "insBatch"), () => loadBatchesPage(insBatchPage), 140);
+  observe(df.el("insRecordsBody")?.closest(".df-table-wrap"), "insRec", () => calcTablePageSize("insRecordsBody", 34, 6, "insRec"), () => { if (selectedBatchId) loadBatchRecordsPage(insRecPage); }, 140);
+  observe(df.el("wbSessionList"), "wbSess", () => calcListPageSize("wbSessionList", ".wb-sess-item", 56, 4, "wbSess"), () => renderSessions(sessionsCache));
+  observe(df.el("orchList"), "orch", () => calcListPageSize("orchList", ".orch-item", 62, 5, "orch"), () => renderOrchList());
+  observe(df.el("schedulesTableBody")?.closest(".df-table-wrap"), "sch", () => calcTablePageSize("schedulesTableBody", 46, 5, "sch"), () => renderSchedules());
+  observe(df.el("historyTableBody")?.closest(".df-table-wrap"), "hist", () => calcTablePageSize("historyTableBody", 39, 6, "hist"), () => loadHistoryPage(histPage), 140);
+  observe(df.el("customAgentsTableBody")?.closest(".df-table-wrap"), "custom", () => calcTablePageSize("customAgentsTableBody", 46, 5, "custom"), () => renderCustomAgents());
+  observe(df.el("templatesTableBody")?.closest(".df-table-wrap"), "tpl", () => calcTablePageSize("templatesTableBody", 42, 5, "tpl"), () => renderTemplates(true));
 }
 
 /* ---------------- Boot ---------------- */
 df.initTheme();
+initAdaptivePaginationObservers();
 renderTaskFields();
 refreshAll();

@@ -18,9 +18,34 @@ pip install -r requirements.txt
 # 2. 运行 A01–A20 全量本地验收测试（含模拟 HTTP 测试站与独立 CLI 实测）
 python scripts/run_acceptance.py
 
-# 3. 启动平台控制台与内置模拟站（默认 http://127.0.0.1:8765/）
-python scripts/start_server.py --host 0.0.0.0 --port 8765 --with-mock
+# 3. 启动平台控制台与内置模拟站（默认仅监听本机 http://127.0.0.1:8765/）
+python scripts/start_server.py --host 127.0.0.1 --port 8765 --with-mock
+
+# 如需对外网/局域网暴露，建议同时设置 API Token 鉴权
+# python scripts/start_server.py --host 0.0.0.0 --port 8765 --auth-token "<your-token>"
+# 或通过环境变量 PDL_API_TOKEN 注入
 ```
+
+## 测试与开发检查
+
+```bash
+# 仅使用标准库运行全量单元测试（无需额外安装 pytest）
+# PowerShell:
+$env:PYTHONPATH="src"; python -m unittest discover -s tests -p "test_*.py" -v
+# Bash:
+PYTHONPATH=src python -m unittest discover -s tests -p "test_*.py" -v
+
+# 安装开发依赖与可编辑包（包含 pytest / ruff）
+pip install -r requirements-dev.txt
+pip install -e .
+pytest -q
+ruff check src tests
+```
+
+## 环境与目录说明
+
+- **Windows 终端编码**：仓库源码、JSON 与 Markdown 文档统一使用 UTF-8（LF）。如在默认 GBK 终端查看中文输出出现乱码，请先执行 `chcp 65001` 并设置 `$env:PYTHONUTF8=1`。
+- **提示词权威位置**：根目录 `agents/{role}/system_prompt.md` 为运行时唯一权威来源；`docs/design/` 下的交接包仅作为只读归档参考。
 
 ## 模型渠道配置
 
@@ -30,3 +55,4 @@ python scripts/start_server.py --host 0.0.0.0 --port 8765 --with-mock
 
 - [架构与模块说明](docs/development/01-architecture.md)
 - [模型渠道配置与云端部署说明](docs/development/02-llm-and-deployment.md)
+- [运行产物目录与排障指南](docs/development/03-runtime-artifacts-and-troubleshooting.md)

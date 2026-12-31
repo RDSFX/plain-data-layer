@@ -88,28 +88,58 @@ BASE_TOOLS = [
         role=_prop("目标角色（省略则查当前角色）"),
         query=_prop("可选关键字过滤"),
     ),
+    _tool_schema(
+        "inspect_template",
+        "读取指定模板的完整配方（README.md、recipe.json、meta.json），了解参数骨架、踩坑提示与自检清单。",
+        required=("name",),
+        role=_prop("目标角色（省略则查当前角色）"),
+        kind=_prop("模板类型：basic 或 composite", enum=["basic", "composite"]),
+        name=_prop("模板名称（如 static_header_json_api、item_cursor_stream）"),
+        version=_prop("可选版本号（默认取最新版本）"),
+    ),
 ]
 
 PROBE_TOOLS = [
     _tool_schema(
         "http_probe",
-        "发起轻量 L0 HTTP GET/POST 探测，返回状态码、诊断分类、JSON 顶层键与正文预览。",
+        "发起轻量 L0/L1 HTTP GET/POST 探测（可选 bootstrap_url 先预热会话 Cookie），返回状态码、诊断分类、JSON 顶层键与正文预览。",
         required=("url",),
         url=_prop("目标 URL"),
         method=_prop("HTTP 方法：GET 或 POST（默认 GET）", enum=["GET", "POST"]),
         headers=_prop("可选请求头对象", "object"),
         body=_prop("可选 POST 请求体（JSON 对象或字符串）"),
+        bootstrap_url=_prop("可选：先 GET 该入口页预热会话 Cookie 后再请求目标 URL"),
+    ),
+    _tool_schema(
+        "search_page_scripts",
+        "扫描目标页面 HTML 与应用 JS 脚本（自动跳过 moment/jquery/vue 等第三方库），提取候选 API URL、静态应用请求头（如 x-app-id/x-version）及关键字上下文。",
+        required=("url",),
+        url=_prop("目标页面 URL"),
+        keywords=_prop("可选关键字列表（如 ['flash', 'get_flash_list', 'x-app-id']）", "array", items={"type": "string"}),
+        script_urls=_prop("可选额外要扫描的 JS URL 列表", "array", items={"type": "string"}),
+        max_scripts=_prop("最多扫描的应用脚本数量（默认 6，最大 8）", "integer"),
+    ),
+    _tool_schema(
+        "fetch_script_snippet",
+        "只读拉取目标 JS 脚本片段（支持按行列号或关键字定位，最多返回 2000 字符）。",
+        required=("script_url",),
+        script_url=_prop("外链 JS 脚本 URL"),
+        line=_prop("可选行号（1-based）", "integer"),
+        column=_prop("可选列号（1-based）", "integer"),
+        keyword=_prop("可选关键字（未传行列时按首次命中截取上下文）"),
+        radius=_prop("上下文字符半径（默认 600，最大 900）", "integer"),
     ),
     _tool_schema(
         "verify_two_pages",
-        "按候选 site_config 在隔离 HTTP 上下文实测第 1、2 页是否返回不重复 ID；通过后自动写入工单 out/plan.json（ready_for_build=true）。",
+        "按候选 site_config 在隔离 HTTP 上下文实测第 1、2 页是否返回不重复 ID（支持 page/offset_auto/offset_query/item_cursor/cursor/embedded_json/html_table 及顶层数组）；通过后自动写入工单 out/plan.json（ready_for_build=true）。",
         required=("site_config",),
         site_config=_prop(
-            "候选站点配置对象（含 base_url、page_endpoint、http_method、request_headers、request_body_template、page_param 或 offset_body_key、offset_step、items_path、total_path、item_id_field、csrf_handshake 等）",
+            "候选站点配置对象（含 base_url、page_endpoint、http_method、request_headers、request_body_template、page_param 或 offset_param/offset_body_key、items_path、total_path、item_id_field、pagination、csrf_handshake 等）",
             "object",
         ),
-        mapping_hint=_prop("可选字段映射线索对象（如 job_id/title/cities/require）", "object"),
-        ats_detected=_prop("可选站点类型标签（默认 react_verified_json_api）"),
+        mapping_hint=_prop("可选字段映射线索对象"),
+        ats_detected=_prop("可选站点类型标签（如 static_header_json_api / item_cursor_stream / js_data_script_feed）"),
+        template_ref=_prop("可选实际参考的模板引用（如 probe/composite/item_cursor_stream/v1）"),
     ),
     _tool_schema(
         "run_cdp_probe",
@@ -130,14 +160,45 @@ JS_REVERSE_TOOLS = [
         is_mokahr=_prop("是否 MokaHR 站点", "boolean"),
     ),
     _tool_schema(
+        "search_page_scripts",
+        "扫描目标页面 HTML 与应用 JS 脚本（自动跳过 moment/jquery/vue 等第三方库），提取候选 API URL、静态应用请求头（如 x-app-id/x-version）及关键字上下文。",
+        required=("url",),
+        url=_prop("目标页面 URL"),
+        keywords=_prop("可选关键字列表（如 ['flash', 'get_flash_list', 'x-app-id']）", "array", items={"type": "string"}),
+        script_urls=_prop("可选额外要扫描的 JS URL 列表", "array", items={"type": "string"}),
+        max_scripts=_prop("最多扫描的应用脚本数量（默认 6，最大 8）", "integer"),
+    ),
+    _tool_schema(
         "fetch_script_snippet",
-        "只读拉取目标 JS 脚本片段（支持按行列号或关键字定位，最多返回 2000 字符），用于定位加解密算法与密钥。",
+        "只读拉取目标 JS 脚本片段（支持按行列号或关键字定位，最多返回 2000 字符），用于定位接口定义、请求头或加解密算法与密钥。",
         required=("script_url",),
         script_url=_prop("外链 JS 脚本 URL"),
         line=_prop("可选行号（1-based）", "integer"),
         column=_prop("可选列号（1-based）", "integer"),
         keyword=_prop("可选关键字（未传行列时按首次命中截取上下文）"),
         radius=_prop("上下文字符半径（默认 600，最大 900）", "integer"),
+    ),
+    _tool_schema(
+        "http_probe",
+        "发起轻量 L0/L1 HTTP GET/POST 探测（可选 bootstrap_url 先预热会话 Cookie），验证从 JS 代码中发现的接口 URL 与请求头。",
+        required=("url",),
+        url=_prop("目标 URL"),
+        method=_prop("HTTP 方法：GET 或 POST（默认 GET）", enum=["GET", "POST"]),
+        headers=_prop("可选请求头对象", "object"),
+        body=_prop("可选 POST 请求体（JSON 对象或字符串）"),
+        bootstrap_url=_prop("可选：先 GET 该入口页预热会话 Cookie 后再请求目标 URL"),
+    ),
+    _tool_schema(
+        "verify_two_pages",
+        "按候选 site_config 在隔离 HTTP 上下文实测第 1、2 页是否返回不重复 ID（支持 page/offset_auto/offset_query/item_cursor/cursor/embedded_json/html_table 及顶层数组）；通过后自动写入工单 out/plan.json（ready_for_build=true）。",
+        required=("site_config",),
+        site_config=_prop(
+            "候选站点配置对象（含 base_url、page_endpoint、http_method、request_headers、request_body_template、page_param 或 offset_param/offset_body_key、items_path、total_path、item_id_field、pagination、csrf_handshake 等）",
+            "object",
+        ),
+        mapping_hint=_prop("可选字段映射线索对象"),
+        ats_detected=_prop("可选站点类型标签（如 static_header_json_api / item_cursor_stream / js_data_script_feed）"),
+        template_ref=_prop("可选实际参考的模板引用（如 probe/composite/item_cursor_stream/v1）"),
     ),
     _tool_schema(
         "test_offline_decrypt",
@@ -294,6 +355,23 @@ def _default_handoff_check(role: str, ticket: dict[str, Any], args: dict[str, An
         except Exception as exc:
             return False, f"out/plan.json 无法解析：{exc}"
 
+    elif role == "js_reverse":
+        dec_file = out_dir / "decrypt_report.json"
+        plan_file = out_dir / "plan.json"
+        if not dec_file.exists() and not plan_file.exists():
+            return False, "js_reverse 报 ok 前必须先产出 out/decrypt_report.json（密文逆向）或经 verify_two_pages 验证的 out/plan.json（JS 代码接口检索）。"
+        if plan_file.exists() and not dec_file.exists():
+            try:
+                plan = read_json(plan_file)
+                if not isinstance(plan, dict) or plan.get("ready_for_build") is not True:
+                    return False, "js_reverse 产出的 out/plan.json 必须满足 ready_for_build=true。"
+                if not isinstance(plan.get("site_config"), dict) or not plan.get("site_config"):
+                    return False, "out/plan.json 缺少非空 site_config，请先调用 verify_two_pages。"
+                if not (plan.get("first_ids") or []):
+                    return False, "out/plan.json 缺少非空 first_ids 双页实测证据，请先调用 verify_two_pages。"
+            except Exception as exc:
+                return False, f"out/plan.json 无法解析：{exc}"
+
     elif role == "repair":
         rep_file = out_dir / "repair_report.json"
         if not rep_file.exists():
@@ -359,9 +437,11 @@ class AgentToolExecutor:
             return tool_name in ("inspect_batch_anomalies", "inspect_record_raw", "run_offline_replay")
         if self.tool_profile == "minimal":
             return False
-        if tool_name in ("http_probe", "verify_two_pages", "run_cdp_probe"):
+        if tool_name == "run_cdp_probe":
             return self.role == "probe"
-        if tool_name in ("trace_js_decrypt", "fetch_script_snippet", "test_offline_decrypt"):
+        if tool_name in ("http_probe", "search_page_scripts", "verify_two_pages", "fetch_script_snippet"):
+            return self.role in ("probe", "js_reverse")
+        if tool_name in ("trace_js_decrypt", "test_offline_decrypt"):
             return self.role == "js_reverse"
         if tool_name in ("inspect_batch_anomalies", "inspect_record_raw", "run_offline_replay"):
             return self.role in ("clean", "repair")
@@ -434,11 +514,147 @@ class AgentToolExecutor:
 
             if name == "list_templates":
                 q_role = str(args.get("role") or self.role)
-                if q_role != self.role and self.role != "template_curator":
-                    return {"ok": False, "error": f"权限拒绝：角色 {self.role} 只能检索自身模板库。"}
+                allowed_roles = {self.role}
+                if self.role == "js_reverse":
+                    allowed_roles.add("probe")
+                if q_role not in allowed_roles and self.role != "template_curator":
+                    return {"ok": False, "error": f"权限拒绝：角色 {self.role} 只能检索自身授权模板库。"}
                 return {"ok": True, **self.templates.list_templates(q_role, query=str(args.get("query") or ""))}
 
+            if name == "inspect_template":
+                q_role = str(args.get("role") or self.role)
+                allowed_roles = {self.role}
+                if self.role == "js_reverse":
+                    allowed_roles.add("probe")
+                if q_role not in allowed_roles and self.role != "template_curator":
+                    return {"ok": False, "error": f"权限拒绝：角色 {self.role} 只能查看自身授权模板库。"}
+                t_name = str(args.get("name") or "").strip()
+                if not t_name:
+                    return {"ok": False, "error": "缺少模板 name。"}
+                pref_kind = str(args.get("kind") or "").strip()
+                kinds = [pref_kind] if pref_kind in ("basic", "composite") else ["composite", "basic"]
+                found_dir = None
+                found_kind = ""
+                for k in kinds:
+                    k_dir = self.root / "agents" / q_role / "templates" / k / t_name
+                    if k_dir.exists():
+                        ver = str(args.get("version") or "").strip()
+                        if ver and (k_dir / ver).exists():
+                            found_dir, found_kind = k_dir / ver, k
+                            break
+                        vers = sorted(p for p in k_dir.iterdir() if p.is_dir() and p.name.startswith("v"))
+                        if vers:
+                            found_dir, found_kind = vers[-1], k
+                            break
+                if not found_dir:
+                    return {"ok": False, "error": f"未找到模板 {q_role}/{t_name}"}
+                readme_txt = (found_dir / "README.md").read_text(encoding="utf-8") if (found_dir / "README.md").exists() else ""
+                meta_obj = read_json(found_dir / "meta.json") if (found_dir / "meta.json").exists() else {}
+                recipe_obj = read_json(found_dir / "recipe.json") if (found_dir / "recipe.json").exists() else None
+                return {
+                    "ok": True,
+                    "ref": f"{q_role}/{found_kind}/{t_name}/{found_dir.name}",
+                    "readme": readme_txt[:2000],
+                    "meta": meta_obj,
+                    "recipe": recipe_obj,
+                }
+
+            if name == "search_page_scripts" and self._has_tool_access("search_page_scripts"):
+                import re as _re
+                import time as _time
+                from urllib.parse import urljoin as _urljoin
+
+                target_url = str(args["url"])
+                kw_list = [str(k).strip() for k in (args.get("keywords") or []) if str(k).strip()][:8]
+                extra_scripts = [str(u).strip() for u in (args.get("script_urls") or []) if str(u).strip()]
+                max_scripts = max(1, min(8, int(args.get("max_scripts") or 6)))
+                t_deadline = _time.monotonic() + 18.0
+                hdrs_sp = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/javascript,*/*;q=0.8",
+                    "Referer": target_url,
+                }
+                handlers_sp = []
+                if self.proxy_url:
+                    handlers_sp.append(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
+                opener_sp = urllib.request.build_opener(*handlers_sp)
+
+                def _fetch_txt(u: str, cap: int = 1_500_000) -> str:
+                    rq = urllib.request.Request(u, headers=hdrs_sp, method="GET")
+                    with opener_sp.open(rq, timeout=6.0) as rr:
+                        return rr.read(cap).decode("utf-8", errors="replace")
+
+                try:
+                    html_txt = _fetch_txt(target_url, cap=1_000_000)
+                except Exception as exc:
+                    return {"ok": False, "error": f"拉取页面 HTML 失败：{exc}"}
+
+                vendor_skip = ("moment", "jquery", "vue", "react", "lodash", "echarts", "lottie", "gtag", "baidu", "analytics", "polyfill", "swiper", "sentry")
+                discovered_scripts: list[str] = list(extra_scripts)
+                for m_sc in _re.finditer(r'<script[^>]+src=["\']([^"\']+)["\']', html_txt, flags=_re.I):
+                    su = _urljoin(target_url, m_sc.group(1).strip())
+                    low_su = su.lower()
+                    if any(v in low_su for v in vendor_skip):
+                        continue
+                    if su not in discovered_scripts:
+                        discovered_scripts.append(su)
+                # Prefer app/api/flash/news/index scripts first
+                priority_toks = ("flash", "news", "newest", "index", "app", "main", "api", "data")
+                discovered_scripts.sort(key=lambda u: (0 if any(t in u.lower() for t in priority_toks) else 1, len(u)))
+
+                api_re = _re.compile(r"https?://[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?")
+                hdr_re = _re.compile(r"(x-app-id|x-version|handleerror|pa-accept-language|x-csrf-token|x-xsrf-token|app-id)", flags=_re.I)
+                api_tokens = ("api", "flash", "news", "newest", "list", "search", "query", "feed", "get_", "article", "job", "position", "quote", "stock", "/v1/", "/v2/")
+                found_apis: list[str] = []
+                header_clues: list[dict[str, str]] = []
+                kw_hits: list[dict[str, str]] = []
+                scanned: list[str] = []
+
+                def _scan_blob(src_label: str, blob: str) -> None:
+                    for am in api_re.finditer(blob):
+                        cand_u = am.group(0).rstrip("',\"`);)}")
+                        low_cu = cand_u.lower()
+                        if any(skip in low_cu for skip in (".png", ".jpg", ".css", ".svg", ".woff", ".ico", "w3.org", "schemas.", "gstatic", "googleapis")):
+                            continue
+                        if any(t in low_cu for t in api_tokens) or any(k.lower() in low_cu for k in kw_list):
+                            if cand_u not in found_apis and len(found_apis) < 40:
+                                found_apis.append(cand_u[:220])
+                    for hm in hdr_re.finditer(blob):
+                        if len(header_clues) >= 16:
+                            break
+                        s_i = max(0, hm.start() - 40)
+                        e_i = min(len(blob), hm.end() + 100)
+                        header_clues.append({"source": src_label, "header": hm.group(1), "context": blob[s_i:e_i].replace("\n", " ")[:180]})
+                    for kw in kw_list:
+                        low_kw = kw.lower()
+                        pos = blob.lower().find(low_kw)
+                        if pos >= 0 and len(kw_hits) < 20:
+                            s_i = max(0, pos - 80)
+                            e_i = min(len(blob), pos + len(kw) + 120)
+                            kw_hits.append({"source": src_label, "keyword": kw, "snippet": blob[s_i:e_i].replace("\n", " ")[:240]})
+
+                _scan_blob("html", html_txt)
+                for su in discovered_scripts[:max_scripts]:
+                    if _time.monotonic() >= t_deadline:
+                        break
+                    try:
+                        sc_txt = _fetch_txt(su, cap=1_500_000)
+                        scanned.append(su)
+                        _scan_blob(su.split("/")[-1][:40], sc_txt)
+                    except Exception:
+                        continue
+
+                return {
+                    "ok": True,
+                    "scanned_scripts": scanned,
+                    "total_candidate_scripts": len(discovered_scripts),
+                    "candidate_api_urls": found_apis,
+                    "header_clues": header_clues,
+                    "keyword_hits": kw_hits,
+                }
+
             if name == "http_probe" and self._has_tool_access("http_probe"):
+                import http.cookiejar as _cj_mod
                 url = str(args["url"])
                 method = str(args.get("method") or "GET").upper()
                 hdrs = {
@@ -458,11 +674,24 @@ class AgentToolExecutor:
                             hdrs["Content-Type"] = "application/json"
                     else:
                         data_bytes = str(raw_body).encode("utf-8")
-                req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method)
                 handlers = []
                 if self.proxy_url:
                     handlers.append(urllib.request.ProxyHandler({"http": self.proxy_url, "https": self.proxy_url}))
+                cj_probe = _cj_mod.CookieJar()
+                bootstrap_url = str(args.get("bootstrap_url") or "").strip()
+                if bootstrap_url:
+                    handlers.append(urllib.request.HTTPCookieProcessor(cj_probe))
                 opener = urllib.request.build_opener(*handlers)
+                cookie_names: list[str] = []
+                if bootstrap_url:
+                    try:
+                        b_req = urllib.request.Request(bootstrap_url, headers={"User-Agent": hdrs["User-Agent"]}, method="GET")
+                        with opener.open(b_req, timeout=8.0) as _br:
+                            _br.read(4096)
+                        cookie_names = [ck.name for ck in cj_probe]
+                    except Exception:
+                        pass
+                req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method)
                 try:
                     with opener.open(req, timeout=12.0) as resp:
                         st = getattr(resp, "status", 200)
@@ -475,20 +704,22 @@ class AgentToolExecutor:
                 diag = classify_http_response(st, body, ctype)
                 top_keys: list[str] = []
                 is_jp = is_jsonp_text(body)
-                if "json" in ctype.lower() or "javascript" in ctype.lower() or body.lstrip().startswith("{") or is_jp:
+                if "json" in ctype.lower() or "javascript" in ctype.lower() or body.lstrip().startswith(("{", "[")) or is_jp:
                     try:
                         parsed = parse_json_or_jsonp(body)
                         if isinstance(parsed, dict):
                             top_keys = list(parsed.keys())
+                        elif isinstance(parsed, list):
+                            top_keys = [f"[array:{len(parsed)}]"]
                     except Exception:
                         pass
-                return {"ok": True, "method": method, "status": st, "content_type": ctype, "is_jsonp": is_jp, "diagnostic": diag, "body_length": len(body), "json_top_keys": top_keys, "preview": body[:1800]}
+                return {"ok": True, "method": method, "status": st, "content_type": ctype, "is_jsonp": is_jp, "cookie_names": cookie_names, "diagnostic": diag, "body_length": len(body), "json_top_keys": top_keys, "preview": body[:1800]}
 
             if name == "verify_two_pages" and self._has_tool_access("verify_two_pages"):
                 import copy as _copy
                 import http.cookiejar
                 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
-                from ..runner.cdp_runtime import sniff_fields_with_domain_hints
+                from ..runner.cdp_runtime import infer_mapping_from_sample
 
                 def get_by_path(obj: Any, path: str) -> Any:
                     if not path:
@@ -634,13 +865,30 @@ class AgentToolExecutor:
                     items1 = []
 
                 single_page_mode = (pag_mode == "page" and pag_cfg.get("pages") == [1]) or first_fmt in ("html_table", "embedded_json")
-                if pag_mode == "cursor":
+                if pag_mode == "item_cursor":
+                    c_field = str(pag_cfg.get("cursor_source_field") or "time")
+                    direction = str(pag_cfg.get("direction") or "older").lower()
+                    selector = str(pag_cfg.get("cursor_selector") or ("min" if direction == "older" else "last")).lower()
+                    c_vals = [str(v).strip() for it in items1 if isinstance(it, dict) and (v := get_by_path(it, c_field)) is not None and str(v).strip()]
+                    next_cur = (min(c_vals) if selector == "min" else (max(c_vals) if selector == "max" else c_vals[-1])) if c_vals else None
+                    if next_cur:
+                        if not (sc.get("cursor_param") or pag_cfg.get("cursor_param") or sc.get("cursor_body_key") or pag_cfg.get("cursor_body_key")):
+                            sc["cursor_param"] = "max_time"
+                        sc.setdefault("cursor_param", pag_cfg.get("cursor_param") or "max_time")
+                        st2, d2 = _fetch_page(2, cursor_val=next_cur)
+                    else:
+                        st2, d2 = st1, {}
+                elif pag_mode == "cursor":
                     next_path = str(sc.get("next_path") or "next")
                     next_cur = get_by_path(d1, next_path)
                     if next_cur is not None and str(next_cur).strip():
                         st2, d2 = _fetch_page(2, cursor_val=next_cur)
                     else:
                         st2, d2 = st1, {}
+                elif pag_mode == "offset_query":
+                    sc.setdefault("offset_param", pag_cfg.get("offset_param") or "skip")
+                    sc.setdefault("offset_step", int(pag_cfg.get("offset_step") or sc.get("offset_step") or 20))
+                    st2, d2 = _fetch_page(2)
                 elif single_page_mode and not (sc.get("page_param") or sc.get("page_body_key") or sc.get("offset_param") or sc.get("offset_body_key")):
                     st2, d2 = st1, {}
                 else:
@@ -682,12 +930,19 @@ class AgentToolExecutor:
                 sc.setdefault("details_required", False)
                 sc.setdefault("pagination", {"mode": "page", "pages": [1]} if (single_page_complete and not new_p2_ids) else {"mode": pag_mode or "offset_auto", "max_pages": 200})
                 sc.setdefault("retry_timeout", 1)
-                final_mapping = args.get("mapping_hint") or {}
+                raw_mh = args.get("mapping_hint")
+                if isinstance(raw_mh, str):
+                    try:
+                        parsed_mh = json.loads(raw_mh)
+                        raw_mh = parsed_mh if isinstance(parsed_mh, dict) else None
+                    except Exception:
+                        raw_mh = None
+                final_mapping = raw_mh if (isinstance(raw_mh, dict) and raw_mh and all(isinstance(v, dict) for v in raw_mh.values())) else {}
                 inferred_fields = None
                 if not final_mapping and items1:
-                    sn = sniff_fields_with_domain_hints(items1[0], items1, domain=str(args.get("domain") or "general"))
-                    final_mapping = sn["mapping_hint"]
-                    inferred_fields = sn["inferred_fields"]
+                    inf = infer_mapping_from_sample(items1[0], items1, domain=str(args.get("domain") or "general"))
+                    final_mapping = inf["mapping_hint"]
+                    inferred_fields = inf["inferred_fields"]
                 plan = {
                     "ok": True,
                     "ready_for_build": True,
@@ -698,7 +953,7 @@ class AgentToolExecutor:
                     "ats_detected": str(args.get("ats_detected") or "react_verified_json_api"),
                     "runtime_levels": {"list": used_level, "detail": "inline_in_list"},
                     "required_capabilities": ["http", "http_session"] if used_level == "L1" else ["http"],
-                    "templates_used": ["probe/composite/page_json_api/v1"],
+                    "templates_used": [str(args.get("template_ref") or "probe/composite/page_json_api/v1")],
                     "first_ids": ids1[:5],
                     "second_ids": ids2[:5],
                     "unique_2pages_count": len(dict.fromkeys(ids1 + ids2)),
@@ -712,6 +967,7 @@ class AgentToolExecutor:
                     "site_config": sc,
                     "mapping_hint": final_mapping,
                     "unresolved_limitations": [],
+                    **({"recovered_by": "js_reverse", "js_reverse_endpoint_discovered": True} if self.role == "js_reverse" else {}),
                 }
                 write_json(self.out_dir / "plan.json", plan)
                 return {
@@ -980,12 +1236,13 @@ def run_agent_tool_loop(
     user_task_message: str,
     llm_cfg: dict[str, Any] | None = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
-    max_steps: int = 12,
+    max_steps: int | None = None,
     proxy_url: str | None = None,
     tool_profile: str | None = None,
     handoff_checker: Callable[[str, dict[str, Any], dict[str, Any]], tuple[bool, str]] | None = None,
 ) -> dict[str, Any]:
     """Drive a bounded multi-step OpenAI-compatible ReAct tool loop with full event logging."""
+    resolved_max_steps = max(1, int(max_steps if max_steps is not None else ((llm_cfg or {}).get("max_steps") or 24)))
     tools = get_tools_for_role(role, tool_profile=tool_profile)
     sys_prompt = build_runtime_system_prompt(role, prompt_text, ticket, available_tools=tools)
     executor = AgentToolExecutor(
@@ -1016,7 +1273,7 @@ def run_agent_tool_loop(
     )
 
     tool_trace: list[dict[str, Any]] = []
-    for step in range(1, max_steps + 1):
+    for step in range(1, resolved_max_steps + 1):
         resp = caller(messages=messages, tools=tools)
         msg = (resp.get("choices") or [{}])[0].get("message") or {}
         tool_calls = msg.get("tool_calls") or []
@@ -1031,7 +1288,7 @@ def run_agent_tool_loop(
 
         if not tool_calls:
             # If the model responded without calling finish_task, prompt it once to conclude properly
-            if step == max_steps:
+            if step == resolved_max_steps:
                 return {
                     "completed": False,
                     "steps": step,
@@ -1110,11 +1367,11 @@ def run_agent_tool_loop(
 
     return {
         "completed": False,
-        "steps": max_steps,
+        "steps": resolved_max_steps,
         "tool_trace": tool_trace,
         "finish": {
             "status": "blocked",
-            "decision": f"达到最大步数上限（{max_steps}）未完成交接。",
+            "decision": f"达到最大步数上限（{resolved_max_steps}）未完成交接。",
             "basis": f"共执行 {len(tool_trace)} 次工具调用。",
         },
     }

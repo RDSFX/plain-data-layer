@@ -1,6 +1,6 @@
 {
   "role": "js_reverse",
-  "active_version": "v3",
+  "active_version": "v4",
   "versions": [
     {
       "version": "v1",
@@ -25,6 +25,14 @@
       "updated_by": "designer",
       "updated_at": "2026-12-31T00:39:02.789Z",
       "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
+    },
+    {
+      "version": "v4",
+      "file": "v4.md",
+      "sha256": "362ab6210048a16b0b542ed1480787db4855b635bae5e065832b29d4ed6703b2",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T08:22:02.796Z",
+      "note": "Add JS-code-level endpoint discovery alongside cipher reverse engineering"
     }
   ]
 }

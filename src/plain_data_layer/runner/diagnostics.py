@@ -31,21 +31,52 @@ _SIGNAL_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 
+# Strict interstitial/block titles checked for large full HTTP 200 webpages so navbar links like "请登录" do not false-trigger.
+_INTERSTITIAL_TITLE_SIGNALS: list[tuple[str, tuple[str, ...]]] = [
+    ("human_verification", ("just a moment", "verify you are human", "attention required", "captcha", "人机验证", "安全验证")),
+    ("access_denied", ("access denied", "403 forbidden", "访问被拒绝")),
+    ("authentication_required", ("sign in", "log in", "login", "请登录", "请先登录", "用户登录")),
+]
+
+
 def classify_http_response(http_status: int | None, body: str = "", content_type: str = "") -> dict[str, Any]:
     """Classify an HTTP response into structured error category and matched literal signal."""
+    raw_stripped = (body or "").strip()
+    raw_len = len(raw_stripped)
     snippet = (body or "")[:16384]
     low = snippet.lower()
+    ct_low = (content_type or "").split(";", 1)[0].strip().lower()
+    is_json_like = snippet.lstrip().startswith(("{", "[")) or "json" in ct_low
+    is_full_webpage = (
+        http_status == 200
+        and not is_json_like
+        and raw_len >= 1500
+        and ("html" in ct_low or "<html" in low or "<!doctype" in low or ct_low in ("", "text/plain"))
+    )
 
     matched_category: str | None = None
     matched_literal: str | None = None
-    for category, phrases in _SIGNAL_PATTERNS:
-        for phrase in phrases:
-            if phrase in low:
-                matched_category = category
-                matched_literal = phrase
+    if is_full_webpage:
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", snippet, flags=re.I | re.S)
+        if title_m:
+            title_low = re.sub(r"\s+", " ", title_m.group(1)).strip().lower()
+            for category, phrases in _INTERSTITIAL_TITLE_SIGNALS:
+                for phrase in phrases:
+                    if phrase in title_low:
+                        matched_category = category
+                        matched_literal = phrase
+                        break
+                if matched_category:
+                    break
+    else:
+        for category, phrases in _SIGNAL_PATTERNS:
+            for phrase in phrases:
+                if phrase in low:
+                    matched_category = category
+                    matched_literal = phrase
+                    break
+            if matched_category:
                 break
-        if matched_category:
-            break
 
     # Extract optional JSON error code/message safely (bounded length)
     biz_code = None

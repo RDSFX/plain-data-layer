@@ -1,0 +1,12 @@
+{
+  "name": "static_header_json_api",
+  "role": "probe",
+  "kind": "composite",
+  "version": "v1",
+  "summary": "L0 静态请求头公开 JSON 接口探测组合模板（免 Cookie、免浏览器；覆盖 x-app-id/x-version/language/source 等应用头与 502 空体诊断）。",
+  "origin": "泛化自 docs/example/0-collect/{jin10_news,coinmeta_news,panews_news,techflow_news,xiaomi_jobs,citicbank_jobs,tencent_jobs}",
+  "depends_on": [],
+  "last_test": {
+    "passed": true
+  }
+}

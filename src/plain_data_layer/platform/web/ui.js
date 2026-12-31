@@ -133,9 +133,17 @@ const df = {
   },
 
   async api(path, opts = {}) {
+    const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+    if (!hasAuth) {
+      try {
+        const token = (localStorage.getItem("pdl-api-token") || "").trim();
+        if (token) headers.Authorization = `Bearer ${token}`;
+      } catch {}
+    }
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
+      headers,
     });
     const text = await res.text();
     let data = {};

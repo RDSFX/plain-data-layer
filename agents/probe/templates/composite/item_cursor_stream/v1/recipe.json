@@ -1,0 +1,44 @@
+{
+  "strategy_id": "item_cursor_stream",
+  "when_to_use": "接口不支持 page/offset 页码，而是通过上一页某字段（如 time、publishTime、id）作为下一轮 query/body 游标（如 max_time、before）向更早或更新方向推进。",
+  "required_params": [
+    "base_url",
+    "page_endpoint",
+    "items_path",
+    "item_id_field",
+    "cursor_param",
+    "cursor_source_field"
+  ],
+  "site_config_skeleton": {
+    "base_url": "https://flash-api.example.com",
+    "http_method": "GET",
+    "first_page_format": "json",
+    "page_endpoint": "/get_flash_list?channel=-8200",
+    "request_headers": {
+      "Accept": "application/json",
+      "Referer": "https://www.example.com/"
+    },
+    "items_path": "data",
+    "total_path": "total",
+    "item_id_field": "id",
+    "details_required": false,
+    "request_delay_min_ms": 900,
+    "request_delay_max_ms": 1800,
+    "pagination": {
+      "mode": "item_cursor",
+      "cursor_param": "max_time",
+      "cursor_source_field": "time",
+      "cursor_selector": "min",
+      "direction": "older",
+      "max_pages": 5
+    }
+  },
+  "gotchas": [
+    "部分接口传入记录 id 会被静默忽略并重复返回第 1 页；必须实测确认推进游标的字段（通常是格式化时间字符串或雪花 ID）。",
+    "动态流务必保持串行（concurrency=1）并带 900-1800ms 随机抖动，禁止高频扫底。"
+  ],
+  "verify_checklist": [
+    "第 2 页游标由第 1 页实测响应提取（严禁猜测）。",
+    "第 2 页 ID 与第 1 页不重复，且游标严格向 direction 方向推进。"
+  ]
+}

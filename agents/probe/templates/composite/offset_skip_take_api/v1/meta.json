@@ -1,0 +1,12 @@
+{
+  "name": "offset_skip_take_api",
+  "role": "probe",
+  "kind": "composite",
+  "version": "v1",
+  "summary": "GET offset/limit（如 skip/take、offset/limit）分页与可选详情补全模板。",
+  "origin": "泛化自 docs/example/0-collect/{panews_news,techflow_news,coinmeta_news}",
+  "depends_on": [],
+  "last_test": {
+    "passed": true
+  }
+}

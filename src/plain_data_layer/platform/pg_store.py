@@ -445,6 +445,13 @@ class PostgresStore:
     def connected(self) -> bool:
         return self._connected
 
+    def record_error(self, context: str, exc: Exception) -> str:
+        detail = str(exc).strip().splitlines()[0] if str(exc) else exc.__class__.__name__
+        msg = f"{context}: {detail}"
+        self._last_error = msg
+        self._last_checked_at = _now_iso()
+        return msg
+
     def effective_dsn(self) -> tuple[str | None, str]:
         if not self._enabled_flag:
             return None, "disabled"

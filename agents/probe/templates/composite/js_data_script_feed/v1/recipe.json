@@ -1,0 +1,31 @@
+{
+  "strategy_id": "js_data_script_feed",
+  "when_to_use": "站点通过 CDN `.js` 文件直接下发 `var newest = [...]` / `window.DATA = {...}` 或 `callback({...})` JSONP 实时快照，适合做高频轻量首屏抓取。",
+  "required_params": [
+    "base_url",
+    "page_endpoint",
+    "item_id_field"
+  ],
+  "site_config_skeleton": {
+    "base_url": "https://www.example.com",
+    "http_method": "GET",
+    "first_page_format": "json",
+    "page_endpoint": "/flash_newest.js",
+    "items_path": "items",
+    "item_id_field": "id",
+    "details_required": false,
+    "pagination": {
+      "mode": "page",
+      "pages": [
+        1
+      ]
+    }
+  },
+  "gotchas": [
+    "顶层为 JSON 数组（如 `var newest = [...]`）时，runner 会自动包装为 `{\"items\": [...]}`，items_path 填 `items`。",
+    "此类静态脚本通常仅含最新一批快照（单页），若需历史翻页请同时排查同站 REST 游标接口。"
+  ],
+  "verify_checklist": [
+    "http_probe 返回 HTTP 200 且响应包含非空目标业务记录。"
+  ]
+}

@@ -18,6 +18,24 @@ def _strip_html_text(text: str) -> str:
     return "\n".join(ln for ln in lines if ln).strip()
 
 
+_BRACKET_TITLE_RE = re.compile(r"^【([^】]{2,80})】")
+_FIRST_SENTENCE_RE = re.compile(r"^(.{4,38}?[。！？!?；;])")
+
+
+def _derive_title_from_text(text: str, max_len: int = 40) -> str:
+    """Derive a concise headline from flash/bulletin body text (pure stdlib)."""
+    s = _strip_html_text(str(text or "")) if "<" in str(text or "") else str(text or "").strip()
+    if not s:
+        return ""
+    m = _BRACKET_TITLE_RE.match(s)
+    if m:
+        return m.group(1).strip()
+    m2 = _FIRST_SENTENCE_RE.match(s)
+    if m2:
+        return m2.group(1).strip()
+    return s[:max_len].strip()
+
+
 def _is_missing_value(val: Any) -> bool:
     if val is None:
         return True
@@ -286,6 +304,33 @@ def run_clean(
                     if found:
                         chosen_payload = fb_payload
                         chosen_loc = fb_loc
+
+            # Generalized fallback chain (e.g. data.title -> data.vip_title -> data.name)
+            fb_paths = rule.get("fallback_paths")
+            if (not found or _is_missing_value(raw_val)) and isinstance(fb_paths, list) and chosen_payload is not None:
+                for fp in fb_paths:
+                    fp_s = str(fp or "").strip()
+                    if not fp_s:
+                        continue
+                    f_ok, f_val = read_dotted_path(chosen_payload, fp_s)
+                    if f_ok and not _is_missing_value(f_val):
+                        found, raw_val, path = True, f_val, fp_s
+                        break
+
+            # Optional title derivation from body content (e.g. leading 【...】 or first sentence <= 40 chars)
+            derive_src = rule.get("derive_title_from")
+            if (not found or _is_missing_value(raw_val)) and derive_src and chosen_payload is not None:
+                d_paths = derive_src if isinstance(derive_src, list) else [derive_src]
+                for dp in d_paths:
+                    dp_s = str(dp or "").strip()
+                    if not dp_s:
+                        continue
+                    d_ok, d_val = read_dotted_path(chosen_payload, dp_s)
+                    if d_ok and not _is_missing_value(d_val):
+                        derived = _derive_title_from_text(str(d_val), max_len=int(rule.get("max_len") or 40))
+                        if derived:
+                            found, raw_val, path = True, derived, f"{dp_s} (derived)"
+                            break
 
             if not found:
                 # Path did not match in raw payload!

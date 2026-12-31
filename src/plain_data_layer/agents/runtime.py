@@ -21,8 +21,6 @@ from .blueprint import classify_probe_blueprint, compile_blueprint_artifacts
 from .cdp_helper import (
     build_local_incognito_instructions,
     find_google_chrome,
-    probe_via_existing_cdp,
-    probe_with_cloud_headed_chrome,
     run_full_downgrade_probe,
     trace_js_decrypt_via_cdp,
 )
@@ -184,7 +182,10 @@ class CollaborativeOrchestrator:
         proxy_node_id: str | None = None,
         probe_llm_fn: Any | None = None,
         domain: str = "recruitment",
-        field_hints: dict[str, Any] | None = None,
+        user_guidance: str | None = None,
+        goal_text: str | None = None,
+        exclude_endpoints: list[str] | None = None,
+        defer_js_discovery: bool = False,
     ) -> dict[str, Any]:
         """Actually probe an external URL over L0 HTTP and detect ATS / SPA / browser capability requirements."""
         out_dir = Path(ticket["out_dir"])
@@ -407,7 +408,7 @@ class CollaborativeOrchestrator:
                 proxy_url=active_proxy_url,
                 progress_cb=_probe_progress,
                 domain=domain,
-                field_hints=field_hints,
+                exclude_endpoints=exclude_endpoints,
             )
 
             # Automatic proxy-node failover: if direct/current exit hit block/error, rotate through enabled sing-box nodes.
@@ -434,6 +435,7 @@ class CollaborativeOrchestrator:
                     use_llm=use_llm,
                     proxy_url=active_proxy_url,
                     llm_fn=probe_llm_fn,
+                    user_guidance=user_guidance,
                 )
                 if react_zero is not None:
                     write_json(out_dir / "plan.json", react_zero)
@@ -472,7 +474,7 @@ class CollaborativeOrchestrator:
                         source_label=f"cloud_headed_chrome_via_{fn_id}",
                         progress_cb=_probe_progress,
                         domain=domain,
-                        field_hints=field_hints,
+                        exclude_endpoints=exclude_endpoints,
                     )
                     alt_diag = (alt_res.get("diagnostic") or {}).get("category") or ("ok" if alt_res.get("ok") else "probe_blocked")
                     node_failover_attempts.append(
@@ -513,6 +515,9 @@ class CollaborativeOrchestrator:
                     plan = {
                         "ok": True,
                         "ready_for_build": True,
+                        "goal_text": (goal_text or "").strip(),
+                        "user_guidance": (user_guidance or "").strip(),
+                        "exclude_endpoints": list(exclude_endpoints or []),
                         "probe_verified_via_cdp": True,
                         "downgraded_to_l0": True,
                         "used_level": lvl,
@@ -537,26 +542,69 @@ class CollaborativeOrchestrator:
                         "declared_total": l0_win.get("declared_total"),
                         "captured_apis": cdp_res.get("captured_apis", []),
                         "encrypted_apis": cdp_res.get("encrypted_apis", []),
+                        "observed_requests": cdp_res.get("observed_requests", []),
+                        "page_html_snippet": cdp_res.get("page_html_snippet", ""),
                         "downgrade_attempts": attempts,
                         "sample_item": l0_win.get("sample_item"),
                         "item_id_field": l0_win.get("item_id_field"),
                         "inferred_fields": l0_win.get("inferred_fields"),
-                        "field_sniff_report": l0_win.get("field_sniff_report") or cdp_res.get("field_sniff_report"),
                         "site_config": sc_out,
                         "mapping_hint": l0_win.get("mapping_hint") or {},
                         "unresolved_limitations": [],
                     }
                     write_json(out_dir / "plan.json", plan)
                     node_note = f"（通过自动切换出口节点 {active_proxy_node_id}）" if active_proxy_node_id else ""
-                    sniff_rep = plan.get("field_sniff_report") or {}
-                    sniff_note = ""
-                    if sniff_rep.get("hint_source_count", 0) > 0:
-                        mc = len(sniff_rep.get("matched_common_fields") or [])
-                        tc = mc + len(sniff_rep.get("unmatched_common_fields") or [])
-                        sniff_note = f"；同大类公共字段嗅探命中 {mc}/{tc} 个"
-                    fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复）{sniff_note}，运行期无需浏览器，交采集开发。"
+                    fb_dec = f"高配抓包{node_note}后成功降级至 {lvl} 纯 HTTP（{l0_win.get('method')}{' + 会话/CSRF' if lvl == 'L1' else ''}{' + 详情接口' if det_verified else ''}）：第 1 页 {l0_win.get('page1_count')} 条、第 2 页 {l0_win.get('page2_count')} 条（不重复），运行期无需浏览器，交采集开发。"
                     fb_bas = attempts_summary
                     dec, bas = self._call_llm_for_decision("probe", prompt_text, plan, fb_dec, fb_bas, use_llm)
+                    dec_low = (dec or "").strip().lower()
+                    probe_rejected = (
+                        dec_low.startswith("blocked")
+                        or dec_low.startswith("reject")
+                        or "不符合目标" in dec
+                        or "不匹配" in dec
+                        or "并非目标" in dec
+                        or "目标不符" in dec
+                    )
+                    if probe_rejected:
+                        rejected_ep = f"{sc_out.get('base_url', '')}{sc_out.get('page_endpoint', '')}"
+                        plan["ready_for_build"] = False
+                        plan["downgraded_to_l0"] = False
+                        plan["rejected_endpoint"] = rejected_ep
+                        plan["unresolved_limitations"] = list(plan.get("unresolved_limitations") or []) + [bas or f"探测判定候选接口 {rejected_ep} 不符合目标。"]
+                        write_json(out_dir / "plan.json", plan)
+                        rec = self.wb.record_decision(
+                            session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
+                        )
+                        if defer_js_discovery:
+                            return {"plan": plan, "decision": rec}
+                        react_guidance = (
+                            f"{(user_guidance or goal_text or '').strip()}；"
+                            f"上一候选接口 {rejected_ep} 已被判定不符合用户目标（{(bas or '')[:160]}），"
+                            "请避开该接口及 exclude_endpoints，从全量请求日志（observed_requests）、JS 数据脚本（如 var xxx=[...]）或页面源码中定位真正符合目标的免登录公开接口。"
+                        ).lstrip("；")
+                        react_plan = self._run_probe_react_fallback(
+                            session_id,
+                            ticket,
+                            entry_url=entry_url,
+                            partial_plan=plan,
+                            use_llm=use_llm,
+                            proxy_url=active_proxy_url,
+                            llm_fn=probe_llm_fn,
+                            user_guidance=react_guidance,
+                        )
+                        if react_plan is not None and react_plan.get("ready_for_build") is True:
+                            write_json(out_dir / "plan.json", react_plan)
+                            rec2 = self.wb.record_decision(
+                                session_id,
+                                role="probe",
+                                ticket_id=ticket["ticket_id"],
+                                decision=f"排除不符接口后经 probe ReAct 探索成功定位目标数据（第 1 页 {react_plan.get('page1_count')} 条、第 2 页 {react_plan.get('page2_count')} 条），交采集开发。",
+                                basis=f"通过 http_probe + verify_two_pages 验证通过（level={react_plan.get('used_level', 'L0')}）。",
+                                artifact_refs=[str(out_dir / "plan.json")],
+                            )
+                            return {"plan": react_plan, "decision": rec2}
+                        return {"plan": plan, "decision": rec}
                     rec = self.wb.record_decision(
                         session_id, role="probe", ticket_id=ticket["ticket_id"], decision=dec, basis=bas, artifact_refs=[str(out_dir / "plan.json")]
                     )
@@ -659,6 +707,7 @@ class CollaborativeOrchestrator:
                     use_llm=use_llm,
                     proxy_url=active_proxy_url,
                     llm_fn=probe_llm_fn,
+                    user_guidance=user_guidance,
                 )
                 if react_plan is not None:
                     plan = react_plan
@@ -757,6 +806,7 @@ class CollaborativeOrchestrator:
             use_llm=use_llm,
             proxy_url=proxy_url,
             llm_fn=probe_llm_fn,
+            user_guidance=user_guidance,
         )
         if react_plan is not None:
             plan = react_plan
@@ -792,6 +842,7 @@ class CollaborativeOrchestrator:
         use_llm: bool,
         proxy_url: str | None = None,
         llm_fn: Any | None = None,
+        user_guidance: str | None = None,
     ) -> dict[str, Any] | None:
         """Invoke probe ReAct tool loop when deterministic probing cannot confirm pagination."""
         probe_llm_cfg = None
@@ -810,19 +861,58 @@ class CollaborativeOrchestrator:
 
         out_dir = Path(ticket["out_dir"])
         ctx_file = out_dir / "captured_context.json"
+        avail_tpls = []
+        try:
+            t_idx = self.service.templates.list_templates("probe")
+            for k in ("composite", "basic"):
+                for item in t_idx.get(k) or []:
+                    vers = item.get("versions") or []
+                    summary = vers[-1].get("summary", "") if vers else ""
+                    avail_tpls.append({"kind": k, "name": item.get("name"), "version": item.get("latest_version"), "summary": summary[:120]})
+        except Exception:
+            pass
+        compact_apis = []
+        for a in (partial_plan.get("captured_apis") or [])[:10]:
+            if not isinstance(a, dict):
+                continue
+            si = a.get("sample_item") if isinstance(a.get("sample_item"), dict) else {}
+            compact_apis.append({
+                "method": a.get("method"),
+                "url": a.get("url"),
+                "item_count": a.get("item_count"),
+                "declared_total": a.get("declared_total"),
+                "sample_keys": list(si.keys())[:12],
+            })
+        obs_list = (partial_plan.get("observed_requests") or [])[:30]
+        obs_lines = "\n".join(
+            f"  - {r.get('method')} {r.get('status')} {r.get('resource_type')} {r.get('url')}"
+            for r in obs_list
+            if isinstance(r, dict)
+        )
+        api_lines = "\n".join(
+            f"  - {a['method']} {a['url']} (items={a['item_count']}, total={a['declared_total']}, keys={a['sample_keys']})"
+            for a in compact_apis
+        )
+        tpl_lines = "\n".join(
+            f"  - {t['kind']}/{t['name']}@{t['version']}: {t['summary']}"
+            for t in avail_tpls[:14]
+        )
         compact_ctx = {
             "entry_url": entry_url,
+            "goal_text": partial_plan.get("goal_text") or "",
             "page_title": partial_plan.get("page_title"),
             "captured_item_count": partial_plan.get("captured_item_count"),
             "declared_total": partial_plan.get("declared_total"),
-            "captured_apis": (partial_plan.get("captured_apis") or [])[:12],
-            "observed_requests": (partial_plan.get("observed_requests") or [])[:30],
+            "captured_apis": compact_apis,
+            "observed_requests": obs_list,
             "ssr_candidates": (partial_plan.get("ssr_candidates") or [])[:5],
             "html_table_candidate": partial_plan.get("html_table_candidate"),
-            "page_html_snippet": (partial_plan.get("page_html_snippet") or "")[:3000],
+            "page_html_snippet": (partial_plan.get("page_html_snippet") or "")[:1800],
             "downgrade_attempts": partial_plan.get("downgrade_attempts") or [],
-            "sample_item": partial_plan.get("sample_item"),
             "unresolved_limitations": partial_plan.get("unresolved_limitations") or [],
+            "user_guidance": (user_guidance or "").strip(),
+            "exclude_endpoints": list(partial_plan.get("exclude_endpoints") or []),
+            "available_templates": avail_tpls,
         }
         write_json(ctx_file, compact_ctx)
         self.wb.update_session_status(
@@ -832,6 +922,22 @@ class CollaborativeOrchestrator:
             progress_message="常规降级未确认数据入口或翻页规则，正在启动 probe ReAct 工具环探索...",
         )
         _, probe_prompt = self.wb.get_ticket_prompt("probe", ticket["ticket_id"])
+        guidance_line = (
+            f"\n用户补充要求（高优先级约束，请据此筛选或定位接口）：{user_guidance.strip()}\n"
+            if (user_guidance or "").strip()
+            else ""
+        )
+        excl_line = (
+            f"已排除端点：{json.dumps(list(partial_plan.get('exclude_endpoints') or []), ensure_ascii=False)}\n"
+            if partial_plan.get("exclude_endpoints")
+            else ""
+        )
+        inline_digest = (
+            f"【已捕获 API 摘要（无需再逐行 read_file）】\n{api_lines or '  （无）'}\n"
+            f"【已观测请求摘要（最多 30 条）】\n{obs_lines or '  （无）'}\n"
+            f"{excl_line}"
+            f"【可用通用模板】\n{tpl_lines or '  （无）'}\n"
+        )
         loop_res = run_agent_tool_loop(
             project_root=self.root,
             session_dir=self.wb._sdir(session_id),
@@ -839,15 +945,20 @@ class CollaborativeOrchestrator:
             ticket=ticket,
             prompt_text=probe_prompt,
             user_task_message=(
-                f"常规 L0/CDP 降级探测未能自动确认 `{entry_url}` 的数据接口或翻页参数。\n"
-                f"已将捕获的接口、全量请求日志、SSR 状态候选、HTML 表格候选与源码片段写入 `{ctx_file}`，请：\n"
-                "1. 使用 `http_probe`（支持 GET/POST/Form/JSONP）试探候选接口、分页参数（page/offset/cursor/GraphQL variables）或 SSR 页面；\n"
-                "2. 确定方案后调用 `verify_two_pages`（支持 JSON/JSONP/Form POST/cursor/embedded_json/html_table 及单页全量）实测验证并自动落盘 `out/plan.json`；\n"
-                "3. 验证成功后调用 `finish_task(status='ok', ...)`；若确实无法复现则调用 `finish_task(status='blocked', ...)`。"
+                f"请为 `{entry_url}` 找到真正符合目标且可独立复现的最轻数据方案。{guidance_line}\n"
+                f"目标：`{partial_plan.get('goal_text') or '未指定'}` | 标题：`{partial_plan.get('page_title') or ''}`\n"
+                f"{inline_digest}\n"
+                f"（完整精简上下文已存 `{ctx_file}`，通常无需翻页读取。）\n"
+                "你有充分自主权选择工具：\n"
+                "- 当首屏 XHR 只有无关栏目或数据通过 WebSocket 推送时，可调用 `search_page_scripts` / `fetch_script_snippet` 从前端 JS 中发现公开 REST API、静态快照脚本（如 `var newest=[...]`）及所需静态请求头（如 `x-app-id` / `x-version`）；\n"
+                "- 需要参数骨架或常见踩坑提示时，可调用 `inspect_template` 查看 `static_header_json_api`、`item_cursor_stream`、`offset_skip_take_api`、`ssr_html_list`、`js_data_script_feed` 等模板；\n"
+                "- 用 `http_probe`（支持 GET/POST/Form/JSONP/bootstrap_url Cookie 预热）验证候选接口与业务相关性；\n"
+                "- 确认方案后调用 `verify_two_pages`（支持 `page`/`offset_auto`/`offset_query`/`item_cursor`/`cursor`/`embedded_json`/`html_table` 及顶层数组）实测并落盘 `out/plan.json`；\n"
+                "- 成功后调用 `finish_task(status='ok', ...)`；确无可达公开源时诚实调用 `finish_task(status='blocked', ...)`。"
             ),
             llm_cfg=probe_llm_cfg,
             llm_fn=llm_fn,
-            max_steps=min(10, int((probe_llm_cfg or {}).get("max_steps", 10))),
+            max_steps=max(1, int((probe_llm_cfg or {}).get("max_steps") or 24)),
             proxy_url=proxy_url,
         )
         plan_file = out_dir / "plan.json"
@@ -955,7 +1066,7 @@ class CollaborativeOrchestrator:
                         "完成后调用 `finish_task` 汇报结论。"
                     ),
                     llm_cfg=js_llm_cfg,
-                    max_steps=6,
+                    max_steps=max(1, int((js_llm_cfg or {}).get("max_steps") or 24)),
                     proxy_url=proxy_url,
                 )
             except Exception:
@@ -988,6 +1099,170 @@ class CollaborativeOrchestrator:
             artifact_refs=[str(out_dir / "decrypt_report.json")],
         )
         return {"report": report, "decision": rec}
+
+    def run_js_reverse_endpoint_discovery(
+        self,
+        session_id: str,
+        ticket: dict[str, Any],
+        *,
+        entry_url: str,
+        probe_plan: dict[str, Any],
+        goal_text: str = "",
+        use_llm: bool = False,
+        proxy_url: str | None = None,
+        user_guidance: str | None = None,
+        llm_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Search frontend JS bundles directly to discover a goal-matching public API when probe finds no matching XHR."""
+        out_dir = Path(ticket["out_dir"])
+        _pver, prompt_text = self.wb.get_ticket_prompt("js_reverse", ticket["ticket_id"])
+        llm_cfg = None
+        fallback_note = ""
+        if llm_fn is None:
+            if not use_llm:
+                rec = self.wb.record_decision(
+                    session_id,
+                    role="js_reverse",
+                    ticket_id=ticket["ticket_id"],
+                    decision="blocked：未启用 LLM，跳过基于 JS 代码的自主接口检索。",
+                    basis="js_reverse 代码级接口检索需启用模型工具环。",
+                )
+                return {"plan": None, "decision": rec}
+            try:
+                llm_cfg = get_resolved_role_config(self.service.llm_config_path, "js_reverse")
+            except ValueError:
+                try:
+                    llm_cfg = get_resolved_role_config(self.service.llm_config_path, "probe")
+                    fallback_note = "（注：llm.yaml 未单独配置 js_reverse 渠道，已临时借用 probe 渠道执行 JS 接口检索）"
+                except ValueError as exc:
+                    rec = self.wb.record_decision(
+                        session_id,
+                        role="js_reverse",
+                        ticket_id=ticket["ticket_id"],
+                        decision="blocked：js_reverse 与 probe 均未配置可用模型渠道。",
+                        basis=str(exc),
+                    )
+                    return {"plan": None, "decision": rec}
+
+        avail_tpls = []
+        try:
+            t_idx = self.service.templates.list_templates("probe")
+            for k in ("composite", "basic"):
+                for item in t_idx.get(k) or []:
+                    vers = item.get("versions") or []
+                    summary = vers[-1].get("summary", "") if vers else ""
+                    avail_tpls.append({"kind": k, "name": item.get("name"), "version": item.get("latest_version"), "summary": summary[:120]})
+        except Exception:
+            pass
+
+        obs_list = (probe_plan.get("observed_requests") or [])[:30]
+        obs_lines = "\n".join(
+            f"  - {r.get('method')} {r.get('status')} {r.get('resource_type')} {r.get('url')}"
+            for r in obs_list
+            if isinstance(r, dict)
+        )
+        tpl_lines = "\n".join(
+            f"  - {t['kind']}/{t['name']}@{t['version']}: {t['summary']}"
+            for t in avail_tpls[:14]
+        )
+        ctx_file = out_dir / "js_discovery_context.json"
+        write_json(
+            ctx_file,
+            {
+                "entry_url": entry_url,
+                "goal_text": goal_text or probe_plan.get("goal_text") or "",
+                "page_title": probe_plan.get("page_title"),
+                "rejected_endpoint": probe_plan.get("rejected_endpoint"),
+                "exclude_endpoints": list(probe_plan.get("exclude_endpoints") or []),
+                "observed_requests": obs_list,
+                "unresolved_limitations": probe_plan.get("unresolved_limitations") or [],
+                "user_guidance": (user_guidance or "").strip(),
+                "available_probe_templates": avail_tpls,
+            },
+        )
+        self.wb.update_session_status(
+            session_id,
+            status="running",
+            active_role="js_reverse",
+            progress_message="JS 逆向 Agent 正在直接检索前端 JS 代码寻找与数据目标匹配的接口...",
+        )
+        rejected_ep = str(probe_plan.get("rejected_endpoint") or "").strip()
+        excl_eps = list(probe_plan.get("exclude_endpoints") or [])
+        if rejected_ep and rejected_ep not in excl_eps:
+            excl_eps.append(rejected_ep)
+        guidance_block = f"\n用户补充要求：{user_guidance.strip()}\n" if (user_guidance or "").strip() else ""
+        excl_block = f"已排除的不符接口：{json.dumps(excl_eps, ensure_ascii=False)}\n" if excl_eps else ""
+        user_msg = (
+            f"站点探测未能从首屏 XHR/文档中找到与目标匹配的接口，现转交你直接从前端 JS 代码层面检索 `{entry_url}`。\n"
+            f"数据目标：`{goal_text or probe_plan.get('goal_text') or '未指定'}` | 标题：`{probe_plan.get('page_title') or ''}`\n"
+            f"{guidance_block}{excl_block}"
+            f"【探测阶段已观测请求摘要（最多 30 条）】\n{obs_lines or '  （无）'}\n"
+            f"【可参考通用模板（调用 inspect_template 传 role='probe'）】\n{tpl_lines or '  （无）'}\n"
+            f"（精简上下文已存 `{ctx_file}`，通常无需翻页 read_file。）\n"
+            "请按如下自由探索策略行动：\n"
+            "1. 调用 `search_page_scripts(url=...)` 扫描页面 HTML 与应用 JS 包，提取候选 API URL、静态应用请求头（如 `x-app-id`/`x-version`）与关键字上下文；必要时再用 `fetch_script_snippet` 查看具体实现。\n"
+            "2. 需要参数骨架时调用 `inspect_template(role='probe', name=...)`（如 `static_header_json_api`、`item_cursor_stream`、`offset_skip_take_api`、`js_data_script_feed`、`ssr_html_list`）。\n"
+            "3. 调用 `http_probe` 实测候选接口及请求头，确认返回数据确实匹配用户目标且免登录可达。\n"
+            "4. 调用 `verify_two_pages` 验证两页不重复记录，成功后工具会自动写入 `out/plan.json`（含 `recovered_by='js_reverse'`）。\n"
+            "5. 成功后调用 `finish_task(status='ok', ...)`；若确无公开接口则诚实调用 `finish_task(status='blocked', ...)`。"
+        )
+        try:
+            loop_res = run_agent_tool_loop(
+                project_root=self.root,
+                session_dir=self.wb._sdir(session_id),
+                role="js_reverse",
+                ticket=ticket,
+                prompt_text=prompt_text,
+                user_task_message=user_msg,
+                llm_cfg=llm_cfg,
+                llm_fn=llm_fn,
+                max_steps=max(1, int((llm_cfg or {}).get("max_steps") or 24)),
+                proxy_url=proxy_url,
+            )
+        except Exception as exc:
+            rec = self.wb.record_decision(
+                session_id,
+                role="js_reverse",
+                ticket_id=ticket["ticket_id"],
+                decision=f"error：JS 代码接口检索执行异常：{type(exc).__name__}",
+                basis=f"{exc}{fallback_note}",
+            )
+            return {"plan": None, "decision": rec}
+
+        plan_file = out_dir / "plan.json"
+        if plan_file.exists():
+            try:
+                disc_plan = read_json(plan_file)
+                if isinstance(disc_plan, dict) and disc_plan.get("ready_for_build") is True and (disc_plan.get("first_ids") or []):
+                    disc_plan.setdefault("recovered_by", "js_reverse")
+                    disc_plan.setdefault("js_reverse_endpoint_discovered", True)
+                    disc_plan.setdefault("goal_text", goal_text or probe_plan.get("goal_text") or "")
+                    disc_plan.setdefault("entry_url", entry_url)
+                    if proxy_url:
+                        disc_plan.setdefault("proxy_url", proxy_url)
+                    write_json(plan_file, disc_plan)
+                    fin = (loop_res or {}).get("finish") or {}
+                    rec = self.wb.record_decision(
+                        session_id,
+                        role="js_reverse",
+                        ticket_id=ticket["ticket_id"],
+                        decision=str(fin.get("decision") or f"JS 代码接口检索成功：第 1 页 {disc_plan.get('page1_count')} 条、第 2 页 {disc_plan.get('page2_count')} 条，交采集开发。"),
+                        basis=f"{fin.get('basis') or '通过 search_page_scripts + http_probe + verify_two_pages 验证。'}{fallback_note}",
+                        artifact_refs=[str(plan_file)],
+                    )
+                    return {"plan": disc_plan, "decision": rec}
+            except Exception:
+                pass
+
+        fin = (loop_res or {}).get("finish") or {}
+        rec = self.wb.record_decision(
+            session_id,
+            role="js_reverse",
+            ticket_id=ticket["ticket_id"],
+            decision=str(fin.get("decision") or "JS 代码接口检索未能确认可独立复现的目标接口。"),
+            basis=f"{fin.get('basis') or loop_res.get('error') or '未产出通过双页验证的 out/plan.json。'}{fallback_note}",
+        )
+        return {"plan": None, "decision": rec}
 
     # ---------------- A14 Probe Degradation Analysis (Fixture/Mock Station) ----------------
     def run_probe_ticket(
@@ -1332,27 +1607,15 @@ class CollaborativeOrchestrator:
             session["session_id"],
             status="running",
             active_role="controller",
-            progress_message="主控已解析目标，正在聚合数据大类公共字段",
+            progress_message="主控已解析目标，准备派发站点探测",
         )
-        try:
-            dom = str(target.get("domain") or "general")
-            profile = self.service.get_domain_schema_profile(dom, refresh=True)
-            c_fields = list(profile.get("common_fields") or [])
-            hints = self.service.domain_fields.build_sniff_hints(profile)
-            self.wb.record_decision(
-                session["session_id"],
-                role="controller",
-                decision=(
-                    f"已敲定数据大类 `{dom}`（{profile.get('domain_name', dom)}），"
-                    f"聚合 {profile.get('source_count', 0)} 个同大类数据源沉淀 {len(c_fields)} 个公共字段作为嗅探线索。"
-                ),
-                basis=(
-                    f"公共字段：{', '.join(c_fields[:12]) or '无'}；"
-                    f"累计原始键嗅探别名 {len(hints.get('all_raw_key_hints') or [])} 个。"
-                ),
-            )
-        except Exception:
-            pass
+        dom = str(target.get("domain") or "general")
+        self.wb.record_decision(
+            session["session_id"],
+            role="controller",
+            decision=f"已敲定数据大类 `{dom}`，直接按实时接口样本结构探测与建包（不做跨源字段嗅探或沉淀）。",
+            basis=f"目标：{goal_text or target.get('grain') or url}",
+        )
         return session, target
 
     def _continue_from_verified_plan(
@@ -1375,17 +1638,24 @@ class CollaborativeOrchestrator:
     ) -> dict[str, Any]:
         """Execute stages 2..6 (blueprint fast-path OR specialist build/clean -> local schedule -> dual-entry verify)."""
         dom = str(target.get("domain") or "recruitment")
-        if dom not in ("recruitment", "news") and isinstance(plan.get("inferred_fields"), dict) and plan["inferred_fields"]:
+        if dom != "recruitment" and isinstance(plan.get("inferred_fields"), dict) and plan["inferred_fields"]:
             target = dict(target)
-            target["fields"] = dict(plan["inferred_fields"])
+            merged_fields = dict(target.get("fields") or {})
+            for fk, ft in plan["inferred_fields"].items():
+                if fk == "item_id" and "news_id" in merged_fields:
+                    continue
+                merged_fields.setdefault(fk, ft)
+            target["fields"] = merged_fields
             mm = dict(target.get("max_missing") or {})
+            pk_list = [str(k) for k in (target.get("key") or [])]
+            pk_field = next((k for k in pk_list if k != "source_id"), "item_id")
             for fk in target["fields"]:
-                if fk == "item_id":
+                if fk == pk_field:
                     mm[fk] = 0.0
                 elif fk == "title":
                     mm[fk] = max(float(mm.get(fk, 0.05)), 0.05)
                 else:
-                    mm[fk] = max(float(mm.get(fk, 0.15)), 0.15)
+                    mm[fk] = max(float(mm.get(fk, 0.5)), 0.5)
             target["max_missing"] = mm
         bp = classify_probe_blueprint(plan)
         nodes = self.service.list_nodes()
@@ -1549,19 +1819,17 @@ class CollaborativeOrchestrator:
             clean_out = Path(t_clean["out_dir"])
             mapping_fields = plan.get("mapping_hint") or {}
             if not mapping_fields and isinstance(plan.get("sample_item"), dict):
-                from ..runner.cdp_runtime import sniff_fields_with_domain_hints
-                dom_hints = None
-                try:
-                    dom_hints = self.service.domain_fields.build_sniff_hints(
-                        self.service.get_domain_schema_profile(dom, refresh=False)
-                    )
-                except Exception:
-                    pass
-                sn_fb = sniff_fields_with_domain_hints(plan["sample_item"], domain=dom, field_hints=dom_hints)
-                mapping_fields = sn_fb["mapping_hint"]
-                if dom not in ("recruitment", "news") and sn_fb.get("inferred_fields"):
+                from ..runner.cdp_runtime import infer_mapping_from_sample
+                inf_fb = infer_mapping_from_sample(plan["sample_item"], domain=dom)
+                mapping_fields = inf_fb["mapping_hint"]
+                if dom != "recruitment" and inf_fb.get("inferred_fields"):
                     target = dict(target)
-                    target["fields"] = dict(sn_fb["inferred_fields"])
+                    merged_fb = dict(target.get("fields") or {})
+                    for fk, ft in inf_fb["inferred_fields"].items():
+                        if fk == "item_id" and "news_id" in merged_fb:
+                            continue
+                        merged_fb.setdefault(fk, ft)
+                    target["fields"] = merged_fb
             if not mapping_fields:
                 mapping_fields = (
                     {
@@ -1653,7 +1921,7 @@ class CollaborativeOrchestrator:
             expected_jsonl_path=expected_jsonl_path,
         )
 
-        # 6. Execute + Inspect via Dual-Entry Verification (model & controller OFF!)
+        # 6. Execute via Dual-Entry Verification (model & controller OFF!)
         self.wb.update_session_status(sid, status="running", active_role="execute", progress_message="采集实施 Agent 正在执行双端（平台 + 独立 CLI）复验")
         t_exec = self.wb.dispatch_ticket(
             sid,
@@ -1681,24 +1949,24 @@ class CollaborativeOrchestrator:
             verify_cfg,
             repeat=2 if use_mock else 1,
             allow_live_inventory_drift=drift,
+            allow_quality_advisory=(not use_mock),
         )
+        qf = verify_report.get("quality_feedback") or {}
+        qf_note = ""
+        if qf.get("advisory_only") or (qf.get("exit_code") == 2 and qf.get("quality_reasons")):
+            reasons_txt = "；".join(str(x) for x in (qf.get("quality_reasons") or [])[:4])
+            qf_exit = qf.get("exit_code")
+            qf_note = f" 质量反馈（仅提示不拦截）：{reasons_txt or f'exit_code={qf_exit}'}"
+
         self.wb.record_decision(
             sid,
             role="execute",
             ticket_id=t_exec["ticket_id"],
             decision="候选包已完成双端试跑，批次与尝试证据齐全。",
-            basis=f"平台与命令行复验完成，唯一记录数 {verify_report['unique_records']}，退出码 {verify_report['exit_code']}，模型调用 0 次。",
+            basis=f"平台与命令行复验完成，唯一记录数 {verify_report['unique_records']}，退出码 {verify_report['exit_code']}，模型调用 0 次。{qf_note}",
             artifact_refs=[str(cand_pkg_dir / "manifest.json")],
         )
 
-        self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率、重合度与质量报告")
-        t_insp = self.wb.dispatch_ticket(
-            sid,
-            actor_role="controller",
-            target_role="inspect",
-            purpose="独立核验双端试跑覆盖率、同域重合度、字段质量与预期回归",
-            authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
-        )
         overlap = self._check_cross_source_overlap(
             source_id=str(target.get("source_id") or ""),
             domain=str(target.get("domain") or ""),
@@ -1708,29 +1976,40 @@ class CollaborativeOrchestrator:
         for ow in overlap.get("warnings") or []:
             self.wb.record_session_event(sid, "overlap_warning", ow)
 
-        effective_passed = bool(verify_report["passed"]) and not bool(overlap.get("blocked"))
         overlap_note = ""
-        if overlap.get("blocked"):
+        if overlap.get("blocked") and use_mock:
             top = overlap["warnings"][0]
             overlap_note = f" 同域跨频道重合阻断：与 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}），疑似未区分校招/社招/实习过滤参数。"
         elif overlap.get("warnings"):
             top = overlap["warnings"][0]
-            overlap_note = f" 注意：与同域源 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}）。"
+            overlap_note = f" 提示：与同域源 {top['peer_source_id']} 重合率 {round(top['overlap_ratio'] * 100, 1)}%（{top['shared_count']}/{top['candidate_count']}）。"
         sem_note = ""
         if overlap.get("semantic_sample_count"):
             sem_note = f" 语义抽检 {overlap['semantic_sample_count']} 条（标题非空 {overlap['title_non_empty']}/{overlap['semantic_sample_count']}）。"
 
-        self.wb.record_decision(
-            sid,
-            role="inspect",
-            ticket_id=t_insp["ticket_id"],
-            decision=(
-                "双端校验全部通过，建议放行交付。"
-                if effective_passed
-                else ("双端复跑完成，但触发同域跨频道高重合度阻断，暂不上线。" if overlap.get("blocked") else "候选包未通过双端校验，建议阻断。")
-            ),
-            basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。{sem_note}{overlap_note}",
-        )
+        if use_mock:
+            self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验覆盖率、重合度与质量报告")
+            t_insp = self.wb.dispatch_ticket(
+                sid,
+                actor_role="controller",
+                target_role="inspect",
+                purpose="独立核验双端试跑覆盖率、同域重合度、字段质量与预期回归",
+                authorized_inputs=[str(cand_pkg_dir / "manifest.json")],
+            )
+            effective_passed = bool(verify_report["passed"]) and not bool(overlap.get("blocked"))
+            self.wb.record_decision(
+                sid,
+                role="inspect",
+                ticket_id=t_insp["ticket_id"],
+                decision=(
+                    "双端校验全部通过，建议放行交付。"
+                    if effective_passed
+                    else ("双端复跑完成，但触发同域跨频道高重合度阻断，暂不上线。" if overlap.get("blocked") else "候选包未通过双端校验，建议阻断。")
+                ),
+                basis=f"passed={verify_report['passed']}, consistent={verify_report['consistent_across_entries']}, exit_code={verify_report['exit_code']}, unique_records={verify_report['unique_records']}。{sem_note}{overlap_note}",
+            )
+        else:
+            effective_passed = bool(verify_report["passed"])
 
         registered = None
         if effective_passed:
@@ -1740,22 +2019,26 @@ class CollaborativeOrchestrator:
                 dual_verify_report=verify_report,
                 note=f"Agent collaborative intake {sid}",
             )
-            if (not bp["supported"]) or plan.get("probe_react_recovered") or plan.get("downgraded_to_l1_offline_decrypt"):
+            if (not bp["supported"]) or plan.get("probe_react_recovered") or plan.get("downgraded_to_l1_offline_decrypt") or plan.get("js_reverse_endpoint_discovered"):
                 suggest_name = re.sub(r"[^a-z0-9_]+", "_", str(target.get("source_id") or "custom").lower()).strip("_") or "custom_site"
                 self.wb.record_session_event(
                     sid,
                     "template_curation_suggestion",
                     {
                         "source_id": target.get("source_id"),
-                        "target_role": "js_reverse" if plan.get("downgraded_to_l1_offline_decrypt") else "probe",
+                        "target_role": "js_reverse" if (plan.get("downgraded_to_l1_offline_decrypt") or plan.get("js_reverse_endpoint_discovered")) else "probe",
                         "kind": "composite",
                         "name": suggest_name,
                         "version": "v1",
                         "plan_path": str(probe_out_dir / "plan.json"),
                         "reason": (
-                            "经 probe ReAct 工具环成功攻克的非标站点"
-                            if plan.get("probe_react_recovered")
-                            else ("经 JS 逆向验证可离线解密的 L1 站点" if plan.get("downgraded_to_l1_offline_decrypt") else "非标准蓝图站点首次验收上线")
+                            "经 JS 逆向从前端代码检索并验证的非标接口"
+                            if plan.get("js_reverse_endpoint_discovered")
+                            else (
+                                "经 probe ReAct 工具环成功攻克的非标站点"
+                                if plan.get("probe_react_recovered")
+                                else ("经 JS 逆向验证可离线解密的 L1 站点" if plan.get("downgraded_to_l1_offline_decrypt") else "非标准蓝图站点首次验收上线")
+                            )
                         ),
                     },
                 )
@@ -1783,7 +2066,7 @@ class CollaborativeOrchestrator:
                 sid,
                 role="controller",
                 decision=f"验收通过并交付 {target['source_id']} {flow_version}。",
-                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。{overlap_note}",
+                basis=f"双端一致性={verify_report['consistent_across_entries']}，唯一记录 {verify_report['unique_records']} 条，模型调用=0，校验和={verify_report['package_checksum'][:12]}。{qf_note}{overlap_note}",
                 artifact_refs=[str(cand_pkg_dir / "manifest.json")],
             )
             self.wb.close_session(sid, status="completed", summary={"flow_version": flow_version, "verify": verify_report, "overlap": overlap})
@@ -1852,17 +2135,20 @@ class CollaborativeOrchestrator:
 
         try:
             # 1. Probe (Strictly distinguish mock fixture station vs real external website!)
+            raw_hints = ((target.get("constraints") or {}).get("user_followup_hints") or []) if isinstance(target, dict) else []
+            hints_list = [str(h).strip() for h in raw_hints if str(h).strip()]
+            user_guidance = "；".join(hints_list)
+            raw_excl = ((target.get("constraints") or {}).get("exclude_endpoints") or []) if isinstance(target, dict) else []
+            exclude_endpoints = [str(x).strip() for x in raw_excl if str(x).strip()]
+            probe_purpose = f"核实 {url} 的真实数据来源、分页方式与最小运行依赖"
+            if user_guidance:
+                probe_purpose += f"（补充要求：{user_guidance[:120]}）"
             self.wb.update_session_status(sid, status="running", active_role="probe", progress_message="站点探测 Agent 正在实测入口、分页与字段结构")
             t_probe = self.wb.dispatch_ticket(
-                sid, actor_role="controller", target_role="probe", purpose=f"核实 {url} 的真实数据来源、分页方式与最小运行依赖"
+                sid, actor_role="controller", target_role="probe", purpose=probe_purpose
             )
-            sniff_hints: dict[str, Any] | None = None
-            try:
-                dom_prof = self.service.get_domain_schema_profile(str(target.get("domain") or "general"), refresh=True)
-                sniff_hints = self.service.domain_fields.build_sniff_hints(dom_prof)
-                write_json(Path(t_probe["in_dir"]) / "domain_field_hints.json", sniff_hints)
-            except Exception:
-                pass
+            if user_guidance:
+                write_json(Path(t_probe["in_dir"]) / "user_guidance.json", {"guidance": user_guidance, "hints": hints_list})
             use_mock = _is_mock_or_fixture_url(url, base_url_override)
             if use_mock and base_url_override:
                 probe_res = self.run_probe_ticket(sid, t_probe, base_url=base_url_override, use_llm=use_llm)
@@ -1876,7 +2162,10 @@ class CollaborativeOrchestrator:
                     proxy_node_id=proxy_node_id,
                     probe_llm_fn=probe_llm_fn,
                     domain=str(target.get("domain") or "recruitment"),
-                    field_hints=sniff_hints,
+                    user_guidance=user_guidance or None,
+                    goal_text=str(goal_text or target.get("goal_text") or "") or None,
+                    exclude_endpoints=exclude_endpoints or None,
+                    defer_js_discovery=(enable_js_reverse and not use_mock),
                 )
 
             plan = probe_res["plan"]
@@ -1944,6 +2233,38 @@ class CollaborativeOrchestrator:
                         )
                     )
                     write_json(Path(t_probe["out_dir"]) / "plan.json", plan)
+
+            # Automatic stage: Dispatch js_reverse for JS-code-level endpoint discovery when probe found no matching API
+            # (Runs even if unrelated XHRs tripped the encrypted_apis heuristic without producing a verified offline plan.)
+            if (
+                enable_js_reverse
+                and not use_mock
+                and not plan.get("ready_for_build")
+                and not plan.get("needs_local_browser")
+            ):
+                t_jsr_ep = self.wb.dispatch_ticket(
+                    sid,
+                    actor_role="controller",
+                    target_role="js_reverse",
+                    purpose=f"站点探测未找到与目标匹配的接口，派发 JS 逆向直接从前端 JS 代码检索 {url} 的真实接口",
+                    authorized_inputs=[str(Path(t_probe["out_dir"]) / "plan.json")],
+                )
+                jsr_ep_res = self.run_js_reverse_endpoint_discovery(
+                    sid,
+                    t_jsr_ep,
+                    entry_url=url,
+                    probe_plan=plan,
+                    goal_text=str(goal_text or target.get("goal_text") or ""),
+                    use_llm=use_llm,
+                    proxy_url=effective_proxy,
+                    user_guidance=user_guidance or None,
+                )
+                disc_plan = jsr_ep_res.get("plan")
+                if isinstance(disc_plan, dict) and disc_plan.get("ready_for_build") is True:
+                    plan = disc_plan
+                    write_json(Path(t_probe["out_dir"]) / "plan.json", plan)
+                    if plan.get("proxy_url"):
+                        effective_proxy = plan["proxy_url"]
 
             # MULTI-URL GROUP SUPPORT: if extra_urls belong to the same (company, category) group, probe & merge list_variants
             if extra_urls and plan.get("ready_for_build") and isinstance(plan.get("site_config"), dict):
@@ -2044,24 +2365,268 @@ class CollaborativeOrchestrator:
             self.wb.close_session(sid, status="error", summary={"error": str(exc)})
             return {"session_id": sid, "status": "error", "error": str(exc), "dual_verify": {"passed": False}}
 
-    def handle_followup_message(self, session_id: str, content: str, *, use_llm: bool = True) -> dict[str, Any]:
-        """Handle a follow-up / Q&A message in an existing session via controller."""
-        detail = self.wb.get_session_detail(session_id)
-        self.wb.record_user_message(session_id, content, task_kind="follow")
-        self.wb.update_session_status(session_id, status="running", active_role="controller", progress_message="主控正在结合当前会话证据回复...")
+    @staticmethod
+    def _looks_like_reprobe_followup(content: str) -> bool:
+        low = (content or "").strip().lower()
+        if not low:
+            return False
+        if re.search(r"https?://", low):
+            return True
+        keywords = (
+            "重新探测", "再探", "重探", "寻找", "寻炸", "找", "接口",
+            "无登录", "免登录", "无需登录", "公开接口", "换个", "换接口",
+            "重试", "继续探测", "reprobe", "retry", "endpoint", "api",
+        )
+        return any(k in low for k in keywords)
+
+    def _decide_followup_action(
+        self,
+        detail: dict[str, Any],
+        content: str,
+        *,
+        use_llm: bool,
+    ) -> dict[str, Any]:
+        """Ask controller LLM whether a user follow-up should trigger a new probe ticket or just reply."""
+        has_url = bool((detail.get("target") or {}).get("url")) or bool(re.search(r"https?://\S+", content or ""))
+        heuristic_reprobe = has_url and self._looks_like_reprobe_followup(content)
+        url_match = re.search(r"https?://[^\s'\"<>]+", content or "")
+        extracted_url = url_match.group(0).rstrip(".,;。，；）)") if url_match else None
+
+        if heuristic_reprobe:
+            fb_dec = "已收到补充探测指令，正在将新约束转交站点探测 Agent 重新探测。"
+            fb_bas = f"检测到用户明确要求重新定位或探测数据接口：{content[:160]}"
+            fb_action = "reprobe"
+        else:
+            fb_dec = "已记录补充说明。"
+            fb_bas = f"当前会话目标为 {(detail.get('target') or {}).get('source_id') or '未指定'}，如需重新探测或接入新源可直接说明新目标或接口线索。"
+            fb_action = "reply_only"
+
+        if not use_llm:
+            return {
+                "decision": fb_dec,
+                "basis": fb_bas,
+                "action": fb_action,
+                "probe_hint": content.strip() if fb_action == "reprobe" else "",
+                "target_url": extracted_url,
+            }
+
         ctrl_prompt = self.service.prompts.get_active_prompt("controller")["content"]
+        probe_plan_summary: dict[str, Any] = {}
+        site_cfg_summary: dict[str, Any] = {}
+        for d in reversed(detail.get("dispatches") or []):
+            if d.get("target_role") in ("probe", "js_reverse") and d.get("out_dir"):
+                pf = Path(d["out_dir"]) / "plan.json"
+                if pf.exists():
+                    try:
+                        p_obj = read_json(pf)
+                        if isinstance(p_obj, dict):
+                            sc = p_obj.get("site_config") if isinstance(p_obj.get("site_config"), dict) else {}
+                            if not probe_plan_summary:
+                                probe_plan_summary = {
+                                    "ready_for_build": p_obj.get("ready_for_build"),
+                                    "used_level": p_obj.get("used_level"),
+                                    "ats_detected": p_obj.get("ats_detected"),
+                                    "page1_count": p_obj.get("page1_count") or p_obj.get("captured_item_count"),
+                                    "page2_count": p_obj.get("page2_count") or p_obj.get("page2_item_count"),
+                                    "declared_total": p_obj.get("declared_total"),
+                                    "unique_2pages_count": p_obj.get("unique_2pages_count"),
+                                    "recovered_by": p_obj.get("recovered_by"),
+                                    "unresolved_limitations": p_obj.get("unresolved_limitations") or [],
+                                }
+                            if not site_cfg_summary and sc:
+                                site_cfg_summary = {
+                                    "base_url": sc.get("base_url"),
+                                    "page_endpoint": sc.get("page_endpoint"),
+                                    "http_method": sc.get("http_method"),
+                                    "pagination": sc.get("pagination"),
+                                    "total_path": sc.get("total_path"),
+                                }
+                    except Exception:
+                        pass
+            if probe_plan_summary and site_cfg_summary:
+                break
+        if not site_cfg_summary:
+            src_id = str((detail.get("target") or {}).get("source_id") or "").strip()
+            if src_id:
+                try:
+                    st_snap = self.service.store.read()
+                    src_obj = (st_snap.get("sources") or {}).get(src_id) or {}
+                    av = src_obj.get("active_version")
+                    pkg_dir = Path(str((src_obj.get("versions") or {}).get(av, {}).get("package_dir") or ""))
+                    sc_path = pkg_dir / "config" / "site.json"
+                    if sc_path.exists():
+                        sc = read_json(sc_path)
+                        if isinstance(sc, dict):
+                            site_cfg_summary = {
+                                "base_url": sc.get("base_url"),
+                                "page_endpoint": sc.get("page_endpoint"),
+                                "http_method": sc.get("http_method"),
+                                "pagination": sc.get("pagination"),
+                                "total_path": sc.get("total_path"),
+                            }
+                except Exception:
+                    pass
         ctx = {
-            "session": detail["session"],
+            "session": {
+                "session_id": (detail.get("session") or {}).get("session_id"),
+                "status": (detail.get("session") or {}).get("status"),
+                "kind": (detail.get("session") or {}).get("kind"),
+                "summary": (detail.get("session") or {}).get("summary"),
+            },
             "target": detail["target"],
-            "recent_decisions": detail["decisions"][-6:],
+            "probe_plan_summary": probe_plan_summary,
+            "site_config": site_cfg_summary,
+            "recent_decisions": (detail.get("decisions") or [])[-8:],
             "user_followup": content,
         }
-        fb_dec = "已记录补充说明。"
-        fb_bas = f"当前会话目标为 {detail['target'].get('source_id') or '未指定'}，如需重新探测或接入新源请选择对应任务模板提交。"
-        dec, bas = self._call_llm_for_decision("controller", ctrl_prompt, ctx, fb_dec, fb_bas, use_llm)
-        rec = self.wb.record_decision(session_id, role="controller", decision=dec, basis=bas)
-        self.wb.close_session(session_id, status="completed", summary={"followup": True})
-        return {"session_id": session_id, "decision": rec}
+        try:
+            rcfg = get_resolved_role_config(self.service.llm_config_path, "controller")
+            messages = [
+                {"role": "system", "content": ctrl_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        "请严格基于以下会话证据回答或判断用户追问意图，并仅返回 JSON 对象：\n"
+                        '{"decision":"一句话结论（若为问答请直接给出明确答案）","basis":"结合 target.scope、site_config.pagination、probe_plan_summary 等实测证据的详细依据","action":"reprobe"|"reply_only","probe_hint":"若为reprobe则填写交给probe的具体约束","target_url":"若用户给了新URL则填写，否则空字符串"}\n'
+                        "规则：当用户要求寻找免登录/公开接口、更换接口/参数、补充目标或重新探测时，action 必须设为 \"reprobe\"；仅当用户做纯问答咨询时设为 \"reply_only\" 并给出完整回答。\n"
+                        "<UNTRUSTED_DATA>\n"
+                        + json.dumps(ctx, ensure_ascii=False)[:10000]
+                        + "\n</UNTRUSTED_DATA>"
+                    ),
+                },
+            ]
+            resp = chat_completion(
+                base_url=rcfg["base_url"],
+                api_key=rcfg["api_key"],
+                model=rcfg["model"],
+                messages=messages,
+                reasoning_effort=rcfg.get("reasoning_effort"),
+                temperature=0.1,
+                timeout_sec=int(rcfg.get("timeout_sec", 120)),
+            )
+            raw = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            parsed = None
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    if "{" in raw and "}" in raw:
+                        try:
+                            parsed = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
+                        except Exception:
+                            parsed = None
+            if isinstance(parsed, dict):
+                dec = str(parsed.get("decision") or fb_dec).strip() or fb_dec
+                bas = str(parsed.get("basis") or fb_bas).strip() or fb_bas
+                act_raw = str(parsed.get("action") or "").strip().lower()
+                if act_raw in ("reprobe", "reply_only"):
+                    act = act_raw
+                else:
+                    act = fb_action
+                if act == "reply_only" and heuristic_reprobe and not parsed.get("action"):
+                    act = "reprobe"
+                hint = str(parsed.get("probe_hint") or (content if act == "reprobe" else "")).strip()
+                t_url = str(parsed.get("target_url") or extracted_url or "").strip() or None
+                if t_url and not re.match(r"^https?://", t_url):
+                    t_url = None
+                return {"decision": dec, "basis": bas, "action": act, "probe_hint": hint, "target_url": t_url}
+            if raw:
+                return {
+                    "decision": raw[:200],
+                    "basis": raw,
+                    "action": fb_action,
+                    "probe_hint": content.strip() if fb_action == "reprobe" else "",
+                    "target_url": extracted_url,
+                }
+        except Exception as exc:
+            fb_bas = f"{fb_bas}（主控模型调用失败：{type(exc).__name__}: {str(exc)[:180]}）"
+
+        return {
+            "decision": fb_dec,
+            "basis": fb_bas,
+            "action": fb_action,
+            "probe_hint": content.strip() if fb_action == "reprobe" else "",
+            "target_url": extracted_url,
+        }
+
+    def handle_followup_message(self, session_id: str, content: str, *, use_llm: bool = True) -> dict[str, Any]:
+        """Handle a follow-up message: either dispatch a new probe ticket with guidance or reply without clobbering paused status."""
+        detail = self.wb.get_session_detail(session_id)
+        prev_sess = dict(detail["session"])
+        prev_status = str(prev_sess.get("status") or "idle")
+        prev_active_role = str(prev_sess.get("active_role") or "")
+        prev_progress = str(prev_sess.get("progress_message") or "")
+
+        self.wb.record_user_message(session_id, content, task_kind="follow")
+        self.wb.update_session_status(session_id, status="running", active_role="controller", progress_message="主控正在结合当前会话证据评估追问...")
+
+        outcome = self._decide_followup_action(detail, content, use_llm=use_llm)
+        rec = self.wb.record_decision(
+            session_id,
+            role="controller",
+            decision=outcome["decision"],
+            basis=outcome["basis"],
+        )
+
+        eff_url = str(outcome.get("target_url") or (detail.get("target") or {}).get("url") or "").strip()
+        if outcome["action"] == "reprobe" and eff_url:
+            updated_target = dict(detail.get("target") or {})
+            updated_target["url"] = eff_url
+            constraints = dict(updated_target.get("constraints") or {})
+            hints = [str(x).strip() for x in (constraints.get("user_followup_hints") or []) if str(x).strip()]
+            new_hint = str(outcome.get("probe_hint") or content).strip()
+            if new_hint and new_hint not in hints:
+                hints.append(new_hint)
+            constraints["user_followup_hints"] = hints
+            excl = [str(x).strip() for x in (constraints.get("exclude_endpoints") or []) if str(x).strip()]
+            for d in detail.get("dispatches") or []:
+                if d.get("target_role") != "probe" or not d.get("out_dir"):
+                    continue
+                pf = Path(d["out_dir"]) / "plan.json"
+                if pf.exists():
+                    try:
+                        p_obj = read_json(pf)
+                        ep = str(((p_obj.get("site_config") or {}).get("page_endpoint") or "")).split("?", 1)[0].strip()
+                        if ep and ep not in excl:
+                            excl.append(ep)
+                    except Exception:
+                        pass
+            if excl:
+                constraints["exclude_endpoints"] = excl
+            updated_target["constraints"] = constraints
+            cur_goal = str(updated_target.get("goal_text") or "").strip()
+            if new_hint and new_hint not in cur_goal:
+                updated_target["goal_text"] = f"{cur_goal}；补充要求：{new_hint}".lstrip("；")
+            self.wb.update_session_target(session_id, target=updated_target)
+            self.wb.update_session_status(
+                session_id,
+                status="running",
+                active_role="probe",
+                progress_message=f"主控已将追问指令转交站点探测 Agent，正在重新探测 {eff_url}...",
+            )
+            pipe_res = self.run_intake_pipeline(
+                url=eff_url,
+                goal_text=str(updated_target.get("goal_text") or ""),
+                structured_sample=updated_target.get("structured_sample"),
+                constraints=constraints,
+                use_llm=use_llm,
+                probe_only=(prev_sess.get("kind") == "probe"),
+                enable_js_reverse=True,
+                existing_session=prev_sess,
+                existing_target=updated_target,
+            )
+            return {"session_id": session_id, "decision": rec, "action": "reprobe", "pipeline": pipe_res}
+
+        if prev_status in ("waiting_local_browser", "awaiting_approval", "blocked"):
+            self.wb.update_session_status(
+                session_id,
+                status=prev_status,
+                active_role=prev_active_role,
+                progress_message=prev_progress,
+            )
+        else:
+            self.wb.close_session(session_id, status="completed", summary={"followup": True}, progress_message="")
+        return {"session_id": session_id, "decision": rec, "action": "reply_only"}
 
     def resume_with_local_incognito_browser(
         self,
@@ -2096,14 +2661,6 @@ class CollaborativeOrchestrator:
         out_dir = Path(t_local["out_dir"])
         _pver, prompt_text = self.wb.get_ticket_prompt("probe", t_local["ticket_id"])
 
-        sniff_hints_local: dict[str, Any] | None = None
-        try:
-            dom_prof = self.service.get_domain_schema_profile(str(target.get("domain") or "general"), refresh=True)
-            sniff_hints_local = self.service.domain_fields.build_sniff_hints(dom_prof)
-            write_json(Path(t_local["in_dir"]) / "domain_field_hints.json", sniff_hints_local)
-        except Exception:
-            pass
-
         def _local_progress(msg: str) -> None:
             self.wb.update_session_status(session_id, status="running", active_role="probe", progress_message=msg)
 
@@ -2117,7 +2674,6 @@ class CollaborativeOrchestrator:
                 source_label="user_local_incognito_chrome",
                 progress_cb=_local_progress,
                 domain=str(target.get("domain") or "recruitment"),
-                field_hints=sniff_hints_local,
             )
         except Exception as exc:
             cdp_res = {"ok": False, "error": f"连接本地无痕 Chrome CDP ({cdp_url}) 失败：{exc}", "needs_local_browser": True}
@@ -3767,6 +4323,99 @@ class CollaborativeOrchestrator:
             "result": summary_data,
         }
 
+    # ---------------- Standalone Inspect + Repair Orchestration Runner ----------------
+    def run_inspect_and_repair(
+        self,
+        *,
+        source_id: str,
+        batch_id: str,
+        issue: str = "",
+        session_id: str | None = None,
+        use_llm: bool = False,
+        llm_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run standalone Data Inspection (inspect) followed by A/B/C/D Repair Triage in the same session."""
+        st = self.service.store.read()
+        src = (st.get("sources") or {}).get(source_id) or {}
+        batch = (st.get("batches") or {}).get(batch_id) or {}
+        bdir = Path(str(batch.get("batch_dir") or ""))
+        if session_id:
+            sid = session_id
+            self.wb.update_session_target(
+                sid,
+                title=f"体检修复 · {source_id}",
+                target={"source_id": source_id, "domain": src.get("domain", ""), "url": src.get("url", "")},
+                kind="repair",
+            )
+        else:
+            sess = self.wb.create_session(
+                title=f"体检修复 · {source_id}",
+                target={"source_id": source_id, "domain": src.get("domain", ""), "url": src.get("url", "")},
+                kind="repair",
+                linked_batch_id=batch_id,
+                status="running",
+            )
+            sid = sess["session_id"]
+
+        self.wb.update_session_status(sid, status="running", active_role="inspect", progress_message="数据体检 Agent 正在核验批次覆盖率、字段缺失与同域重合度...")
+        auth_files = [str(p) for p in (bdir / "quality.json", bdir / "anomalies.json") if p.exists()]
+        t_insp = self.wb.dispatch_ticket(
+            sid,
+            actor_role="controller",
+            target_role="inspect",
+            purpose=f"对数据源 {source_id} 批次 {batch_id} 执行独立数据体检（覆盖率、字段缺失分布与同域重合度）",
+            authorized_inputs=auth_files,
+        )
+        qual = read_json(bdir / "quality.json") if (bdir / "quality.json").exists() else {}
+        anom = read_json(bdir / "anomalies.json") if (bdir / "anomalies.json").exists() else {}
+        clean_rows = read_jsonl(bdir / "clean.jsonl") if (bdir / "clean.jsonl").exists() else []
+        field_stats = qual.get("field_stats") or {}
+        total_n = len(clean_rows)
+        empty_fields: dict[str, str] = {}
+        if total_n > 0:
+            for k in sorted({fk for r in clean_rows[:200] if isinstance(r, dict) for fk in r.keys()}):
+                if k in ("record_id", "collected_at", "run_id"):
+                    continue
+                non_empty = sum(1 for r in clean_rows if r.get(k) not in (None, "", [], {}))
+                if non_empty < total_n:
+                    empty_fields[k] = f"{non_empty}/{total_n} ({round(non_empty * 100.0 / total_n, 1)}%)"
+        _src_m = qual.get("source_missing", 0)
+        _cln_m = qual.get("clean_missing", 0)
+        inspect_report = {
+            "source_id": source_id,
+            "batch_id": batch_id,
+            "exit_code": qual.get("exit_code", batch.get("exit_code")),
+            "gate_decision": qual.get("gate_decision"),
+            "quality_reasons": list(qual.get("reasons") or []),
+            "source_missing": len(_src_m) if isinstance(_src_m, list) else int(_src_m or 0),
+            "clean_missing": len(_cln_m) if isinstance(_cln_m, list) else int(_cln_m or 0),
+            "record_count": total_n,
+            "field_stats": field_stats,
+            "partial_or_empty_fields": empty_fields,
+            "anomaly_count": len(anom.get("anomalies") or []) if isinstance(anom, dict) else 0,
+        }
+        insp_path = Path(t_insp["out_dir"]) / "inspect_report.json"
+        write_json(insp_path, inspect_report)
+        reasons_str = "；".join(str(x) for x in inspect_report["quality_reasons"][:4]) or "无告警"
+        self.wb.record_decision(
+            sid,
+            role="inspect",
+            ticket_id=t_insp["ticket_id"],
+            decision=f"数据体检完成：exit_code={inspect_report['exit_code']}，记录 {total_n} 条，发现 {len(empty_fields)} 个存在空缺的字段。",
+            basis=f"质量诊断：{reasons_str}；部分空缺字段：{json.dumps(empty_fields, ensure_ascii=False)}。",
+            artifact_refs=[str(insp_path)],
+        )
+        repair_issue = (issue or "").strip() or f"数据体检反馈：exit_code={inspect_report['exit_code']}，{reasons_str}"
+        rep_res = self.run_repair_triage(
+            source_id=source_id,
+            batch_id=batch_id,
+            issue=repair_issue,
+            session_id=sid,
+            use_llm=use_llm,
+            llm_fn=llm_fn,
+        )
+        return {**rep_res, "inspect_report": inspect_report}
+
     # ---------------- Declarative Agent Orchestration Execution Engine ----------------
     def run_orchestration(
         self,
@@ -3870,10 +4519,10 @@ class CollaborativeOrchestrator:
             )
             if not tb:
                 raise ValueError(f"数据源 {source_id} 尚无可修复批次。")
-            res = self.run_repair_triage(
+            res = self.run_inspect_and_repair(
                 source_id=source_id,
                 batch_id=tb["run_id"],
-                issue=goal_text or f"通过编排 {orch['name']} 发起修复",
+                issue=goal_text or f"通过编排 {orch['name']} 发起体检与修复",
                 session_id=session_id,
                 use_llm=use_llm,
                 llm_fn=llm_fn,

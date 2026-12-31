@@ -21,6 +21,12 @@ SUPPORTED_BLUEPRINTS = {
     "xhr_downgraded_l1_csrf": "probe/composite/csrf_auto_downgrade/v1",
     "jobs_cursor": "probe/composite/jobs_cursor/v1",
     "page_json_api": "probe/composite/page_json_api/v1",
+    "static_header_json_api": "probe/composite/static_header_json_api/v1",
+    "item_cursor_stream": "probe/composite/item_cursor_stream/v1",
+    "offset_skip_take_api": "probe/composite/offset_skip_take_api/v1",
+    "ssr_html_list": "probe/composite/ssr_html_list/v1",
+    "js_data_script_feed": "probe/composite/js_data_script_feed/v1",
+    "react_verified_json_api": "probe/composite/static_header_json_api/v1",
 }
 
 
@@ -59,12 +65,12 @@ def classify_probe_blueprint(plan: dict[str, Any]) -> dict[str, Any]:
             "reason": "命中静态内嵌 JSON + 游标分页标准蓝图，可走零 LLM 快车道出包。",
         }
 
-    if (site_cfg.get("pagination") or {}).get("mode") in ("page", "offset_auto") and site_cfg.get("page_endpoint"):
+    if (site_cfg.get("pagination") or {}).get("mode") in ("page", "offset_auto", "offset_query", "item_cursor", "cursor") and site_cfg.get("page_endpoint"):
         return {
             "supported": True,
             "blueprint_id": "page_json_api",
             "template_ref": SUPPORTED_BLUEPRINTS["page_json_api"],
-            "reason": "命中标准 JSON 分页蓝图，可走零 LLM 快车道出包。",
+            "reason": "命中标准参数化分页蓝图，可走零 LLM 快车道出包。",
         }
 
     return {
@@ -93,14 +99,45 @@ def compile_blueprint_artifacts(
         independent_pages=plan.get("independent_pages"),
     )
 
-    mapping_fields = plan.get("mapping_hint") or {
-        "job_id": {"source": "list", "path": "id"},
-        "title": {"source": "list", "path": "name"},
-        "cities": {"source": "list", "path": "city"},
-        "require": {"source": "detail", "path": "requirement"},
-    }
     source_id = str(target.get("source_id") or "source")
     dom = str(target.get("domain") or "recruitment")
+    raw_mh = plan.get("mapping_hint")
+    mapping_fields: dict[str, dict[str, Any]] = (
+        {str(k): dict(v) for k, v in raw_mh.items() if isinstance(v, dict)}
+        if isinstance(raw_mh, dict) and raw_mh
+        else {
+            "job_id": {"source": "list", "path": "id"},
+            "title": {"source": "list", "path": "name"},
+            "cities": {"source": "list", "path": "city"},
+            "require": {"source": "detail", "path": "requirement"},
+        }
+    )
+
+    # Align declared target["fields"] with mapping_fields using direct single-sample inference when needed
+    t_fields = target.get("fields") or {}
+    if isinstance(t_fields, dict) and t_fields and dom != "recruitment":
+        pk_candidates = [str(k) for k in (target.get("key") or []) if str(k) != "source_id"]
+        pk_field = pk_candidates[0] if pk_candidates else "item_id"
+        id_path = str(
+            (mapping_fields.get(pk_field) or {}).get("path")
+            or (mapping_fields.get("item_id") or {}).get("path")
+            or site_cfg.get("item_id_field")
+            or plan.get("item_id_field")
+            or "id"
+        )
+        if pk_field in t_fields and pk_field not in mapping_fields:
+            mapping_fields[pk_field] = {"source": "list", "path": id_path}
+        if "title" in t_fields and "title" not in mapping_fields and isinstance(plan.get("sample_item"), dict):
+            from ..runner.cdp_runtime import infer_mapping_from_sample
+            inf_map = infer_mapping_from_sample(plan["sample_item"], domain=dom).get("mapping_hint") or {}
+            if isinstance(inf_map.get("title"), dict):
+                mapping_fields["title"] = dict(inf_map["title"])
+            for fk, frule in inf_map.items():
+                if fk == "item_id" and pk_field != "item_id":
+                    continue
+                if fk not in mapping_fields and isinstance(frule, dict):
+                    mapping_fields[fk] = dict(frule)
+
     mapping_cfg = {
         "rule_version": f"{source_id}-map-{flow_version}",
         "fields": mapping_fields,

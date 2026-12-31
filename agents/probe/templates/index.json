@@ -1,6 +1,6 @@
 {
   "role": "probe",
-  "updated_at": "2026-12-30T12:51:28.395Z",
+  "updated_at": "2026-12-31T07:58:41.929Z",
   "basic": [
     {
       "name": "cdp_observe",
@@ -217,6 +217,22 @@
       ]
     },
     {
+      "name": "item_cursor_stream",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/item_cursor_stream/v1",
+          "summary": "基于记录字段的游标时间流分页模板（如 max_time 取当前页最小 time 翻更早一页，强串行 + 随机抖动 + 重复页保护）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true
+          }
+        }
+      ]
+    },
+    {
       "name": "jobs_cursor",
       "kind": "composite",
       "latest_version": "v1",
@@ -233,6 +249,22 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:30:35.814Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "js_data_script_feed",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/js_data_script_feed/v1",
+          "summary": "CDN 静态 JS 数据脚本/JSONP 馈送模板（如 var newest = [...]、window.X = {...}、cb(...)），零浏览器纯 L0 GET。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true
           }
         }
       ]
@@ -257,6 +289,22 @@
       ]
     },
     {
+      "name": "offset_skip_take_api",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/offset_skip_take_api/v1",
+          "summary": "GET offset/limit（如 skip/take、offset/limit）分页与可选详情补全模板。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true
+          }
+        }
+      ]
+    },
+    {
       "name": "page_json_api",
       "kind": "composite",
       "latest_version": "v1",
@@ -271,6 +319,38 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T09:59:57.328Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "ssr_html_list",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/ssr_html_list/v1",
+          "summary": "SSR HTML / 内嵌状态 JSON（__NEXT_DATA__ / __INITIAL_STATE__ / __NUXT__）/ HTML 表格分页探测模板。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "static_header_json_api",
+      "kind": "composite",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/probe/templates/composite/static_header_json_api/v1",
+          "summary": "L0 静态请求头公开 JSON 接口探测组合模板（免 Cookie、免浏览器；覆盖 x-app-id/x-version/language/source 等应用头与 502 空体诊断）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true
           }
         }
       ]

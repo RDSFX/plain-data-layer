@@ -120,7 +120,7 @@ def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[st
                 "discovery_refs": [],
             }
         ]
-    if mode == "page":
+    if mode in ("page", "offset_query"):
         pages = pagination.get("pages") or list(range(1, int(target.get("scope", {}).get("pages", 1)) + 1))
         variants = site_cfg.get("list_variants")
         if isinstance(variants, list) and len(variants) > 0:
@@ -153,7 +153,7 @@ def seed_tasks(site_cfg: dict[str, Any], target: dict[str, Any]) -> list[dict[st
             )
         return tasks
 
-    # Default cursor chain: only L1 initially (never guess future cursors)
+    # Default cursor / item_cursor chain: only L1 initially (never guess future cursors)
     return [
         {
             "task_id": "L1",
@@ -213,24 +213,59 @@ def parse_list_response(
     except Exception as exc:
         raise CollectorError("parse_error", f"Failed to parse response body: {exc}") from exc
 
+    if isinstance(data, list):
+        data = {"items": data, "total": len(data)}
+
     if not isinstance(data, dict):
         raise CollectorError("parse_error", "Parsed payload must be a JSON object")
 
     items_path = site_cfg.get("items_path", "items")
+    if items_path in ("", ".", "$"):
+        items_path = "items"
     found_items, items = read_dotted_path(data, items_path)
     if not found_items or not isinstance(items, list):
         raise CollectorError("parse_error", f"Missing required items array at '{items_path}'")
 
     total_path = site_cfg.get("total_path", "total")
-    found_total, total_val = read_dotted_path(data, total_path)
-    declared_total = int(total_val) if (found_total and total_val is not None) else None
+    found_total, total_val = read_dotted_path(data, str(total_path)) if total_path else (False, None)
+    try:
+        declared_total = int(total_val) if (found_total and total_val is not None) else None
+    except (TypeError, ValueError):
+        declared_total = None
 
     has_next_path = site_cfg.get("has_next_path", "has_next")
     next_path = site_cfg.get("next_path", "next")
-    found_has_next, has_next_val = read_dotted_path(data, has_next_path)
-    _, next_cursor = read_dotted_path(data, next_path)
+    found_has_next, has_next_val = read_dotted_path(data, str(has_next_path)) if has_next_path else (False, None)
+    _, next_cursor = read_dotted_path(data, str(next_path)) if next_path else (False, None)
 
-    if found_has_next:
+    pag_cfg = site_cfg.get("pagination", {}) if isinstance(site_cfg.get("pagination"), dict) else {}
+    if pag_cfg.get("mode") == "item_cursor":
+        c_field = str(pag_cfg.get("cursor_source_field") or "time")
+        direction = str(pag_cfg.get("direction") or "older").lower()
+        selector = str(pag_cfg.get("cursor_selector") or ("min" if direction == "older" else "last")).lower()
+        vals: list[str] = []
+        for it in items:
+            if isinstance(it, dict):
+                ok_c, cv = read_dotted_path(it, c_field)
+                if ok_c and cv is not None and str(cv).strip():
+                    vals.append(str(cv).strip())
+        if vals:
+            next_cursor = min(vals) if selector == "min" else (max(vals) if selector == "max" else vals[-1])
+            cur_cursor = (task.get("input") or {}).get("cursor")
+            cur_s = str(cur_cursor).strip() if cur_cursor is not None else ""
+            if cur_s and (
+                next_cursor == cur_s
+                or (direction == "older" and next_cursor >= cur_s)
+                or (direction == "newer" and next_cursor <= cur_s)
+            ):
+                has_next = False
+                next_cursor = None
+            else:
+                has_next = True
+        else:
+            has_next = False
+            next_cursor = None
+    elif found_has_next:
         has_next = bool(has_next_val)
     else:
         has_next = next_cursor is not None and str(next_cursor).strip() != ""
@@ -384,29 +419,32 @@ class TaskLedger:
         next_task = None
         pagination_error = None
 
-        if pagination_mode == "cursor":
+        if pagination_mode in ("cursor", "item_cursor"):
             if scope.get("mode") == "window" and max_pages is not None and cur_page >= int(max_pages):
                 # Reached target window page bound cleanly; stop even if next cursor exists
                 pass
             elif parsed["has_next"]:
                 cursor = parsed["next_cursor"]
                 if cursor is None or str(cursor).strip() == "":
-                    pagination_error = {
-                        "category": "pagination_error",
-                        "message": "分页声明仍有下一页但缺少游标。",
-                    }
+                    if pagination_mode == "cursor":
+                        pagination_error = {
+                            "category": "pagination_error",
+                            "message": "分页声明仍有下一页但缺少游标。",
+                        }
                 else:
                     cursor_str = str(cursor)
                     if cursor_str in visited_cursors:
-                        pagination_error = {
-                            "category": "pagination_error",
-                            "message": "游标重复，不能证明到达终点。",
-                        }
+                        if pagination_mode == "cursor":
+                            pagination_error = {
+                                "category": "pagination_error",
+                                "message": "游标重复，不能证明到达终点。",
+                            }
                     elif max_pages is not None and cur_page >= int(max_pages):
-                        pagination_error = {
-                            "category": "pagination_error",
-                            "message": f"达到安全页数上限 ({max_pages}) 但未到达终点。",
-                        }
+                        if pagination_mode == "cursor":
+                            pagination_error = {
+                                "category": "pagination_error",
+                                "message": f"达到安全页数上限 ({max_pages}) 但未到达终点。",
+                            }
                     else:
                         visited_cursors.add(cursor_str)
                         next_page_idx = cur_page + 1
@@ -434,14 +472,15 @@ def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dic
     base_url = (run_cfg.get("base_url_override") or eff_cfg.get("base_url") or "").rstrip("/")
     t_in = task["input"]
     if t_type == "list":
+        pag_cfg = eff_cfg.get("pagination") if isinstance(eff_cfg.get("pagination"), dict) else {}
         if t_in.get("start"):
-            ep = eff_cfg.get("start_endpoint", "/open")
+            ep = eff_cfg.get("start_endpoint") or eff_cfg.get("page_endpoint") or "/open"
             return f"{base_url}{ep}"
         if "cursor" in t_in:
             ep = eff_cfg.get("cursor_endpoint", eff_cfg.get("page_endpoint", "/api/list"))
-            if str(eff_cfg.get("http_method", "GET")).upper() == "POST" and eff_cfg.get("cursor_body_key"):
+            if str(eff_cfg.get("http_method", "GET")).upper() == "POST" and (eff_cfg.get("cursor_body_key") or pag_cfg.get("cursor_body_key")):
                 return f"{base_url}{ep}"
-            param = eff_cfg.get("cursor_param", "cursor")
+            param = eff_cfg.get("cursor_param") or pag_cfg.get("cursor_param") or "cursor"
             sep = "&" if "?" in ep else "?"
             return f"{base_url}{ep}{sep}{urlencode({param: t_in['cursor']})}"
         if "page" in t_in:
@@ -449,9 +488,15 @@ def _build_task_url(task: dict[str, Any], site_cfg: dict[str, Any], run_cfg: dic
             if str(eff_cfg.get("http_method", "GET")).upper() == "POST":
                 return f"{base_url}{ep}"
             sep = "&" if "?" in ep else "?"
-            if eff_cfg.get("offset_param"):
-                offset_val = (int(t_in["page"]) - 1) * int(eff_cfg.get("offset_step", 20))
-                return f"{base_url}{ep}{sep}{urlencode({eff_cfg['offset_param']: offset_val})}"
+            off_param = eff_cfg.get("offset_param") or pag_cfg.get("offset_param")
+            if off_param:
+                step = int(eff_cfg.get("offset_step") or pag_cfg.get("offset_step") or pag_cfg.get("page_size") or 20)
+                start_off = int(eff_cfg.get("start_offset") or pag_cfg.get("start_offset") or 0)
+                params_q: dict[str, Any] = {off_param: start_off + (int(t_in["page"]) - 1) * step}
+                lim_param = eff_cfg.get("limit_param") or pag_cfg.get("limit_param")
+                if lim_param:
+                    params_q[lim_param] = step
+                return f"{base_url}{ep}{sep}{urlencode(params_q)}"
             if eff_cfg.get("page_param"):
                 param = eff_cfg["page_param"]
                 page_val = int(eff_cfg.get("page_base", 1)) + int(t_in["page"]) - 1
@@ -548,6 +593,12 @@ def run_collection(
 
     pag_sched_cfg = dict(run_cfg.get("pagination_scheduling") or site_cfg.get("pagination_scheduling") or {})
     delay_sec = float(pag_sched_cfg.get("request_delay_sec") or site_cfg.get("request_delay_sec") or 0.0)
+    if delay_sec <= 0.0:
+        d_min = float(site_cfg.get("request_delay_min_ms") or pag_sched_cfg.get("request_delay_min_ms") or 0.0)
+        d_max = float(site_cfg.get("request_delay_max_ms") or pag_sched_cfg.get("request_delay_max_ms") or d_min)
+        if d_min > 0:
+            import random as _rnd
+            delay_sec = _rnd.uniform(d_min, max(d_min, d_max)) / 1000.0
     req_page_nodes = run_cfg.get("page_nodes")
     if isinstance(req_page_nodes, list) and req_page_nodes:
         allowed_set = set(node_ids)
@@ -1324,7 +1375,7 @@ def run_collection(
             "default",
             stats["completed_pages"] or len(registered_seeds),
             delay_sec=delay_sec,
-            dependent=has_csrf_cfg or pagination_mode == "cursor",
+            dependent=has_csrf_cfg or pagination_mode in ("cursor", "item_cursor"),
         )
         list_atts = [a for a in ledger.attempts if a.get("kind") == "list"]
         list_ids = {r["record_id"] for r in ledger.records if r.get("kind") == "list" and r.get("record_id")}

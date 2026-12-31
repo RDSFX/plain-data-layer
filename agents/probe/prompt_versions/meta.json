@@ -1,6 +1,6 @@
 {
   "role": "probe",
-  "active_version": "v3",
+  "active_version": "v5",
   "versions": [
     {
       "version": "v1",
@@ -25,6 +25,22 @@
       "updated_by": "designer",
       "updated_at": "2026-12-31T00:39:02.788Z",
       "note": "vNext: de-defensive, high-agency 4-section rewrite aligned with data-flow efficiency"
+    },
+    {
+      "version": "v4",
+      "file": "v4.md",
+      "sha256": "77d6acf139ab799eca66daec1b30479e2177d4f09afd164f9f4809273cd228ef",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T08:00:36.018Z",
+      "note": "Goal-driven autonomy, semantic alignment first, JS script discovery & template recipes"
+    },
+    {
+      "version": "v5",
+      "file": "v5.md",
+      "sha256": "225a221e1112c730fdeffc8f04c4f78d31b20b9a1a996d019b70c991d3613781",
+      "updated_by": "designer",
+      "updated_at": "2026-12-31T08:22:02.797Z",
+      "note": "Promptly reject non-matching XHRs so controller escalates to js_reverse"
     }
   ]
 }

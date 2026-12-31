@@ -4,11 +4,11 @@ services:
     container_name: plain-data-layer-postgres
     restart: unless-stopped
     ports:
-      - "${PDL_PG_PORT:-5432}:5432"
+      - "127.0.0.1:${PDL_PG_PORT:-5432}:5432"
     environment:
       POSTGRES_DB: plain_data_layer
       POSTGRES_USER: pdl
-      POSTGRES_PASSWORD: pdl_local_dev
+      POSTGRES_PASSWORD: ${PDL_PG_PASSWORD:-pdl_local_dev}
       TZ: Asia/Shanghai
     volumes:
       - ./data/postgres:/var/lib/postgresql/data

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import shutil
@@ -13,9 +14,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 from ..agents.config import load_llm_config, save_llm_config, validate_llm_config
 from ..agents.custom_agents import CustomAgentRegistry
-from ..agents.domain_fields import DomainFieldRegistry
 from ..agents.orchestrations import OrchestrationRegistry
 from ..agents.prompts import PromptManager
 from ..agents.templates import TemplateLibrary
@@ -60,7 +62,6 @@ class PlatformService:
         self.workbench = Workbench(self.root, self.data_dir)
         self.prompts = PromptManager(self.root)
         self.custom_agents = CustomAgentRegistry(self.root)
-        self.domain_fields = DomainFieldRegistry(self.root, self.data_dir)
         self.orchestrations = OrchestrationRegistry(self.root)
         self.templates = TemplateLibrary(self.root)
         self.singbox = SingBoxManager(self.data_dir)
@@ -135,15 +136,6 @@ class PlatformService:
             return src
 
         reg_src = self.store.mutate(_mut)
-        if activate or ver_entry["status"] == "accepted":
-            try:
-                self.domain_fields.aggregate_domain(
-                    str(reg_src.get("domain") or "recruitment"),
-                    self.store.read().get("sources", {}),
-                    persist=True,
-                )
-            except Exception:
-                pass
         return reg_src
 
     def switch_version(self, source_id: str, target_version: str, *, note: str = "") -> dict[str, Any]:
@@ -257,7 +249,7 @@ class PlatformService:
                                 cfg["proxy_url"] = n.get("proxy_url") or n.get("endpoint")
                                 break
                 except Exception:
-                    pass
+                    logger.debug("Failed reading preferred_proxy_node_id from manifest for source_id=%s", source_id, exc_info=True)
         if "nodes" not in cfg:
             if enabled_nodes:
                 cfg["nodes"] = enabled_nodes
@@ -301,8 +293,16 @@ class PlatformService:
                 },
             }
             st["batches"][result["run_id"]] = batch_rec
-            # ONLY formal runs with exit_code == 0 update active_batch_id (never trial/replay or failed runs!)
-            if mode == "run" and result["exit_code"] == 0:
+            # Release formal runs with exit_code == 0 (allow) OR exit_code == 2 (allow_with_warning, non-empty).
+            # Execution failures (exit_code == 3) and hard blocks never overwrite active_batch_id.
+            if mode == "run" and (
+                result["exit_code"] == 0
+                or (
+                    result["exit_code"] == 2
+                    and quality.get("gate_decision") == "allow_with_warning"
+                    and int(quality.get("unique_records") or 0) > 0
+                )
+            ):
                 st["sources"][source_id]["active_batch_id"] = result["run_id"]
             # B-stage boundary: NEVER automatically invoke Agent on alert!
             return batch_rec
@@ -313,7 +313,7 @@ class PlatformService:
             domain = str(st_snap.get("sources", {}).get(source_id, {}).get("domain") or "")
             self.store.ingest_clean_records(result["run_id"], source_id, domain, clean_rows)
         except Exception:
-            pass
+            logger.warning("Failed ingesting clean records for replay run_id=%s source_id=%s", result.get("run_id"), source_id, exc_info=True)
         return committed
 
     def run_source(
@@ -388,7 +388,7 @@ class PlatformService:
             domain = str(st.get("sources", {}).get(source_id, {}).get("domain") or "")
             self.store.ingest_clean_records(result["run_id"], source_id, domain, clean_rows)
         except Exception:
-            pass
+            logger.warning("Failed ingesting clean records for run_id=%s source_id=%s", result.get("run_id"), source_id, exc_info=True)
         return committed
 
     # ---------------- Dual-Entry Verification (A01, A02, B5) ----------------
@@ -399,6 +399,7 @@ class PlatformService:
         *,
         repeat: int = 1,
         allow_live_inventory_drift: float = 0.0,
+        allow_quality_advisory: bool = False,
     ) -> dict[str, Any]:
         """Verify the exact same package via BOTH platform runner and isolated standalone CLI (model & controller OFF)."""
         pkg = Path(package_dir).resolve()
@@ -456,22 +457,35 @@ class PlatformService:
         all_run_ids = [r["run"]["run_id"] for r in platform_runs] + [r["run"]["run_id"] for r in cli_runs]
         unique_run_dirs = len(set(all_run_ids)) == len(all_run_ids)
 
+        ref_quality = platform_runs[0]["quality"]
         ref_clean = platform_runs[0]["clean"]
         ref_by_id = {str(r.get("record_id")): r for r in ref_clean}
-        ref_exit = platform_runs[0]["quality"]["exit_code"]
-        ref_gate = platform_runs[0]["quality"]["gate_decision"]
-        ref_missing = (platform_runs[0]["quality"]["source_missing"], platform_runs[0]["quality"]["clean_missing"])
+        ref_exit = ref_quality["exit_code"]
+        ref_gate = ref_quality["gate_decision"]
+        ref_missing = (ref_quality["source_missing"], ref_quality["clean_missing"])
+        _src_miss = ref_quality.get("source_missing", 0)
+        _cln_miss = ref_quality.get("clean_missing", 0)
+        quality_feedback = {
+            "exit_code": ref_exit,
+            "gate_decision": ref_gate,
+            "quality_reasons": list(ref_quality.get("reasons") or []),
+            "source_missing_count": len(_src_miss) if isinstance(_src_miss, list) else int(_src_miss or 0),
+            "clean_missing_count": len(_cln_miss) if isinstance(_cln_miss, list) else int(_cln_miss or 0),
+            "field_stats": ref_quality.get("field_stats") or {},
+            "advisory_only": bool(allow_quality_advisory and ref_exit == 2 and len(ref_clean) > 0),
+        }
 
         consistent = True
         zero_model_calls = True
-        all_passed = ref_exit == 0
+        acceptable_exits = (0, 2) if (allow_quality_advisory and len(ref_clean) > 0) else (0,)
+        all_passed = ref_exit in acceptable_exits
 
         for item in platform_runs + cli_runs:
             if item["run"].get("model_calls", 0) != 0:
                 zero_model_calls = False
             if item["quality"]["exit_code"] != ref_exit or item["quality"]["gate_decision"] != ref_gate:
                 consistent = False
-            if item["quality"]["exit_code"] != 0:
+            if item["quality"]["exit_code"] not in acceptable_exits:
                 all_passed = False
 
             if allow_live_inventory_drift <= 0.0:
@@ -500,6 +514,8 @@ class PlatformService:
             "repeat": repeat,
             "unique_records": len(ref_clean),
             "exit_code": ref_exit,
+            "quality_advisory": bool(allow_quality_advisory and ref_exit == 2 and passed),
+            "quality_feedback": quality_feedback,
             "platform_run_ids": [r["run"]["run_id"] for r in platform_runs],
             "cli_run_ids": [r["run"]["run_id"] for r in cli_runs],
         }
@@ -566,7 +582,7 @@ class PlatformService:
         source_id: str | None = None,
         q: str | None = None,
     ) -> dict[str, Any]:
-        """Aggregate ONLY released (active_batch_id with exit_code == 0) data for a domain."""
+        """Aggregate released (active_batch_id with allow or allow_with_warning) data for a domain."""
         st = self.store.read()
         records: list[dict[str, Any]] = []
         used_batches: list[dict[str, Any]] = []
@@ -578,7 +594,7 @@ class PlatformService:
             if not abid or abid not in st["batches"]:
                 continue
             b = st["batches"][abid]
-            if b.get("exit_code") != 0:
+            if b.get("exit_code") not in (0, 2) or b.get("gate_decision") == "block":
                 continue
             bdir = Path(b["batch_dir"])
             rows = read_jsonl(bdir / "clean.jsonl")
@@ -589,6 +605,7 @@ class PlatformService:
                     "source_id": sid,
                     "flow_version": b.get("flow_version"),
                     "run_id": abid,
+                    "gate_decision": b.get("gate_decision") or ("allow" if b.get("exit_code") == 0 else "allow_with_warning"),
                     "record_count": len(rows),
                 }
             )
@@ -629,7 +646,7 @@ class PlatformService:
                     out.update(paged)
                     return out
                 except Exception:
-                    pass
+                    logger.warning("PostgreSQL domain aggregation query failed for domain=%s; falling back to JSON", domain, exc_info=True)
             filtered = records
             if source_id:
                 filtered = [r for r in filtered if str(r.get("source_id") or "") == source_id]
@@ -676,7 +693,7 @@ class PlatformService:
                 res["backend"] = "postgresql"
                 return res
             except Exception:
-                pass
+                logger.warning("PostgreSQL batch query failed; falling back to JSON", exc_info=True)
 
         st = self.store.read()
         all_batches = list(st.get("batches", {}).values())
@@ -740,7 +757,7 @@ class PlatformService:
                     res["backend"] = "postgresql"
                     return res
             except Exception:
-                pass
+                logger.warning("PostgreSQL batch records query failed for run_id=%s; falling back to JSON", run_id, exc_info=True)
 
         st = self.store.read()
         meta = st.get("batches", {}).get(run_id)
@@ -1113,18 +1130,46 @@ class PlatformService:
         return self.store.mutate(_mut)
 
     def _trigger_schedule(self, sched: dict[str, Any]) -> None:
-        res = self.run_source(sched["source_id"], mode="run")
-        nxt = next_cron(sched["cron"], datetime.now(BEIJING))
+        sched_id = sched["schedule_id"]
+        pre_nxt = next_cron(sched["cron"], datetime.now(BEIJING))
 
-        def _upd(st: dict[str, Any]) -> None:
+        def _advance(st: dict[str, Any]) -> None:
             for s in st["schedules"]:
-                if s["schedule_id"] == sched["schedule_id"]:
-                    s["last_run_at"] = utc_now_iso()
-                    s["last_exit_code"] = res.get("exit_code")
-                    s["next_run_at"] = nxt.isoformat()
+                if s["schedule_id"] == sched_id:
+                    s["next_run_at"] = pre_nxt.isoformat()
                     break
 
-        self.store.mutate(_upd)
+        self.store.mutate(_advance)
+
+        exit_code: int | None = None
+        err_msg: str | None = None
+        try:
+            res = self.run_source(sched["source_id"], mode="run")
+            exit_code = res.get("exit_code")
+        except Exception as exc:
+            exit_code = 3
+            err_msg = str(exc).strip().splitlines()[0] if str(exc) else exc.__class__.__name__
+            logger.warning(
+                "Scheduled run failed for schedule_id=%s source_id=%s: %s",
+                sched_id,
+                sched.get("source_id"),
+                err_msg,
+                exc_info=True,
+            )
+        finally:
+            post_nxt = next_cron(sched["cron"], datetime.now(BEIJING))
+            final_nxt = post_nxt if post_nxt >= pre_nxt else pre_nxt
+
+            def _upd(st: dict[str, Any]) -> None:
+                for s in st["schedules"]:
+                    if s["schedule_id"] == sched_id:
+                        s["last_run_at"] = utc_now_iso()
+                        s["last_exit_code"] = exit_code
+                        s["last_error"] = err_msg
+                        s["next_run_at"] = final_nxt.isoformat()
+                        break
+
+            self.store.mutate(_upd)
 
     def get_llm_status(self) -> dict[str, Any]:
         extras = self.custom_agents.list_agents()
@@ -1138,19 +1183,6 @@ class PlatformService:
         val = save_llm_config(self.llm_config_path, updates, extra_roles=extras)
         val["config_file"] = str(self.llm_config_path.relative_to(self.root).as_posix())
         return val
-
-    def get_domain_schema_profile(self, domain: str, *, refresh: bool = False) -> dict[str, Any]:
-        return self.domain_fields.get_domain_profile(
-            domain,
-            self.store.read().get("sources", {}),
-            refresh=refresh,
-        )
-
-    def list_domain_schema_profiles(self, *, refresh: bool = False) -> list[dict[str, Any]]:
-        return self.domain_fields.list_domain_profiles(
-            self.store.read().get("sources", {}),
-            refresh=refresh,
-        )
 
     def get_pipeline_overview(self) -> dict[str, Any]:
         st = self.store.read()
@@ -1166,7 +1198,7 @@ class PlatformService:
                     if isinstance(dd, dict) and dd.get("domain") and dd.get("name"):
                         domain_names[str(dd["domain"])] = str(dd["name"])
                 except Exception:
-                    pass
+                    logger.debug("Failed reading domain config %s", df_path, exc_info=True)
         domains_map: dict[str, dict[str, Any]] = {
             "recruitment": {"domain": "recruitment", "name": domain_names["recruitment"], "sources": []},
             "news": {"domain": "news", "name": domain_names["news"], "sources": []},
@@ -1189,16 +1221,6 @@ class PlatformService:
                 }
             )
         domain_entries = list(domains_map.values())
-        sources_all = st.get("sources", {})
-        for entry in domain_entries:
-            try:
-                prof = self.domain_fields.get_domain_profile(entry["domain"], sources_all, refresh=False)
-                c_fields = list(prof.get("common_fields") or [])
-                entry["common_fields_count"] = len(c_fields)
-                entry["common_fields"] = c_fields
-            except Exception:
-                entry["common_fields_count"] = 0
-                entry["common_fields"] = []
         return {
             "server_time": utc_now_iso(),
             "domains": domain_entries,

@@ -32,7 +32,7 @@ def _build_pagination_decision_receipt(
     """Emit a canonical PaginationScheduler receipt matching runner/pagination_scheduler.py."""
     nodes = tuple(f"n{i}" for i in range(max(node_count, 0)))
     # Map decision reason into PaginationScheduler's canonical reason codes
-    if collection_mode == "mokahr_cdp" or pag_mode == "cursor" or has_csrf or scope_mode == "window" or not is_indep:
+    if collection_mode == "mokahr_cdp" or pag_mode in ("cursor", "item_cursor") or has_csrf or scope_mode == "window" or not is_indep:
         code = "serial_only"
         mode = "serial"
         win = 1

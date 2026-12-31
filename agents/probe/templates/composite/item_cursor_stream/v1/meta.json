@@ -1,0 +1,12 @@
+{
+  "name": "item_cursor_stream",
+  "role": "probe",
+  "kind": "composite",
+  "version": "v1",
+  "summary": "基于记录字段的游标时间流分页模板（如 max_time 取当前页最小 time 翻更早一页，强串行 + 随机抖动 + 重复页保护）。",
+  "origin": "泛化自 docs/example/0-collect/jin10_news 及高频动态资讯流",
+  "depends_on": [],
+  "last_test": {
+    "passed": true
+  }
+}

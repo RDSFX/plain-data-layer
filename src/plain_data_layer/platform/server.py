@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import threading
@@ -30,9 +31,11 @@ def create_server(
     default_mock_base_url: str | None = None,
     pg_dsn: str | None = None,
     enable_pg: bool | None = None,
+    auth_token: str | None = None,
 ) -> tuple[ThreadingHTTPServer, PlatformService]:
     service = PlatformService(project_root, data_dir=data_dir, pg_dsn=pg_dsn, enable_pg=enable_pg)
     orchestrator = CollaborativeOrchestrator(service)
+    required_token = (auth_token or "").strip() or None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -73,10 +76,42 @@ def create_server(
             else:
                 self._send_json(500, {"error": "internal_error", "message": str(exc)})
 
+        def _check_auth(self, path: str, qs: dict[str, list[str]]) -> bool:
+            if not required_token:
+                return True
+            if path in ("/", "/index.html", "/api/health") or path.startswith("/assets/"):
+                return True
+            candidate = ""
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                candidate = auth_hdr[7:].strip()
+            if not candidate:
+                candidate = (self.headers.get("X-API-Token") or "").strip()
+            if not candidate:
+                candidate = (qs.get("token", [""])[0] or "").strip()
+            if candidate and hmac.compare_digest(candidate, required_token):
+                return True
+            raw = json.dumps(
+                {"error": "unauthorized", "message": "Invalid or missing API token"},
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("WWW-Authenticate", "Bearer")
+            self.end_headers()
+            self.wfile.write(raw)
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
+
+            if not self._check_auth(path, qs):
+                return
 
             try:
                 # Static UI assets
@@ -86,10 +121,7 @@ def create_server(
                 if path.startswith("/assets/"):
                     fname = path[len("/assets/") :].lstrip("/")
                     fp = (WEB_DIR / fname).resolve()
-                    try:
-                        in_web = fp.is_relative_to(WEB_DIR.resolve())
-                    except AttributeError:
-                        in_web = str(fp).startswith(str(WEB_DIR.resolve()))
+                    in_web = fp.is_relative_to(WEB_DIR.resolve())
                     if fp.exists() and fp.is_file() and in_web:
                         ctype, _ = mimetypes.guess_type(str(fp))
                         if fp.suffix == ".svg":
@@ -144,26 +176,6 @@ def create_server(
 
                 if path == "/api/nodes":
                     self._send_json(200, {"nodes": service.list_nodes(), "singbox": service.singbox.status()})
-                    return
-
-                if path == "/api/domains/schemas/rebuild":
-                    dom = (body.get("domain") or "").strip() if isinstance(body, dict) else ""
-                    if dom:
-                        self._send_json(200, service.get_domain_schema_profile(dom, refresh=True))
-                    else:
-                        self._send_json(200, {"schemas": service.list_domain_schema_profiles(refresh=True)})
-                    return
-
-                if path == "/api/db/test":
-                    self._send_json(200, service.test_db_connection(body or None))
-                    return
-
-                if path == "/api/db/config":
-                    self._send_json(200, service.update_db_config(body))
-                    return
-
-                if path == "/api/db/sync":
-                    self._send_json(200, service.sync_local_to_pg())
                     return
 
                 if path == "/api/agent/config":
@@ -331,18 +343,6 @@ def create_server(
                     self._send_json(200, service.get_batch_detail(run_id))
                     return
 
-                if path == "/api/domains/schemas":
-                    refresh_flag = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(200, {"schemas": service.list_domain_schema_profiles(refresh=refresh_flag)})
-                    return
-
-                if path.startswith("/api/domains/") and path.endswith("/schema"):
-                    parts = path.strip("/").split("/")
-                    dom = unquote(parts[2])
-                    refresh_flag = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(200, service.get_domain_schema_profile(dom, refresh=refresh_flag))
-                    return
-
                 if path.startswith("/api/aggregate/"):
                     dom = unquote(path.split("/api/aggregate/", 1)[1].strip("/"))
                     page_raw = qs.get("page", [None])[0]
@@ -383,17 +383,13 @@ def create_server(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if not self._check_auth(path, qs):
+                return
 
             try:
                 body = self._read_json_body()
-
-                if path == "/api/domains/schemas/rebuild":
-                    dom = (body.get("domain") or "").strip() if isinstance(body, dict) else ""
-                    if dom:
-                        self._send_json(200, service.get_domain_schema_profile(dom, refresh=True))
-                    else:
-                        self._send_json(200, {"schemas": service.list_domain_schema_profiles(refresh=True)})
-                    return
 
                 if path == "/api/db/test":
                     self._send_json(200, service.test_db_connection(body or None))
@@ -1121,6 +1117,11 @@ def create_server(
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urlsplit(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if not self._check_auth(path, qs):
+                return
+
             try:
                 if path.startswith("/api/schedules/"):
                     sch_id = unquote(path.split("/api/schedules/", 1)[1].strip("/"))

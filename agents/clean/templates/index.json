@@ -1,6 +1,6 @@
 {
   "role": "clean",
-  "updated_at": "2026-12-30T10:17:27.403Z",
+  "updated_at": "2026-12-31T07:58:41.931Z",
   "basic": [
     {
       "name": "extract_job_attrs",
@@ -15,6 +15,22 @@
           "last_test": {
             "passed": true,
             "at": "2026-12-30T10:17:27.119Z"
+          }
+        }
+      ]
+    },
+    {
+      "name": "fallback_title_derive",
+      "kind": "basic",
+      "latest_version": "v1",
+      "versions": [
+        {
+          "version": "v1",
+          "path": "agents/clean/templates/basic/fallback_title_derive/v1",
+          "summary": "半结构化快讯/公告标题回退链与正文首句推导模板（fallback_paths + derive_title_from，兼容 【...】 前缀）。",
+          "depends_on": [],
+          "last_test": {
+            "passed": true
           }
         }
       ]

@@ -425,7 +425,9 @@ class Workbench:
 
         ticket_id = f"tkt_{target_role}_{uuid.uuid4().hex[:8]}"
         work_dir = self.root / "agents" / target_role / "work" / ticket_id
+        in_dir = work_dir / "in"
         out_dir = work_dir / "out"
+        in_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
         ticket = {
@@ -440,6 +442,7 @@ class Workbench:
             "authorized_inputs": list(authorized_inputs or []),
             "extra_context": extra_context or {},
             "work_dir": str(work_dir),
+            "in_dir": str(in_dir),
             "out_dir": str(out_dir),
             "status": "open",
             "created_at": utc_now_iso(),
@@ -495,11 +498,18 @@ class Workbench:
         )
         return meta
 
-    def close_session(self, session_id: str, status: str = "completed", summary: dict[str, Any] | None = None) -> dict[str, Any]:
+    def close_session(
+        self,
+        session_id: str,
+        status: str = "completed",
+        summary: dict[str, Any] | None = None,
+        progress_message: str = "",
+    ) -> dict[str, Any]:
         sdir = self._sdir(session_id)
         meta = read_json(sdir / "session.json")
         meta["status"] = status
         meta["active_role"] = ""
+        meta["progress_message"] = progress_message
         meta["updated_at"] = utc_now_iso()
         if summary:
             meta["summary"] = summary
@@ -512,6 +522,7 @@ class Workbench:
                 "data": {
                     "status": status,
                     "active_role": "",
+                    "progress_message": progress_message,
                     "summary": summary or {},
                 },
             },

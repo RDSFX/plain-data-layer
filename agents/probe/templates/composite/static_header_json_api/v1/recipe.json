@@ -1,0 +1,45 @@
+{
+  "strategy_id": "static_header_json_api",
+  "when_to_use": "目标站点首页是 SPA 或实时流（如 WebSocket），但前端存在无需登录/Cookie、仅需固定应用请求头即可直接访问的公开 REST JSON 接口。",
+  "required_params": [
+    "base_url",
+    "page_endpoint",
+    "items_path",
+    "item_id_field"
+  ],
+  "optional_params": [
+    "request_headers",
+    "http_method",
+    "total_path",
+    "pagination"
+  ],
+  "site_config_skeleton": {
+    "base_url": "https://api.example.com",
+    "http_method": "GET",
+    "first_page_format": "json",
+    "page_endpoint": "/v1/list?page=1",
+    "request_headers": {
+      "Accept": "application/json",
+      "Referer": "https://www.example.com/"
+    },
+    "items_path": "data",
+    "total_path": "total",
+    "item_id_field": "id",
+    "details_required": false,
+    "pagination": {
+      "mode": "page",
+      "pages": [
+        1,
+        2
+      ]
+    }
+  },
+  "gotchas": [
+    "裸 HTTP 复放返回 HTTP 502 且响应体为空时，通常是缺少或轮换了静态应用头（如 x-app-id / x-version），并非 IP 被封；可用 search_page_scripts 从前端 JS 核对最新头值。",
+    "务必通过 strip-header 对比只保留最小必要静态请求头，不落盘 Cookie 或用户态令牌。"
+  ],
+  "verify_checklist": [
+    "独立无 Cookie GET/POST 返回 HTTP 200 且为目标业务样本（排除导航、热词、直播排期、广告配置）。",
+    "第 2 页与第 1 页 ID 集合不重复（或已证明单页全量）。"
+  ]
+}

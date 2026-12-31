@@ -1,0 +1,20 @@
+{
+  "strategy_id": "fallback_title_derive",
+  "when_to_use": "快讯/动态/公告流中主 title 字段大比例为空（如仅 10%~20% 有值），需要按优先顺序回退到 vip_title / name 或从 content 正文提取 【...】 / 首句。",
+  "mapping_rule_example": {
+    "title": {
+      "source": "list",
+      "path": "data.title",
+      "fallback_paths": [
+        "data.vip_title",
+        "data.name",
+        "title"
+      ],
+      "derive_title_from": "data.content",
+      "max_len": 40
+    }
+  },
+  "gotchas": [
+    "保留 raw_refs 溯源，推导标题会标记 `(derived)` 来源路径以便人工核验。"
+  ]
+}

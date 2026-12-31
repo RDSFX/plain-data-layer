@@ -34,7 +34,7 @@ def _canonical_record_view(row: dict[str, Any], fields: list[str], include_keywo
 
 
 def _is_comparable_baseline(baseline_run: dict[str, Any], target: dict[str, Any]) -> bool:
-    if baseline_run.get("exit_code") != 0:
+    if baseline_run.get("exit_code") not in (0, 2):
         return False
     if baseline_run.get("source_id") != target.get("source_id"):
         return False
@@ -273,17 +273,26 @@ def run_inspect(
                     f"Independent expected regression mismatch: missing={exp_missing}, extra={exp_extra}, field_mismatches={len(field_mismatches)}"
                 )
 
-    # 7. Determine final exit code (3 takes precedence over 2)
+    # 7. Determine final exit code (3 takes precedence over 2).
+    # Follow data-flow admission model: non-empty batches with quality warnings use warn / allow_with_warning
+    # so inspection reports quality findings without blocking valid data release or aggregation.
     if not completed:
         exit_code = 3
+        quality_status = "fail"
         gate_decision = "block"
         reasons = [exec_error["message"]] if exec_error else [f"Unfinished tasks: {failed_tasks}"]
     elif quality_reasons or not coverage_passed:
         exit_code = 2
-        gate_decision = "block"
+        if len(raw_unique_ids_ordered) == 0:
+            quality_status = "fail"
+            gate_decision = "block"
+        else:
+            quality_status = "warn"
+            gate_decision = "allow_with_warning"
         reasons = quality_reasons
     else:
         exit_code = 0
+        quality_status = "ok"
         gate_decision = "allow"
         reasons = []
 
@@ -390,6 +399,7 @@ def run_inspect(
         "source_id": source_id,
         "scope_mode": scope_mode,
         "exit_code": exit_code,
+        "quality_status": quality_status,
         "gate_decision": gate_decision,
         "reasons": reasons,
         "execution_error": exec_error,

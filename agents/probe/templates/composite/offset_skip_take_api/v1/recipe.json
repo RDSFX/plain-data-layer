@@ -1,0 +1,37 @@
+{
+  "strategy_id": "offset_skip_take_api",
+  "when_to_use": "REST JSON GET 接口通过 offset/skip 与 limit/take 查询参数按步长翻页，可选搭配 /items/{id} 详情接口补全正文/标签。",
+  "required_params": [
+    "base_url",
+    "page_endpoint",
+    "items_path",
+    "item_id_field"
+  ],
+  "site_config_skeleton": {
+    "base_url": "https://api.example.com",
+    "http_method": "GET",
+    "first_page_format": "json",
+    "page_endpoint": "/articles",
+    "items_path": "data",
+    "total_path": "total",
+    "item_id_field": "id",
+    "details_required": false,
+    "pagination": {
+      "mode": "offset_query",
+      "offset_param": "skip",
+      "limit_param": "take",
+      "offset_step": 20,
+      "start_offset": 0,
+      "pages": [
+        1,
+        2
+      ]
+    }
+  },
+  "gotchas": [
+    "确认 offset 起始值为 0，且第 2 页为 start_offset + offset_step。"
+  ],
+  "verify_checklist": [
+    "第 1、2 页返回不重复 ID 且条数符合 limit/take。"
+  ]
+}

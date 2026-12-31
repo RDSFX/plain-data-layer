@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import logging
 import re
 import threading
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 BEIJING = timezone(timedelta(hours=8))
 MONTHS = dict(zip("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), range(1, 13)))
@@ -82,41 +86,87 @@ def next_cron(expr: str, after: datetime | None = None) -> datetime:
 class CronScheduler:
     """Lightweight daemon thread ticking enabled schedules and invoking runner only (never Agents)."""
 
-    def __init__(self, get_schedules: Callable[[], list[dict[str, Any]]], on_trigger: Callable[[dict[str, Any]], None], poll_sec: float = 20.0) -> None:
+    def __init__(
+        self,
+        get_schedules: Callable[[], list[dict[str, Any]]],
+        on_trigger: Callable[[dict[str, Any]], None],
+        poll_sec: float = 20.0,
+        *,
+        max_workers: int = 4,
+    ) -> None:
         self._get_schedules = get_schedules
         self._on_trigger = on_trigger
         self._poll_sec = poll_sec
+        self._max_workers = max(1, int(max_workers))
         self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._running_ids: set[str] = set()
+        self._executor: ThreadPoolExecutor | None = None
         self._thread: threading.Thread | None = None
+
+    def _ensure_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._max_workers,
+                    thread_name_prefix="cron-worker",
+                )
+            return self._executor
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._ensure_executor()
         self._thread = threading.Thread(target=self._loop, daemon=True, name="cron-scheduler")
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        with self._lock:
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=False)
+
+    def _run_one(self, sched_id: str, sched: dict[str, Any]) -> None:
+        try:
+            self._on_trigger(sched)
+        except Exception:
+            logger.warning("Cron trigger failed for schedule_id=%s", sched_id, exc_info=True)
+        finally:
+            if sched_id:
+                with self._lock:
+                    self._running_ids.discard(sched_id)
+
+    def tick_once(self, now: datetime | None = None) -> list[Future[Any]]:
+        current = now or datetime.now(BEIJING)
+        executor = self._ensure_executor()
+        futures: list[Future[Any]] = []
+        for sched in self._get_schedules():
+            if not sched.get("enabled"):
+                continue
+            due_str = sched.get("next_run_at")
+            if not due_str:
+                continue
+            try:
+                due = datetime.fromisoformat(due_str)
+            except ValueError:
+                continue
+            if due <= current:
+                sched_id = str(sched.get("schedule_id") or "")
+                with self._lock:
+                    if sched_id and sched_id in self._running_ids:
+                        logger.debug("Schedule %s still running; skipping overlapping trigger", sched_id)
+                        continue
+                    if sched_id:
+                        self._running_ids.add(sched_id)
+                futures.append(executor.submit(self._run_one, sched_id, dict(sched)))
+        return futures
 
     def _loop(self) -> None:
         while not self._stop.wait(self._poll_sec):
-            now = datetime.now(BEIJING)
             try:
-                for sched in self._get_schedules():
-                    if not sched.get("enabled"):
-                        continue
-                    due_str = sched.get("next_run_at")
-                    if not due_str:
-                        continue
-                    try:
-                        due = datetime.fromisoformat(due_str)
-                    except ValueError:
-                        continue
-                    if due <= now:
-                        try:
-                            self._on_trigger(sched)
-                        except Exception:
-                            pass
+                self.tick_once()
             except Exception:
-                pass
+                logger.warning("Cron scheduler loop error", exc_info=True)

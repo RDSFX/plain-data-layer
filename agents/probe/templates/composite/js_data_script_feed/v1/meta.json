@@ -1,0 +1,12 @@
+{
+  "name": "js_data_script_feed",
+  "role": "probe",
+  "kind": "composite",
+  "version": "v1",
+  "summary": "CDN 静态 JS 数据脚本/JSONP 馈送模板（如 var newest = [...]、window.X = {...}、cb(...)），零浏览器纯 L0 GET。",
+  "origin": "泛化自金十/财经站点 CDN 静态快照脚本与 JSONP 行情接口",
+  "depends_on": [],
+  "last_test": {
+    "passed": true
+  }
+}

@@ -218,7 +218,7 @@
               <select id="insFilterExit" onchange="insBatchPage=1; loadBatchesPage()" style="width:94px;">
                 <option value="">全部状态</option>
                 <option value="0">通过 (0)</option>
-                <option value="2">阻断 (2)</option>
+                <option value="2">带告警放行 (2)</option>
                 <option value="3">失败 (3)</option>
               </select>
             </div>
@@ -474,8 +474,8 @@
           </div>
           <div id="singboxError" class="df-alert hidden" style="margin:8px 14px 0;"></div>
           <div class="df-table-wrap">
-            <table class="df-table">
-              <thead><tr><th>节点</th><th>模式 / 角色</th><th>地址 / 链路</th><th>能力标签</th><th class="num">并发</th><th>状态</th><th class="act">操作</th></tr></thead>
+            <table class="df-table nodes-table">
+              <thead><tr><th style="width:24%;">节点</th><th style="width:14%;">模式 / 角色</th><th style="width:18%;">地址 / 链路</th><th style="width:20%;">能力标签</th><th class="num" style="width:6%;">并发</th><th style="width:9%;">状态</th><th class="act" style="width:9%;">操作</th></tr></thead>
               <tbody id="nodesTableBody"></tbody>
             </table>
           </div>
@@ -584,7 +584,7 @@
               <select id="histExitFilter" onchange="histPage=1; loadHistoryPage()">
                 <option value="">全部退出码</option>
                 <option value="0">通过 (0)</option>
-                <option value="2">质量阻断 (2)</option>
+                <option value="2">带告警放行 (2)</option>
                 <option value="3">执行失败 (3)</option>
               </select>
               <input id="histSearchInput" type="search" placeholder="搜索 run_id / label" oninput="debounceHist()" style="flex:1;min-width:140px;" />

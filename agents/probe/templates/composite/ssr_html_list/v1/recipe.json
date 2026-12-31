@@ -1,0 +1,36 @@
+{
+  "strategy_id": "ssr_html_list",
+  "when_to_use": "列表数据直接渲染在服务端 HTML、内嵌 JSON script 状态块或 <table> 中，无需独立 XHR API。",
+  "required_params": [
+    "base_url",
+    "page_endpoint",
+    "first_page_format"
+  ],
+  "site_config_skeleton": {
+    "base_url": "https://www.example.com",
+    "http_method": "GET",
+    "first_page_format": "embedded_json",
+    "selector": "script#__NEXT_DATA__",
+    "page_endpoint": "/news",
+    "page_param": "page",
+    "items_path": "props.pageProps.items",
+    "total_path": "props.pageProps.total",
+    "item_id_field": "id",
+    "details_required": false,
+    "request_delay_min_ms": 1500,
+    "request_delay_max_ms": 3000,
+    "pagination": {
+      "mode": "page",
+      "pages": [
+        1,
+        2
+      ]
+    }
+  },
+  "gotchas": [
+    "SSR 站点通常对突发请求更敏感，建议串行并保持 1.5s-3.0s 随机抖动。"
+  ],
+  "verify_checklist": [
+    "确认目标页面非空壳 SPA，能直接解析出 >=2 条业务记录。"
+  ]
+}

@@ -30,14 +30,17 @@ agents:
 ## 2. 本地启动与验证
 
 ```bash
-# 安装轻量依赖（仅 PyYAML、requests；浏览器探测按需安装 playwright）
+# 安装轻量依赖（仅 PyYAML、psycopg；浏览器探测按需安装 playwright）
 pip install -r requirements.txt
 
 # 运行完整 A01–A20 自动化验收套件（纯本地模拟站，无需线上模型密钥）
 python scripts/run_acceptance.py
 
-# 启动平台 Web 控制台与 API 服务（默认 0.0.0.0:8765）
-python scripts/start_server.py --host 0.0.0.0 --port 8765
+# 启动平台 Web 控制台与 API 服务（默认仅本机监听 127.0.0.1:8765）
+python scripts/start_server.py --host 127.0.0.1 --port 8765
+
+# 如需绑定非回环地址对外访问，请同时配置 --auth-token 或环境变量 PDL_API_TOKEN
+python scripts/start_server.py --host 0.0.0.0 --port 8765 --auth-token "<your-token>"
 ```
 
 ## 3. 独立命令行运行单个流程包
@@ -72,5 +75,5 @@ cd /opt/plain-data-layer && git pull origin main && systemctl restart plain-data
 cd /opt/plain-data-layer && python3 scripts/run_acceptance.py
 
 # 在云端执行 7 角色真实模型渠道 + 真实招聘站联调
-cd /opt/plain-data-layer && python3 scripts/test_live_agents.py
+cd /opt/plain-data-layer && python3 scripts/live_agents_check.py
 ```

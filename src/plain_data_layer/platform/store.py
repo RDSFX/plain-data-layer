@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from typing import Any
 
 from ..runner.utils import read_json, utc_now_iso, write_json
 from .pg_store import PostgresStore
+
+logger = logging.getLogger(__name__)
 
 
 class PlatformStore:
@@ -73,8 +76,9 @@ class PlatformStore:
             else:
                 pg_state = self.pg.load_state_snapshot()
                 write_json(self.state_file, pg_state)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.pg.record_error("bootstrap_pg", exc)
+            logger.warning("PostgreSQL bootstrap failed; falling back to state.json: %s", exc, exc_info=True)
 
     def _read_disk(self) -> dict[str, Any]:
         return read_json(self.state_file)
@@ -84,9 +88,11 @@ class PlatformStore:
             if self.pg.connected:
                 try:
                     return self.pg.load_state_snapshot()
-                except Exception:
+                except Exception as exc:
                     # Fall back to local mirror on transient DB drop
-                    self.pg.probe(force=True)
+                    logger.warning("PostgreSQL read failed; probing and falling back to state.json: %s", exc)
+                    if self.pg.probe(force=True):
+                        self.pg.record_error("read", exc)
             return self._read_disk()
 
     def mutate(self, fn) -> Any:
@@ -95,8 +101,10 @@ class PlatformStore:
             if self.pg.connected:
                 try:
                     state = self.pg.load_state_snapshot()
-                except Exception:
-                    self.pg.probe(force=True)
+                except Exception as exc:
+                    logger.warning("PostgreSQL read during mutate failed; probing and falling back to state.json: %s", exc)
+                    if self.pg.probe(force=True):
+                        self.pg.record_error("mutate_read", exc)
             if state is None:
                 state = self._read_disk()
             result = fn(state)
@@ -104,8 +112,10 @@ class PlatformStore:
             if self.pg.connected:
                 try:
                     self.pg.save_state_snapshot(state)
-                except Exception:
-                    self.pg.probe(force=True)
+                except Exception as exc:
+                    logger.warning("PostgreSQL write during mutate failed; probing and persisting state.json: %s", exc)
+                    if self.pg.probe(force=True):
+                        self.pg.record_error("mutate_write", exc)
             write_json(self.state_file, state)
             return result
 
@@ -120,7 +130,9 @@ class PlatformStore:
             return 0
         try:
             return self.pg.ingest_batch_clean_records(run_id, source_id, domain, rows)
-        except Exception:
+        except Exception as exc:
+            self.pg.record_error("ingest_clean_records", exc)
+            logger.warning("PostgreSQL clean record ingest failed for run_id=%s: %s", run_id, exc, exc_info=True)
             return 0
 
     def sync_session(
@@ -142,16 +154,23 @@ class PlatformStore:
                 ticket_count=ticket_count,
                 decision_count=decision_count,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            self.pg.record_error("sync_session", exc)
+            logger.warning(
+                "PostgreSQL sync_session failed for session_id=%s: %s",
+                session_meta.get("session_id"),
+                exc,
+                exc_info=True,
+            )
 
     def delete_session_record(self, session_id: str) -> None:
         if not self.pg.connected:
             return
         try:
             self.pg.delete_session(session_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            self.pg.record_error("delete_session", exc)
+            logger.warning("PostgreSQL delete_session failed for session_id=%s: %s", session_id, exc, exc_info=True)
 
     def db_status(self) -> dict[str, Any]:
         return self.pg.status()
