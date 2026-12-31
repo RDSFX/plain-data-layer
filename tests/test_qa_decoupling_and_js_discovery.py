@@ -270,7 +270,7 @@ class TestQaDecouplingAndJsDiscovery(unittest.TestCase):
 
             with (
                 patch(
-                    "plain_data_layer.agents.runtime.get_resolved_role_config",
+                    "plain_data_layer.agents.runtime_probe.get_resolved_role_config",
                     return_value={"base_url": "http://x", "api_key": "k", "model": "m", "timeout_sec": 60, "max_steps": 256},
                 ),
                 patch("plain_data_layer.agents.runtime.run_agent_tool_loop", side_effect=fake_loop),

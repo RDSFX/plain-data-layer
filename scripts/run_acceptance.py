@@ -39,39 +39,84 @@ CASE_MAP = [
 ]
 
 
-def main() -> int:
-    loader = unittest.TestLoader()
-    suite = loader.loadTestsFromTestCase(suite_mod.AcceptanceA01ToA20Test)
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(suite)
+REQUIRED_CASES = {f"A{i:02}" for i in range(1, 21)} | {"API_SMOKE"}
 
-    failed_methods = set()
-    for test, _tb in result.failures + result.errors:
-        failed_methods.add(test._testMethodName)
+
+class EvidenceResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.outcomes: dict[str, str] = {}
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.outcomes[test.id()] = "PASS"
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.outcomes[test.id()] = "FAIL"
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.outcomes[test.id()] = "ERROR"
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.outcomes[test.id()] = "SKIPPED"
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            self.outcomes[test.id()] = "FAIL" if issubclass(err[0], test.failureException) else "ERROR"
+
+
+def main() -> int:
+    test_class = suite_mod.AcceptanceA01ToA20Test
+    suite = unittest.TestLoader().loadTestsFromTestCase(test_class)
+    result = unittest.TextTestRunner(verbosity=2, resultclass=EvidenceResult).run(suite)
 
     cases = []
     for case_id, method in CASE_MAP:
-        cases.append(
-            {
-                "case": case_id,
-                "test_method": method,
-                "status": "FAIL" if method in failed_methods else "PASS",
-            }
-        )
+        test_id = f"{test_class.__module__}.{test_class.__qualname__}.{method}"
+        cases.append({
+            "case": case_id,
+            "test_method": method,
+            "test_id": test_id,
+            "status": result.outcomes.get(test_id, "NOT RUN"),
+        })
 
+    expected_ids = {case["test_id"] for case in cases}
+    passed = sum(case["status"] == "PASS" for case in cases)
+    missing = REQUIRED_CASES - {case["case"] for case in cases}
+    all_passed = (
+        result.wasSuccessful()
+        and not missing
+        and passed == len(cases) == len(REQUIRED_CASES)
+        and result.testsRun == len(expected_ids)
+        and expected_ids == result.outcomes.keys()
+        and not result.skipped
+        and not result.expectedFailures
+    )
+    summary = {
+        "all_passed": all_passed,
+        "total_tests_run": result.testsRun,
+        "passed_cases": passed,
+        "total_cases": len(cases),
+        "missing_cases": sorted(missing),
+        "unmapped_tests": sorted(result.outcomes.keys() - expected_ids),
+    }
     report = {
         "generated_at": utc_now_iso(),
-        "total_tests_run": result.testsRun,
+        **summary,
         "failures": len(result.failures),
         "errors": len(result.errors),
-        "all_passed": result.wasSuccessful(),
+        "skipped": len(result.skipped),
         "cases": cases,
     }
     out_file = ROOT / "data" / "acceptance_report.json"
     write_json(out_file, report)
     print(f"\nAcceptance report written to: {out_file}")
-    print(json.dumps({"all_passed": report["all_passed"], "passed_cases": sum(1 for c in cases if c["status"] == "PASS"), "total_cases": len(cases)}, ensure_ascii=False))
-    return 0 if result.wasSuccessful() else 1
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0 if all_passed else 1
 
 
 if __name__ == "__main__":
