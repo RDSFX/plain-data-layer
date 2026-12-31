@@ -148,11 +148,91 @@ const df = {
     } catch {}
   },
 
-  authUrl(url) {
-    const token = df.getApiToken();
-    if (!token) return url;
-    const sep = String(url).includes("?") ? "&" : "?";
-    return `${url}${sep}token=${encodeURIComponent(token)}`;
+  authHeaders(extra = {}) {
+    const headers = { ...extra };
+    const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
+    if (!hasAuth) {
+      const token = df.getApiToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+    }
+    return headers;
+  },
+
+  async download(url, fallbackName = "export.zip", _retried = false) {
+    const res = await fetch(url, { headers: df.authHeaders() });
+    if (res.status === 401 && !_retried) {
+      const entered = await df.promptApiToken();
+      if (entered) return df.download(url, fallbackName, true);
+    }
+    if (!res.ok) {
+      const msg = await res.text().catch(() => "");
+      throw new Error(msg || `下载失败 (HTTP ${res.status})`);
+    }
+    const cd = res.headers.get("Content-Disposition") || "";
+    const m = cd.match(/filename="?([^";]+)"?/i);
+    const filename = m ? m[1] : fallbackName;
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+  },
+
+  openEventStream(url, { onMessage, onError } = {}) {
+    const ctrl = new AbortController();
+    let closed = false;
+
+    const run = async (retried = false) => {
+      try {
+        const res = await fetch(url, {
+          headers: df.authHeaders({ Accept: "text/event-stream" }),
+          signal: ctrl.signal,
+        });
+        if (res.status === 401 && !retried) {
+          const entered = await df.promptApiToken();
+          if (entered && !closed) return run(true);
+        }
+        if (!res.ok || !res.body) {
+          if (!closed && onError) onError(new Error(`SSE HTTP ${res.status}`));
+          return;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buf = "";
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            const dataLines = frame
+              .split("\n")
+              .filter((ln) => ln.startsWith("data:"))
+              .map((ln) => ln.slice(5).trim());
+            if (!dataLines.length) continue;
+            try {
+              const ev = JSON.parse(dataLines.join("\n"));
+              if (onMessage) onMessage(ev);
+            } catch {}
+          }
+        }
+      } catch (err) {
+        if (!closed && err?.name !== "AbortError" && onError) onError(err);
+      }
+    };
+
+    run(false);
+    return {
+      close() {
+        closed = true;
+        ctrl.abort();
+      },
+    };
   },
 
   promptApiToken() {

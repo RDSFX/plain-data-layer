@@ -206,31 +206,42 @@ class TestMaintenanceFixes(unittest.TestCase):
                     with urllib.request.urlopen(req, timeout=5) as resp:
                         self.assertEqual(resp.status, 200)
 
-                # N1: query param ?token= is REJECTED on ordinary REST endpoints
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(base + "/api/state?token=tok-12345", timeout=5)
-                self.assertEqual(ctx.exception.code, 401)
+                # M1: query param ?token= is REJECTED on ALL protected endpoints (including export and stream)
+                for q_url in (
+                    base + "/api/state?token=tok-12345",
+                    base + "/api/sources/nonexistent/export?token=tok-12345",
+                    base + "/api/agent/sessions/nonexistent/stream?token=tok-12345",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(q_url, timeout=5)
+                    self.assertEqual(ctx.exception.code, 401, q_url)
 
-                # N1: query param ?token= IS allowed for SSE stream and package export
+                # M1: Authorization header works on export (404 missing) and SSE stream (200)
+                exp_req = urllib.request.Request(
+                    base + "/api/sources/nonexistent/export",
+                    headers={"Authorization": "Bearer tok-12345"},
+                )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(base + "/api/sources/nonexistent/export", timeout=5)
-                self.assertEqual(ctx.exception.code, 401)
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(base + "/api/sources/nonexistent/export?token=tok-12345", timeout=5)
+                    urllib.request.urlopen(exp_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 404)
 
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(base + "/api/agent/sessions/nonexistent/stream", timeout=5)
-                self.assertEqual(ctx.exception.code, 401)
-                with urllib.request.urlopen(base + "/api/agent/sessions/nonexistent/stream?token=tok-12345", timeout=5) as resp:
+                sse_req = urllib.request.Request(
+                    base + "/api/agent/sessions/nonexistent/stream",
+                    headers={"Authorization": "Bearer tok-12345"},
+                )
+                with urllib.request.urlopen(sse_req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
 
-                # N2: frontend assets wire token helpers and authUrl for export/SSE
+                # M1/N2: frontend assets use header-based download & openEventStream (no query authUrl)
                 ui_js = urllib.request.urlopen(base + "/assets/ui.js", timeout=5).read().decode("utf-8")
-                self.assertIn("authUrl(", ui_js)
+                self.assertIn("download(", ui_js)
+                self.assertIn("openEventStream(", ui_js)
                 self.assertIn("promptApiToken(", ui_js)
+                self.assertNotIn("authUrl(", ui_js)
                 app_js = urllib.request.urlopen(base + "/assets/app.js", timeout=5).read().decode("utf-8")
-                self.assertIn("df.authUrl(", app_js)
+                self.assertIn("df.download(", app_js)
+                self.assertIn("df.openEventStream(", app_js)
+                self.assertNotIn("df.authUrl(", app_js)
 
                 # B9: path traversal under /assets/ returns 404
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -280,6 +291,33 @@ class TestMaintenanceFixes(unittest.TestCase):
             self.assertIsNone(scheduler._executor)
         finally:
             release.set()
+
+    def test_m3_split_modules_import_and_exports_clean(self) -> None:
+        import importlib
+
+        modules = [
+            "plain_data_layer.agents.runtime",
+            "plain_data_layer.agents.runtime_probe",
+            "plain_data_layer.agents.runtime_intake",
+            "plain_data_layer.agents.runtime_repair",
+            "plain_data_layer.agents.runtime_orchestration",
+            "plain_data_layer.agents.tool_loop",
+            "plain_data_layer.agents.tool_schemas",
+            "plain_data_layer.runner.cdp_runtime",
+            "plain_data_layer.runner.cdp_mapping",
+            "plain_data_layer.runner.cdp_downgrade",
+            "plain_data_layer.runner.cdp_js_trace",
+            "plain_data_layer.runner.collect",
+            "plain_data_layer.runner.collect_http",
+            "plain_data_layer.platform.routes",
+            "plain_data_layer.platform.server",
+        ]
+        loaded = {name: importlib.import_module(name) for name in modules}
+        for facade_name in ("plain_data_layer.agents.runtime", "plain_data_layer.runner.cdp_runtime"):
+            mod = loaded[facade_name]
+            self.assertTrue(hasattr(mod, "__all__") and len(mod.__all__) > 0, facade_name)
+            for sym in mod.__all__:
+                self.assertTrue(hasattr(mod, sym), f"{facade_name}.{sym} missing")
 
 
 if __name__ == "__main__":

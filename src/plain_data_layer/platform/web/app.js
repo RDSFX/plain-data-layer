@@ -867,7 +867,7 @@ function openPipeDrawer(domain, sid) {
     <div class="row-gap" style="margin-top:8px;">
       <button type="button" class="btn sm primary" onclick="df.el('pipeDrawer').close(); runSourceNow('${df.esc(sid)}')">${df.icon("play", true)}单跑采集</button>
       ${m.batch ? `<button type="button" class="btn sm" onclick="df.el('pipeDrawer').close(); openBatchInInspector('${df.esc(m.batch.run_id)}')">体检与溯源</button>` : ""}
-      <a class="btn sm" href="${df.esc(df.authUrl(`/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}`))}" target="_blank">导出包 (.zip)</a>
+      <button type="button" class="btn sm" onclick="df.download('/api/sources/${encodeURIComponent(sid)}/export?version=${encodeURIComponent(s.active_version || "v1")}', '${df.esc(sid)}_${df.esc(s.active_version || "v1")}.zip').catch((e) => df.toast(e.message, true))">导出包 (.zip)</button>
       ${needsAttention(s) && m.batch ? `<button type="button" class="btn sm warn" onclick="df.el('pipeDrawer').close(); initiateRevision('${df.esc(sid)}','${df.esc(m.batch.run_id)}')">人工修正</button>` : ""}
     </div>`
   );
@@ -1927,14 +1927,25 @@ async function openSession(sid, { keepStream = false } = {}) {
 
   if (!keepStream && isRunning) {
     df.el("sseStatusBadge").classList.remove("hidden");
-    const es = new EventSource(df.authUrl(`/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${(detail.events || []).length}`));
-    activeEventSource = es;
-    es.onmessage = (msg) => {
-      const ev = JSON.parse(msg.data);
-      if (ev.type === "done") { closeEventStream(); openSession(sid, { keepStream: true }).then(() => refreshAll()); return; }
-      if (!sseRefreshTimer) sseRefreshTimer = setTimeout(() => { sseRefreshTimer = null; openSession(sid, { keepStream: true }); }, 200);
-    };
-    es.onerror = () => closeEventStream();
+    activeEventSource = df.openEventStream(
+      `/api/agent/sessions/${encodeURIComponent(sid)}/stream?after=${(detail.events || []).length}`,
+      {
+        onMessage: (ev) => {
+          if (ev.type === "done") {
+            closeEventStream();
+            openSession(sid, { keepStream: true }).then(() => refreshAll());
+            return;
+          }
+          if (!sseRefreshTimer) {
+            sseRefreshTimer = setTimeout(() => {
+              sseRefreshTimer = null;
+              openSession(sid, { keepStream: true });
+            }, 200);
+          }
+        },
+        onError: () => closeEventStream(),
+      }
+    );
   }
 }
 

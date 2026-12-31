@@ -19,13 +19,6 @@ from .service import PlatformService
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
-def _allow_query_token(path: str) -> bool:
-    return (
-        (path.startswith("/api/agent/sessions/") and path.endswith("/stream"))
-        or (path.startswith("/api/sources/") and path.endswith("/export"))
-    )
-
-
 def create_server(
     project_root: str | Path,
     *,
@@ -91,8 +84,6 @@ def create_server(
                 candidate = auth_hdr[7:].strip()
             if not candidate:
                 candidate = (self.headers.get("X-API-Token") or "").strip()
-            if not candidate and _allow_query_token(path):
-                candidate = (qs.get("token", [""])[0] or "").strip()
             if candidate and hmac.compare_digest(candidate, required_token):
                 return True
             raw = json.dumps(

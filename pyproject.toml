@@ -30,6 +30,7 @@ pythonpath = ["src"]
 target-version = "py311"
 line-length = 120
 src = ["src", "tests"]
+extend-exclude = ["packages", "agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W"]
@@ -37,3 +38,4 @@ ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E402"]
+"scripts/*" = ["E402"]

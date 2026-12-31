@@ -29,11 +29,10 @@
 
 ### 2.3 API 鉴权（401 Unauthorized）
 - `scripts/start_server.py` 默认仅监听 `127.0.0.1:8765`。
-- 启用 `--auth-token` 或环境变量 `PDL_API_TOKEN` 后，除 `/`, `/index.html`, `/assets/*`, `/api/health` 外，其余接口需携带以下任一凭证：
+- 启用 `--auth-token` 或环境变量 `PDL_API_TOKEN` 后，除 `/`, `/index.html`, `/assets/*`, `/api/health` 外，其余接口**仅接受请求头鉴权**（严禁在 URL 查询参数中传递 token，防止泄露至日志或浏览器历史）：
   - 请求头 `Authorization: Bearer <token>`
   - 请求头 `X-API-Token: <token>`
-  - 查询参数 `?token=<token>`（用于 SSE 流和下载链接）
-- 控制台前端可通过在浏览器控制台执行 `localStorage.setItem("pdl-api-token", "<token>")` 自动在 `df.api` 请求中附加 Bearer Token。
+- 控制台前端对常规 API、SSE 实时流（`fetch` + `ReadableStream`）和导出下载（`fetch` + `Blob`）均统一通过 `Authorization: Bearer` 传参；遇到 `401` 会自动弹出令牌输入框。
 
 ### 2.4 Windows 终端中文乱码
 - PowerShell 执行中文输出命令前建议运行：
