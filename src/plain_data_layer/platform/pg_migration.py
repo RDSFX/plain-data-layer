@@ -62,7 +62,8 @@ def _validate(state, runs_dir):
             _require(
                 batch.get("source_id") == sid and batch.get("mode") == "run"
                 and source["versions"].get(version, {}).get("status") == "accepted"
-                and (batch.get("exit_code"), gate) in {(0, "allow"), (2, "allow_with_warning")},
+                and (batch.get("exit_code"), gate) in {(0, "allow"), (2, "allow_with_warning")}
+                and (batch.get("exit_code") != 2 or (batch.get("quality_summary") or {}).get("unique_records", 0) > 0),
                 "Invalid active batch",
             )
     for schedule in state["schedules"]:
@@ -83,9 +84,16 @@ def _validate(state, runs_dir):
         if batch.get("status") in ("failed", "interrupted") and not batch.get("quality_summary"):
             records[run] = []
             continue
-        path = (Path(batch.get("batch_dir") or "") / "clean.jsonl").resolve()
-        _require(path.is_relative_to(runs_dir.resolve()), "Invalid batch path")
+        folder = Path(batch.get("batch_dir") or "").resolve()
+        _require(folder == runs_dir.resolve() / sid / run and folder.is_relative_to(runs_dir.resolve()), "Invalid batch path")
+        path = folder / "clean.jsonl"
+        _require(not path.is_symlink(), "Invalid record path")
         failed = batch.get("status") in ("failed", "interrupted")
+        if not failed:
+            run_path = folder / "run.json"
+            _require(not run_path.is_symlink(), "Invalid run path")
+            meta = json.loads(run_path.read_text(encoding="utf-8"))
+            _require(meta.get("run_id") == run and meta.get("source_id") == sid, "Wrong batch evidence")
         rows = _objects(path, optional=failed)
         _require(len(rows) == (batch.get("quality_summary") or {}).get("clean_records"), "Wrong record count")
         records[run] = rows

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ntpath
 import re
 import stat
 from datetime import datetime
@@ -43,7 +44,7 @@ def check_component(name: str) -> None:
         or not name.strip()
         or name.endswith((".", " "))
         or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
-        or PureWindowsPath(name).is_reserved()
+        or (ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved())
     ):
         raise ValueError(f"Unsafe package path component: {name!r}")
 

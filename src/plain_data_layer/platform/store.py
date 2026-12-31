@@ -178,6 +178,7 @@ class PlatformStore:
             else:
                 state = self._read_disk()
             state.pop("_initial", None)
+            prior_handles = set(state["in_flight"])
             result = fn(state)
             state["updated_at"] = utc_now_iso()
             if clean_records is not None:
@@ -188,6 +189,7 @@ class PlatformStore:
             if not self._pg_authority:
                 write_json(self.state_file, state)
                 return result
+            started = state["in_flight"].keys() - prior_handles
             try:
                 state["_pg_revision"] = self.pg.save_state_snapshot(
                     state,
@@ -195,6 +197,8 @@ class PlatformStore:
                     batch_records=clean_records,
                 )
             except Exception as exc:
+                # A lost commit acknowledgement can leave a durable handle with no runner.
+                self._failed.update(dict.fromkeys(started, "StartCommitUnconfirmed"))
                 self._disconnect("mutate_write", exc)
                 raise StorageUnavailable("PostgreSQL 提交未确认，请重连核对状态") from exc
             # The commit already succeeded. A cache error cannot roll it back.
@@ -202,6 +206,9 @@ class PlatformStore:
                 self._mirror(state)
             except OSError as exc:
                 self._disconnect("mirror", exc)
+                if started:
+                    self._failed.update(dict.fromkeys(started, "StartMirrorFailed"))
+                    raise StorageUnavailable("批次启动后镜像写入失败，重连后标记为失败") from exc
             return result
 
     def _mark_failed(self, state: dict, key: str, reason: str) -> None:

@@ -82,6 +82,12 @@ def test_pg_preview_import_replace_and_rollback(tmp_path, pg_store):
     assert snapshots_match(state, pg_store.load_state_snapshot())
     assert not sync(dry_run=False)["requires_confirmation"]
     assert pg_store.load_state_snapshot()["_pg_revision"] == 1
+    first = state["batches"][run["run_id"]]
+    second = next(b for b in state["batches"].values() if b["mode"] == "replay")
+    first["batch_dir"] = second["batch_dir"]
+    with pytest.raises(ValueError, match="Invalid batch path"):
+        sync(dry_run=False, confirm_replace=True)
+    first["batch_dir"] = run["batch_dir"]
     nodes = state.pop("nodes")
     with pytest.raises(ValueError, match="nodes"):
         sync(dry_run=False, confirm_replace=True)

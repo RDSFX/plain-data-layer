@@ -178,3 +178,30 @@ def test_web_sync_is_preview_only_and_offline_writes_return_503(tmp_path, pg_sto
         server.shutdown()
         server.server_close()
         worker.join()
+
+
+@pytest.mark.parametrize("lost", ["confirmation", "mirror"])
+def test_start_committed_but_handle_not_delivered(tmp_path, pg_store, lost):
+    dsn, _ = pg_store.effective_dsn()
+    svc = PlatformService(ROOT, tmp_path / "data", pg_dsn=dsn)
+    pkg = tmp_path / "pkg"
+    build_demo_jobs_package(pkg, base_url="http://localhost")
+    svc.register_package_version(pkg, trusted_sample=True, activate=True)
+    live = svc.start_batch_handle("demo_jobs")
+    save = svc.store.pg.save_state_snapshot
+
+    def commit_and_disconnect(*args, **kwargs):
+        save(*args, **kwargs)
+        raise ConnectionError()
+
+    failure = (
+        patch.object(svc.store.pg, "save_state_snapshot", side_effect=commit_and_disconnect)
+        if lost == "confirmation" else patch.object(svc.store, "_mirror", side_effect=OSError)
+    )
+    with failure, pytest.raises(StorageUnavailable):
+        svc.start_batch_handle("demo_jobs")
+    assert svc.update_db_config({})["connected"]
+    state = svc.store.read()
+    assert list(state["in_flight"].values()) == [live]
+    failed, = state["batches"].values()
+    assert failed["status"] == "failed"
