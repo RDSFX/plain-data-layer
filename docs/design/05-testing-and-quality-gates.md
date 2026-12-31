@@ -11,7 +11,7 @@
 
 ## 2. 验收测试矩阵（A01–A20）
 
-完整逐条实测表见 [../development/03-acceptance-matrix.md](../development/03-acceptance-matrix.md)，核心覆盖维度：
+验收测试用例位于 `tests/test_acceptance_a01_a20.py`，可通过 `python scripts/run_acceptance.py` 一键执行并输出 `data/acceptance_report.json`，核心覆盖维度：
 
 | 阶段 | 用例范围 | 验证重点 |
 | --- | --- | --- |

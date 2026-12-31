@@ -88,7 +88,3 @@ python scripts/run_acceptance.py
 | [事件树](docs/事件树.md) | 协作会话事件树、状态机、SSE 实时流契约与运行器批次证据谱系 |
 | [数据库结构](docs/数据库结构.md) | PostgreSQL 双存储架构、ER 图、全部 11 张表字段/索引字典与读写路径 |
 | [系统设计文档](docs/design/README.md) | 分模块设计（`runner` / `agents` / `platform` / 测试门禁）与 5 条核心业务流程 |
-| [架构与模块说明](docs/development/01-architecture.md) | B 阶段架构边界与退出码约定 |
-| [模型渠道配置与云端部署说明](docs/development/02-llm-and-deployment.md) | LLM 渠道与云端部署参考 |
-| [验收矩阵说明](docs/development/03-acceptance-matrix.md) | A01–A20 验收用例与联调实测记录 |
-| [运行产物目录与排障指南](docs/development/03-runtime-artifacts-and-troubleshooting.md) | 运行产物清理与常见排障 |
